@@ -145,3 +145,19 @@ test('HTTP: GetBusServosPulse waits while a key walks; nothing reaches the robot
   assert.equal((await post(path + '/manual-movement', { action: 'stop', token: 'http-press-1' })).status, 200);
   assert.equal((await post(path + '/commands', { method: 'GetBusServosPulse', params: ['angularReadback'] })).status, 200);
 });
+
+test('optional trace: one event per held-key request with arrival gap and timing, behavior unchanged', async () => {
+  const clock = { now: 1000000 };
+  const pi = fakePi(clock);
+  const events = [];
+  const movement = createManualMovementService({ commandService: pi, wait: async () => {}, now: () => clock.now, trace: event => events.push(event) });
+  await movement.handle(robot.id, { action: 'start', token: 'traced-press', direction: 'forward' });
+  clock.now += RENEW_MS;
+  await movement.handle(robot.id, { action: 'renew', token: 'traced-press' });
+  clock.now += 1900; // a stalled renewal: the lease has lapsed, the Pi refuses
+  await assert.rejects(movement.handle(robot.id, { action: 'renew', token: 'traced-press' }));
+  await movement.handle(robot.id, { action: 'stop', token: 'traced-press' });
+  assert.deepEqual(events.map(e => [e.action, e.gapMs, e.ok]), [['start', null, true], ['renew', 400, true], ['renew', 1900, false], ['stop', 0, true]]);
+  assert.equal(events[2].code, 'ROBOT_REJECTED');
+  assert.equal(events[0].direction, 'forward');
+});

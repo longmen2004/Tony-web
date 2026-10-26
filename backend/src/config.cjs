@@ -32,6 +32,8 @@ function loadConfig(env = process.env) {
     host: env.HOST || "127.0.0.1",
     port: integer("PORT", 3000, 0, 65535),
     robotApiPort: integer("ROBOT_API_PORT", 9030, 1, 65535),
+    // Optional file: one JSON line per held-key start/renew/stop (live walking investigation).
+    movementTracePath: env.MOVEMENT_TRACE || "",
     rpcTimeoutMs: integer("RPC_TIMEOUT_MS", 5000, 100, 120000),
     discoveryPort: integer("DISCOVERY_PORT", 9027, 1, 65535),
     discoveryTimeoutMs: integer("DISCOVERY_TIMEOUT_MS", 3000, 100, 30000),

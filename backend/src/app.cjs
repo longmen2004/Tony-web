@@ -1,3 +1,4 @@
+const fs = require("node:fs");
 const path = require("node:path");
 const { loadConfig } = require("./config.cjs");
 const createWebServer = require("./server.cjs");
@@ -24,7 +25,9 @@ function createApplication(options = {}) {
   }));
   const robotService = createRobotService({ repository, discover });
   const commandService = createCommandService({ repository, callRobot, rpcTimeoutMs: config.rpcTimeoutMs });
-  const manualMovement = createManualMovementService({ commandService });
+  const traceFile = config.movementTracePath ? fs.createWriteStream(config.movementTracePath, { flags: "a" }) : null;
+  const trace = traceFile ? event => traceFile.write(JSON.stringify(event) + "\n") : null;
+  const manualMovement = createManualMovementService({ commandService, trace });
   const programService = options.programService || createRobotProgramService({ config, repository });
   const controlService = createControlService({ commandService, manualMovement, programService });
   const servoStatus = createServoStatusService({ commandService });
@@ -52,6 +55,7 @@ function createApplication(options = {}) {
   async function close() {
     clearInterval(scanTimer);
     await manualMovement.close();
+    traceFile?.end();
     if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await robotService.waitForScan();
   }
