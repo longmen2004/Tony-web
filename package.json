@@ -1,0 +1,8 @@
+{
+  "name": "rcsabot-dashboard",
+  "private": true,
+  "scripts": {
+    "start": "npm --prefix backend start",
+    "test": "node --test backend/test/*.test.cjs frontend/test/*.test.mjs"
+  }
+}

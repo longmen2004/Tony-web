@@ -1,0 +1,26 @@
+// The robot's existing function IDs. Control has two input methods, not two modes.
+export const robotModes = [
+  [1, 'Control', 'Drive from your PC or a physical gamepad.'],
+  [2, 'Kick ball', 'Detect a ball and run the kicking behavior.'],
+  [3, 'Gesture control', 'Camera-based gesture control.'],
+  [4, 'Line following', 'Follow a line using the robot camera.'],
+  [5, 'Color tracking', 'Track a selected color with the camera.'],
+  [6, 'Face detection', 'View face detection output.'],
+  [7, 'AprilTag detection', 'View detected AprilTag markers.'],
+  [8, 'Transport', 'Run the camera-guided transport behavior.'],
+  [9, 'LAB adjustment', 'Preview and save color profiles.'],
+  [10, 'Hurdles', 'Run hurdle navigation.'],
+  [11, 'Stairway', 'Run stair navigation.'],
+  [12, 'Color classification', 'Run color classification.'],
+  [13, 'AI chat', 'Run the robot conversation function.'],
+  [14, 'AI actions', 'Run the robot AI action function.'],
+  [15, 'AI kick ball', 'Run AI-assisted ball kicking.'],
+  [16, 'AI tracking', 'Run the robot AI tracking function.'],
+  [17, 'AI scene description', 'Run camera scene description.'],
+  [18, 'AI weather', 'Run the robot weather function.']
+].map(([id, name, description]) => ({ id, name, description }));
+
+export function selectedMode(state) { return robotModes.find(mode => mode.id === state.robotMode) || robotModes[0]; }
+// Manual PC inputs are live: Control page, mode 1, PC tab, started, and NOT paused by
+// a fall recovery (controls/recovery-monitor.mjs sets state.recoveryLock).
+export function manualPC(state) { return state.page === 'control' && (state.robotMode || 1) === 1 && (state.controlMethod || 'pc') === 'pc' && !!state.controlRunning && !state.recoveryLock; }

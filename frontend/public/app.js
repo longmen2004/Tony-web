@@ -1,0 +1,1086 @@
+// START HERE: index.html loads this file. It connects the page layouts to behavior.
+// Layouts are in pages/. Shared HTML is in components/ and shared/.
+// This first refactor keeps robot commands and event handlers together below.
+import { pages, icon, esc, format, routeFromPath, pathFor, settingsTabs, statusTabs, requestApi, readArray, moveParams, servoTargets, validRecord, actionPresets, safeCameraUrl, imuAxes, hasCommand } from './ui-core.mjs';
+import { createDemo } from './demo.mjs';
+import { sixPoseCheck, canSaveCalibration } from './components/imu-validation.mjs';
+import { liveCheck, dotPercent, calibrationAccel, recordCalibrationStillness, capturedPoses, isSampling, nextStep, currentStep, jobState, jobError, ACTIVE_STATES } from './components/imu-calibration.mjs';
+import { renderers, activityList } from './views.mjs';
+import { createHeldMovement, movementDirection } from './controls/held-movement.mjs';
+import { createMotionQuiet } from './controls/motion-quiet.mjs';
+import { createHeadControl, headDirection } from './controls/head-control.mjs';
+import { createModeController, modeOperations } from './controls/mode-controller.mjs';
+import { manualPC } from './controls/modes.mjs';
+import { createRecoveryMonitor, mode1Owned } from './controls/recovery-monitor.mjs';
+import { createServoStatusPoller, freshServoStatus } from './controls/servo-status.mjs';
+import { createServoSetup, freshSetup, idFromInput } from './controls/servo-setup.mjs';
+import { checkDuration, joystickRows, keyboardTimingFor, keyboardSupported, seconds } from './controls/action-timing.mjs';
+import { walkingSpeedPanel } from './components/action-timing.mjs';
+
+const $ = (selector, parent = document) => parent.querySelector(selector);
+const root = $('#page-content');
+function savedRecords() { try { return JSON.parse(localStorage.getItem('rcsa.studio.records') || '[]').filter(validRecord).map(r => ({ ...r, id: String(r.id || crypto.randomUUID()) })); } catch { return []; } }
+// Shared memory for this browser tab. Page functions receive this object to render HTML.
+const state = {
+  // Which page (and Settings tab) the address bar points to, e.g. /settings/imu-calibration.
+  page: routeFromPath(location.pathname).page, settingsTab: routeFromPath(location.pathname).page === 'settings' ? routeFromPath(location.pathname).tab : 'general',
+  statusTab: routeFromPath(location.pathname).page === 'status' ? routeFromPath(location.pathname).tab : 'positions', catalog: [], robots: [], robot: null, hardware: null,
+  positions: [], imu: null, recovery: null, demo: false, demoClient: null, gateway: false,
+  busy: false, polling: false, epoch: 0, revision: 0, latency: null, syncedAt: null,
+  selectedServo: 1, servoDraft: null, stepSize: 'small', modelView: 'front',
+  records: savedRecords(), actionSearch: '', actionFilter: 'All', repeats: 1, catalogSearch: '',
+  logs: [], lastAction: null, preview: false, streamUrl: null, behaviorMode: 5,
+  modeOwned: false, robotMode:1, controlMethod:'pc', controlRunning:false,
+  // Head targets start at the robot's calibrated centers (GetHardwareConfig.head_centers).
+  headPan:null, headTilt:null, programStatus:null,
+  // Keyboard timing of the current key press (from the gateway's start reply; see
+  // controls/action-timing.mjs): { token, factor, keyboardSeconds, limited, kept }.
+  keyTiming:null, labValues:{}, labColor:'red',
+  visionDraft:{x:.5,y:.5,threshold:.3}, pickedColor:null,
+  cameraError: false, cameraAttempted: false,
+  calibrationJob: null, calibrationJobId: null, history: [[], [], []],
+  // Guided IMU calibration (components/imu-calibration.mjs). Kind/draft = which flow is open,
+  // step = pose shown, capturing / justCaptured = the pose being / just captured.
+  calibrationKind: null, calibrationDraft: null, calibrationStep: null, calibrationCapturing: null,
+  calibrationJustCaptured: null, calibrationSaved: false, calibrationSamples: 200,
+  calibrationStillSince: null, calibrationAccelLog: [], calibrationSettings: null, calibrationSettingsEpoch: null,
+  calibrationPoseBefore: 'null', calibrationDemoTilt: false,
+  // Status page (controls/servo-status.mjs, controls/servo-setup.mjs) and the
+  // configured servo count read with GetServoCount.
+  servoStatus: freshServoStatus(), servoSetup: freshSetup(), servoCount: null, servoCountEpoch: null,
+  // Settings → Board connection (GetBoardCommunication) and Gamepad durations.
+  board: { data: null, error: '', draft: null, epoch: null }, joystickTiming: { data: null, error: '', drafts: {}, epoch: null, open: true }
+};
+let heldCode = null;     // keyboard code of the held W/A/S/D key
+let heldHeadKey = null;  // keyboard key of the held head arrow
+let activeActionToken = null;
+
+// The gateway waits for the action player to accept stand_slow after playback.
+async function playThenStand(library, actionName, times = 1) {
+  if (state.demo) {
+    await command('RunActionFrom', [library, actionName, times]);
+    if (actionName !== 'stand_slow') await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
+    return;
+  }
+  const token = crypto.randomUUID();
+  activeActionToken = token;
+  try {
+    return await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+      method: 'POST', timeout: 140000,
+      body: JSON.stringify({ action: 'play', token, library, actionName, times })
+    });
+  } finally { if (activeActionToken === token) activeActionToken = null; }
+}
+// Held W/A/S/D -> the Pi's PC movement API (via the gateway). See controls/held-movement.mjs.
+// The speed comes from the shared Walking speed: the gateway sets the robot's keyboard
+// timing factor for each new key press and returns it as `timing`.
+const heldMovement = createHeldMovement({
+  request: async (action, token, direction) => {
+    if (state.demo) { // Demo: simulated in the browser, no robot request.
+      if (action === 'start') {
+        // Same rule as the gateway: a new press reads Walking speed; Shift keeps the press's factor.
+        const kept = state.keyTiming?.token === token;
+        const timing = kept ? { ...state.keyTiming, direction, kept: true }
+          : keyboardTimingFor(await state.demoClient.command('GetJoystickMovementTiming'), direction);
+        if (!timing) throw new Error('Walking speed is not available for this direction. Nothing was started.');
+        state.keyTiming = { ...timing, token };
+        log('Demo PC movement start', `${direction} · ×${timing.factor.toFixed(2)}`);
+      } else if (action === 'stop') log('Demo PC movement stop', 'Pi would finish the gait and stand');
+      return { active: action !== 'stop' };
+    }
+    const reply = await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+      // Start can wait for the previous press to finish standing. A renewal answer
+      // after the 1.8 s lease is useless, so it gives up after 1 s and the next 400 ms
+      // tick sends a fresh one (held-movement.mjs decides when the press has lapsed).
+      method: 'POST', timeout: action === 'start' ? 30000 : action === 'renew' ? 1000 : 10000,
+      body: JSON.stringify({ action, token, ...(action === 'start' ? { direction } : {}) })
+    });
+    if (action === 'start' && reply?.timing) state.keyTiming = { ...reply.timing, token };
+    return reply;
+  },
+  changed: () => { syncButtons(); updateHeldStatus(); },
+  failed: error => { heldCode = null; failure(error); }
+});
+// Background robot reads wait while the body moves (controls/motion-quiet.mjs).
+const motionQuiet = createMotionQuiet();
+const bodyMoving = () => motionQuiet.quiet(heldMovement.active || !!activeActionToken);
+const directionLabels = { forward: 'forward', backward: 'backward', rotate_left: 'rotate left', rotate_right: 'rotate right', shift_left: 'shift left', shift_right: 'shift right' };
+// The timing of the key press being held, e.g. " · 1 s per action (×2.00)".
+function keyTimingText() {
+  const timing = state.keyTiming;
+  if (!timing || timing.token !== heldMovement.token || !Number.isFinite(timing.factor)) return '';
+  if (timing.kept) return ` · ×${timing.factor.toFixed(2)} (kept from the start of this press)`;
+  return ` · ${seconds(timing.keyboardSeconds)} per action (×${timing.factor.toFixed(2)})${timing.limited ? ' — keyboard limit' : ''}`;
+}
+// " · last hold: 12 renewals, longest gap 420 ms" (gaps near 1800 ms = the robot stopped).
+function lastHoldText() {
+  const hold = heldMovement.lastHold;
+  if (!hold) return '';
+  return ` · last hold: ${hold.renewals} renewal${hold.renewals === 1 ? '' : 's'}, longest gap ${Math.round(hold.maxGapMs)} ms${hold.missed ? `, ${hold.missed} unanswered` : ''}`;
+}
+function updateHeldStatus() {
+  const status = $('#held-movement-status');
+  if (status) status.textContent = heldMovement.active ? `Movement: ${directionLabels[heldMovement.direction] || 'stopping…'}${heldMovement.direction ? keyTimingText() : ''}`
+    : manualPC(state) ? `Hold W / A / S / D to move${lastHoldText()}`
+    : state.recoveryLock ? 'Paused for fall recovery: keys are ignored' : 'Press Start to enable PC controls';
+}
+// Release everything held (body keys and head arrows). Used on key up, blur, hidden page,
+// navigation, mode change and disconnect.
+function releaseMovement() { heldCode = null; heldHeadKey = null; const done = heldMovement.stop(); headControl.stop(); updateHeldStatus(); return done; }
+const headControl = createHeadControl({
+  enabled: () => manualPC(state) && active() && !state.busy && !document.hidden && Number.isInteger(state.headPan) && Number.isInteger(state.headTilt),
+  read: () => ({ pan:state.headPan, tilt:state.headTilt }),
+  // Raw set_pwm_servo: servo 1 = tilt, servo 2 = pan. (SetPWMServo would add a pan offset.)
+  // ROBOT_BUSY means the gateway sent nothing (a walk request was in flight): skip this step.
+  write: (axis, target) => command('set_pwm_servo', [150,1,axis==='pan'?2:1,target]).catch(error => { if (error.code === 'ROBOT_BUSY') return false; throw error; }),
+  updated: (axis,target) => { state[axis==='pan'?'headPan':'headTilt'] = target; updateHeadTarget(); },
+  failed: failure
+});
+function updateHeadTarget() {
+  const label = $('#head-target');
+  if (label) label.textContent = `Pan ${state.headPan ?? '—'} · Tilt ${state.headTilt ?? '—'} µs targets`;
+}
+// Center the head with the robot's own CenterHead command (saved calibrated center,
+// 500 ms). The website never changes the saved centers.
+async function centerHead() {
+  await headControl.stop();
+  const result = await command('CenterHead', [500]);
+  const targets = result?.targets;
+  if (!Number.isInteger(targets?.servo1) || !Number.isInteger(targets?.servo2)) throw new Error('The robot did not report its head center.');
+  state.headTilt = targets.servo1; state.headPan = targets.servo2; updateHeadTarget();
+}
+// Select / Start / Stop / Reset / Restart for the 18 robot modes (controls/mode-controller.mjs).
+const modeController = createModeController({
+  state, command, runWrite, render, toast, openEditor, centerHead,
+  releaseBody: () => { heldCode = null; return heldMovement.stop(); },
+  stopHead: () => { heldHeadKey = null; return headControl.stop(); }, stopHeartbeat, startHeartbeat,
+  invalidateRecovery: () => recoveryMonitor.invalidate(),
+  restarted: () => {
+    if (state.demo) state.demoClient.restartProgram();
+    state.board = { ...state.board, data: null, epoch: null, error: 'The robot program is restarting. Press Refresh when it is ready.' };
+    state.joystickTiming = { ...state.joystickTiming, data: null, epoch: null };
+    servoSetup.invalidate('The robot program restarted. Press Get Status again.');
+  }
+});
+// Mode 1 fall recovery (controls/recovery-monitor.mjs): pauses inputs while the robot
+// recovers and asks "Continue?" only when the robot and gateway support approval.
+const recoveryMonitor = createRecoveryMonitor({
+  state, command, render, toast,
+  releaseInputs: () => { releaseMovement(); },        // clears held keys/pointer, stops renewals
+  // "Stay stopped" confirmed: the robot marked Control stopped, so the page does the same.
+  // Nothing is sent; a later Start begins a new session.
+  markStopped: () => { releaseMovement(); stopHeartbeat(); state.controlRunning = false; state.modeOwned = false; },
+  openDialog: () => { const dialog = $('#recovery-dialog'); if (dialog && !dialog.open) dialog.showModal(); },
+  closeDialog: () => { const dialog = $('#recovery-dialog'); if (dialog?.open) dialog.close(); }
+});
+// Closing the question (×, Esc) is never approval: remember it and do not reopen it.
+$('#recovery-dialog').addEventListener('close', () => recoveryMonitor.dismiss());
+
+// ---- Status page: measured servo positions (controls/servo-status.mjs) ----
+// Read-only. One request at a time; stops while hidden, away from Status → Positions,
+// disconnected or busy with a write.
+const robotPath = suffix => `/api/robots/${encodeURIComponent(state.robot.id)}/${suffix}`;
+const servoPoller = createServoStatusPoller({
+  state,
+  wanted: () => state.page === 'status' && state.statusTab === 'positions' && active() && !document.hidden && !state.busy && !bodyMoving(),
+  read: async ids => {
+    if (state.demo) { await new Promise(resolve => setTimeout(resolve, 200)); return state.demoClient.servoStatus(ids); }
+    if (!hasCommand(state.catalog, 'GetBusServosStatus', state.hardware)) throw Object.assign(new Error('This gateway does not provide GetBusServosStatus.'), { code: 'GATEWAY_UNSUPPORTED' });
+    return requestApi(robotPath('servo-status'), { method: 'POST', timeout: 30000, body: JSON.stringify({ ids }) });
+  },
+  changed: () => { if (state.page === 'status' && state.statusTab === 'positions' && !root.contains(document.activeElement?.closest?.('input,select,textarea'))) render(); }
+});
+
+// ---- Status → Set ID: isolated single-servo ID change (controls/servo-setup.mjs) ----
+// Asked every time Get Status is pressed. Closing the dialog is "not confirmed".
+function confirmIsolation() {
+  return new Promise(resolve => {
+    let answered = false;
+    const dialog = $('#editor-dialog');
+    openEditor('Exactly one servo connected?', `<p>The single-servo diagnostic is not addressed to an ID. With several servos connected their replies can collide, and the ID change would affect the wrong servo.</p><p class="muted">The board cannot count connected servos, so only you can confirm this.</p><label class="check-field"><input type="checkbox" name="single" required> I confirm that <strong>exactly one</strong> bus servo is physically connected to the controller.</label><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Read the servo</button></div>`,
+      form => { answered = true; dialog.close(); resolve(form.elements.single.checked === true); });
+    dialog.addEventListener('close', () => { if (!answered) resolve(false); }, { once: true });
+  });
+}
+const servoSetup = createServoSetup({
+  state, confirmIsolation,
+  readBoard: () => command('GetBoardCommunication'),
+  setupRequest: (action, body) => state.demo ? Promise.resolve().then(() => state.demoClient.servoSetup(action, body))
+    : requestApi(robotPath('servo-setup'), { method: 'POST', timeout: 30000, body: JSON.stringify({ action, ...body }) }),
+  changed: () => { if (state.page === 'status') render(); }
+});
+// Demo errors are certain refusals (the simulated robot said no).
+const demoRefusal = error => Object.assign(error, { code: error.code || 'ROBOT_REJECTED', details: { reason: error.message } });
+
+// While this tab owns Mode 1, read the recovery status often (read-only request).
+let recoveryTimer = null, recoveryPolling = false;
+function syncRecoveryTimer() {
+  const wanted = mode1Owned(state) && active();
+  if (wanted && !recoveryTimer) recoveryTimer = setInterval(() => { if (!document.hidden) recoveryTick().catch(() => {}); }, 600);
+  if (!wanted && recoveryTimer) { clearInterval(recoveryTimer); recoveryTimer = null; }
+}
+async function recoveryTick() {
+  if (recoveryPolling || !mode1Owned(state)) return;
+  recoveryPolling = true; const epoch = state.epoch;
+  try {
+    const status = await command('GetAutoStandUpStatus');
+    if (epoch !== state.epoch) return;                  // robot or workspace changed meanwhile
+    state.recovery = status;
+    if (recoveryMonitor.apply(status)) render(); else updateSensorDom();
+  } finally { recoveryPolling = false; }
+}
+let heartbeatTimer, editorSubmit, telemetryTimer, registryTimer;
+function active() { return state.demo || (state.robot?.status === 'online' && !!state.hardware); }
+function toast(message, kind = '') {
+  const item = document.createElement('div'); item.className = `toast ${kind}`;
+  item.append(document.createTextNode(message)); $('#toasts').append(item);
+  setTimeout(() => item.remove(), kind === 'error' ? 8500 : 4500);
+}
+function log(label, detail = 'Command accepted', error = false) {
+  state.logs.unshift({ label, detail: state.demo ? `Demo · ${detail}` : detail, error, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
+  state.logs = state.logs.slice(0, 30);
+  const list = $('#activity-list'); if (list) list.innerHTML = activityList(state);
+}
+function failure(error) {
+  const text = error.details?.outcomeUnknown ? 'No execution confirmation. Check the robot before retrying this command.' : error.name === 'TimeoutError' ? 'The gateway timed out. Check the connection before retrying.' : error.message || 'The request could not be completed.';
+  toast(text, 'error'); return text;
+}
+// All robot requests go through this function. Demo requests stay inside the browser.
+async function command(method, params = []) {
+  if (state.demo) return state.demoClient.command(method, params);
+  if (!state.robot || state.robot.status !== 'online') throw new Error('Discover and select an online robot first.');
+  if (!state.catalog.some(c => c.method === method)) throw new Error(`${method} is not exposed by this gateway.`);
+  const { result } = await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/commands`, { method: 'POST', body: JSON.stringify({ method, params }) });
+  return result;
+}
+// Stop-type buttons stay clickable while another request is running.
+// head-center stays available while walking (it checks `busy` itself).
+// Recovery decisions must work even while another request (e.g. a step) is waiting.
+const alwaysAvailable = ['stop', 'mode-stop', 'movement-stop', 'head-center',
+  'recovery-continue', 'recovery-stay', 'recovery-refresh', 'recovery-notice-close',
+  'demo-fall']; // demo-fall only talks to the in-browser demo robot
+function syncButtons() {
+  root.querySelectorAll('button[data-op], button[type="submit"]').forEach(button => {
+    const jobState = state.calibrationJob?.state || state.calibrationJob?.status;
+    // Save needs state "ready" AND a valid result from the robot (not just six captures).
+    if (button.dataset.op === 'save-calibration') button.disabled ||= !canSaveCalibration(state.calibrationJob) || !hasCommand(state.catalog, 'SaveIMUCalibration', state.hardware);
+    if (button.dataset.op === 'capture-pose') button.disabled ||= !['ready', 'awaiting_pose', 'collecting', 'started'].includes(jobState);
+    if (button.dataset.initialDisabled === undefined) button.dataset.initialDisabled = String(button.disabled);
+    button.disabled = button.dataset.initialDisabled === 'true' || ((state.busy || heldMovement.active) && !alwaysAvailable.includes(button.dataset.op));
+  });
+  $('#stop-button').disabled = !active();
+  const headSupported = hasCommand(state.catalog, 'set_pwm_servo', state.hardware) || state.demo;
+  root.querySelectorAll('[data-head]').forEach(button => { button.disabled = !manualPC(state) || !active() || state.busy || !headSupported; });
+}
+function updateChrome() {
+  const page = pages.find(p => p.id === state.page);
+  // Settings → IMU Calibration has its own heading and browser-tab title.
+  const tab = state.page === 'settings' && state.settingsTab === 'imu' ? settingsTabs.find(t => t.id === 'imu')
+    : state.page === 'status' && state.statusTab !== 'positions' ? statusTabs.find(t => t.id === state.statusTab) : null;
+  const section = state.page === 'status' ? 'Status' : 'Settings';
+  document.title = tab ? `${tab.title} · ${section} · RCSA Bot Studio` : `${page.title} · RCSA Bot Studio`;
+  $('#page-title').innerHTML = `${esc(tab ? tab.title : page.title)}<span>.</span>`;
+  $('#page-eyebrow').textContent = tab ? (state.page === 'status' ? 'STATUS · ONE SERVO AT A TIME' : 'SETTINGS · GET YOUR BEARINGS') : page.eyebrow;
+  $('#navigation').innerHTML = pages.map(p => `<a class="nav-link ${state.page === p.id ? 'active' : ''}" href="${p.path}" data-nav="${p.id}" ${state.page === p.id ? 'aria-current="page"' : ''}>${icon(p.icon)}<span>${p.id === 'control' ? 'Control' : p.id === 'actions' ? 'Actions & dance' : p.id === 'vision' ? 'Vision' : p.id === 'status' ? 'Status' : p.title}</span></a>`).join('');
+  $('#connection-label').textContent = state.demo ? 'RCSA Bot · Demo' : state.robot ? `${state.robot.model} · ${state.robot.status === 'online' ? 'Online' : 'Offline'}` : 'Connect robot';
+  $('#connection-dot').className = `status-dot ${state.demo ? 'demo' : active() ? 'online' : ''}`;
+  $('#mode-badge').textContent = state.demo ? 'DEMO WORKSPACE' : active() ? 'LIVE WORKSPACE' : 'OFFLINE WORKSPACE';
+  $('#mode-badge').className = `mode-badge ${state.demo ? 'demo' : active() ? 'live' : ''}`;
+  $('#demo-button').innerHTML = state.demo ? 'Leave demo ↗' : 'Explore demo ↗';
+  $('#backend-dot').className = `status-dot ${state.gateway ? 'online' : ''}`;
+  $('#backend-label').textContent = state.gateway ? 'Gateway connected' : 'Gateway unavailable';
+  $('#footer-robot').textContent = state.demo ? 'Demo · no physical robot' : state.robot ? `${state.robot.model} · ${state.robot.ip || state.robot.status}` : 'No robot selected';
+  $('#sync-label').textContent = state.syncedAt ? `${state.demo ? 'Demo updated' : 'Last received'} ${new Date(state.syncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Awaiting telemetry';
+  $('#stop-button').disabled = !active();
+}
+// Replace only the page container. The header/footer remain in index.html.
+function render() {
+  recoveryMonitor.apply(state.recovery); // duplicate statuses are ignored inside
+  updateChrome(); root.innerHTML = renderers[state.page](state); syncButtons();
+  syncRecoveryTimer();
+  const feed = $('#camera-feed'); if (feed) feed.addEventListener('error', () => { state.cameraError = true; feed.remove(); toast('The camera stream is unavailable. Check that the robot camera opened successfully.', 'error'); if (state.page === 'control') render(); }, { once: true });
+  updateHeldStatus();
+  updateSensorDom();
+  updateCalibrationLive();
+  syncCalibrationTimer();
+  servoPoller.sync();      // Status → Positions polling starts/stops with the page
+  syncJoystickTimer();     // Gamepad tab: saved vs applied durations
+  loadPageData();          // board connection / servo count / joystick timing, once per connection
+  // Try once per connection when Control is opened. A failed camera can be retried
+  // with Start camera; it must never block the rest of the controls indefinitely.
+  if (state.page === 'control' && active() && !state.preview && !state.busy && !state.cameraAttempted) {
+    state.cameraAttempted = true;
+    queueMicrotask(() => { if (state.page === 'control' && active()) perform('start-preview').catch(failure); });
+  }
+}
+// Pick a page from views.mjs and update the browser URL.
+// Show a page. For Settings, `tab` is 'general' or 'imu' (IMU Calibration);
+// for Status it is 'positions', 'set-id' or 'servo-count'.
+function navigate(id, push = true, tab = null) {
+  const page = pages.find(p => p.id === id); if (!page) return;
+  if (id !== state.page) {
+    releaseMovement();
+    if (state.page==='control' && state.controlRunning) modeController.stop().catch(failure);
+  }
+  state.page = id;
+  if (id === 'settings') state.settingsTab = settingsTabs.some(t => t.id === tab) ? tab : 'general';
+  if (id === 'status') state.statusTab = statusTabs.some(t => t.id === tab) ? tab : 'positions';
+  const path = pathFor(id, id === 'status' ? state.statusTab : state.settingsTab);
+  if (push && location.pathname !== path) history.pushState({}, '', path);
+  render(); window.scrollTo({ top: 0, behavior: 'instant' });
+}
+function updateSensorDom() {
+  const axes = imuAxes(state.imu);
+  $$('[data-accel]').forEach(el => { el.textContent = format(axes.accel[Number(el.dataset.accel)], 3); });
+  $$('[data-gyro]').forEach(el => { el.textContent = format(axes.gyro[Number(el.dataset.gyro)], 3); });
+  $$('[data-spark]').forEach(el => {
+    const values = state.history[Number(el.dataset.spark)];
+    if (values.length < 2) return;
+    const min = Math.min(...values) - .005, max = Math.max(...values) + .005;
+    const points = values.map((n, i) => `${i * 180 / Math.max(1, values.length - 1)},${27 - (n - min) / (max - min) * 24}`);
+    el.innerHTML = `<path d="M${points.join(' L')}"/>`;
+  });
+  if ($('#actual-position')) $('#actual-position').innerHTML = `${format(state.positions[state.selectedServo - 1], 0)}<small>ticks</small>`;
+  const recovery = $('#control-recovery-status');
+  if (recovery) recovery.textContent = state.recovery ? state.recovery.enabled ? 'Enabled' : 'Off' : 'Unavailable';
+  const autoStand = $('#auto-standup');
+  if (autoStand && !state.busy && document.activeElement !== autoStand) autoStand.checked = !!state.recovery?.enabled;
+  const modeAuto = $('[data-op="confirm-auto"]');
+  if (modeAuto) { modeAuto.setAttribute('aria-checked', String(!!state.recovery?.enabled)); modeAuto.disabled = !active() || state.busy || !state.recovery; }
+  if ($('#mode-auto-state')) $('#mode-auto-state').textContent = state.recovery ? state.recovery.enabled?'On':'Off' : 'Unavailable';
+}
+function $$(selector) { return [...document.querySelectorAll(selector)]; }
+
+async function telemetry({ rerender = false } = {}) {
+  // While the body moves, joint reads would share the servo bus with the gait and
+  // could delay renewals; the fall-recovery status has its own poll (recoveryTick).
+  if (!active() || state.polling || bodyMoving()) return;
+  state.polling = true; const epoch = state.epoch; const started = performance.now();
+  const methods = ['GetBusServosPulse', 'GetIMUData', 'GetAutoStandUpStatus'];
+  try {
+    // On the Status page the bus is read by the Status poller instead (one reader at a time).
+    const skip = m => m === 'GetBusServosPulse' && state.page === 'status';
+    const results = await Promise.allSettled(methods.map(m => skip(m) ? Promise.resolve(null) : hasCommand(state.catalog, m, state.hardware) ? command(m, m === 'GetBusServosPulse' ? ['angularReadback'] : []) : Promise.reject(new Error('Unsupported'))));
+    if (epoch !== state.epoch) return;
+    const hadPositions = state.positions.length > 0, hadImu = !!state.imu;
+    if (skip('GetBusServosPulse')) { /* keep the last overview positions */ }
+    else if (results[0].status === 'fulfilled') { state.positions = readArray(results[0].value).map(v => typeof v === 'number' && Number.isFinite(v) ? v : null); state.syncedAt = Date.now(); }
+    else state.positions = [];
+    if (results[1].status === 'fulfilled') {
+      state.imu = results[1].value;
+      imuAxes(state.imu).accel.forEach((value, i) => { if (Number.isFinite(value) && state.history[i]) { state.history[i].push(value); state.history[i] = state.history[i].slice(-36); } });
+      state.syncedAt = Date.now();
+    } else state.imu = null;
+    state.recovery = results[2].status === 'fulfilled' ? results[2].value : null;
+    if (recoveryMonitor.apply(state.recovery)) rerender = true;
+    state.latency = results.some(r => r.status === 'fulfilled') ? state.demo ? 18 : Math.round(performance.now() - started) : null;
+    if (rerender || hadPositions !== (state.positions.length > 0) || hadImu !== !!state.imu || (state.page === 'overview' && !root.contains(document.activeElement))) render();
+    else { updateChrome(); updateSensorDom(); }
+  } finally { state.polling = false; }
+}
+async function runWrite(label, task, { stop = false, message = 'Command accepted.' } = {}) {
+  if (!active()) { toast('Connect a robot or explore demo mode first.'); return; }
+  if (heldMovement.active && !stop) { toast('Release the movement key before another command.'); return; }
+  if (state.busy && !stop) { toast('Another request is in progress.'); return; }
+  const revision = ++state.revision, epoch = state.epoch; state.busy = true; syncButtons();
+  const guard = () => { if (revision !== state.revision || epoch !== state.epoch) throw new Error('The pending operation was cancelled.'); };
+  try {
+    await task(guard); guard(); log(label); toast(`${state.demo ? 'Demo · ' : ''}${message}`);
+  } catch (error) {
+    // A newer Stop / mode switch replaced this request. That is what the user asked
+    // for, so record it quietly instead of showing an error.
+    const replaced = revision !== state.revision || epoch !== state.epoch || error.code === 'COMMAND_CANCELLED';
+    if (replaced) log(label, 'Cancelled by a newer request');
+    else { log(label, error.code || 'Request failed', true); failure(error); }
+  }
+  finally { if (revision === state.revision) { state.busy = false; render(); } }
+}
+async function stopAction() {
+  if (state.page==='control') return modeController.stop();
+  const manualToken = activeActionToken || heldMovement.token;
+  releaseMovement();
+  await runWrite('Stop action', async () => {
+    if (manualToken && !state.demo) {
+      await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+        method: 'POST', timeout: 140000, body: JSON.stringify({ action: 'stop', token: manualToken })
+      });
+      return;
+    }
+    const methods = [['StopActionGroup', ['stopActionGroup']], ['StopBusServo', ['stopAction']]];
+    if (state.modeOwned) methods.push(['StopFunc', []]);
+    const results = await Promise.allSettled(methods.map(([method, params]) => command(method, params)));
+    stopHeartbeat(); state.modeOwned = false;
+    const failed = results.filter(r => r.status === 'rejected');
+    if (failed.length) throw new Error(`${failed.length} stop request(s) could not be confirmed. Check the robot.`);
+  }, { stop: true, message: 'Stop requests accepted. The latest servo target may still be finishing.' });
+}
+// ---- Movement buttons: one action at the Walking speed of that direction ----
+// The gateway calls RunActionWithSpeed with the same factor a held key would use and
+// waits until GetPCMovementStatus reports active:false. The robot stands by itself afterwards.
+async function stepAction(direction) {
+  if (!manualPC(state) || !directionLabels[direction]) return;
+  return runWrite(`${directionLabels[direction]} (one action)`, async () => {
+    const token = crypto.randomUUID();
+    activeActionToken = token; // lets the pad's ■ stop this action
+    try {
+      if (state.demo) { // simulated, no robot request
+        const timing = keyboardTimingFor(await state.demoClient.command('GetJoystickMovementTiming'), direction);
+        if (!timing) throw new Error('Walking speed is not available for this direction. Nothing was started.');
+        await new Promise(resolve => setTimeout(resolve, 600));
+        state.lastAction = `${directionLabels[direction]} ×${timing.factor.toFixed(2)} (demo)`;
+        return;
+      }
+      const result = await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+        method: 'POST', timeout: 140000, body: JSON.stringify({ action: 'step', token, direction })
+      });
+      state.lastAction = `${result.action} ×${result.multiplier}${result.stopped ? ' (stopped)' : ''}`;
+    } finally { if (activeActionToken === token) activeActionToken = null; }
+  }, { message: 'Action finished; the robot stood up.' });
+}
+
+// ---- Settings → Board connection: save the channel used after the next restart ----
+function saveBoard() {
+  const channel = document.querySelector('input[name="board-channel"]:checked')?.value;
+  if (!['usb', 'gpio'].includes(channel)) { toast('Choose USB or UART / GPIO.'); return; }
+  const label = channel === 'usb' ? 'USB (HID, no UART baud rate)' : 'UART / GPIO at 9600 baud';
+  openEditor('Save board connection?', `<p>Save <strong>${esc(label)}</strong> as the connection for the next program start.</p><p>The running program keeps its current connection. After saving: reconnect the board cable, then use <strong>Restart program</strong> (TonyPi restarts; the joystick service is stopped and starts again with this connection the next time Gamepad is started). The Raspberry Pi itself is not restarted.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Save connection</button></div>`,
+    async () => {
+      $('#editor-dialog').close();
+      await runWrite('Save board connection', async () => {
+        const data = await command('SetBoardCommunication', [channel]);
+        if (!data?.active || !data?.configured) throw new Error('The robot did not confirm the saved connection. Press Refresh.');
+        state.board = { ...state.board, data, error: '', draft: null };
+        servoSetup.invalidate('The board connection setting changed. Press Get Status again.');
+      }, { message: 'Board connection saved. Restart the robot program to use it.' });
+    });
+}
+
+// ---- Shared walking speed: save one action's duration for gamepad and keyboard ----
+// Saved with SetJoystickActionDuration (applies to the NEXT held movement). The keyboard
+// reads the same saved value at its next key press (the gateway converts it to the
+// robot's keyboard timing factor), so there is nothing extra to save for it.
+async function saveActionDuration(action) {
+  const input = document.querySelector(`[data-action-duration="${CSS.escape(action || '')}"]`);
+  const value = input?.value.trim() === '' ? NaN : Number(input?.value);
+  const row = joystickRows(state.joystickTiming.data).find(item => item.action === action);
+  if (!row) { toast('Read the durations from the robot first.'); return; }
+  const error = checkDuration(value, { min: row.min, max: row.max });
+  if (error) { state.joystickTiming.error = error; render(); return; }
+  state.joystickTiming.saving = true;
+  try {
+    const keyboard = keyboardSupported(state);
+    await runWrite(`Walking speed: ${row.label}`, async () => {
+      const data = state.demo
+        ? await state.demoClient.command('SetJoystickActionDuration', [action, value]).catch(failed => { throw demoRefusal(failed); })
+        : await command('SetJoystickActionDuration', [action, value]);
+      if (!data?.actions?.[action]) throw new Error('The robot did not return the saved durations. Press Refresh from robot.');
+      const drafts = { ...state.joystickTiming.drafts }; delete drafts[action];
+      state.joystickTiming = { ...state.joystickTiming, data, drafts, error: '' };
+    }, { message: `${row.label}: ${value} s saved for the ${keyboard ? 'keyboard and gamepad' : 'gamepad'}. It applies when the next held movement starts.` });
+  } finally { state.joystickTiming.saving = false; }
+}
+
+
+// Center head (button or Home key). Allowed while walking: the Pi keeps head
+// servos available during PC movement. Not routed through runWrite for that reason.
+async function centerHeadNow() {
+  if (!manualPC(state) || !active() || state.busy) return;
+  try { await centerHead(); log('Center head'); } catch (error) { failure(error); }
+}
+// Movement-pad ■: stops only the body movement (held key or one-click action) and
+// lets the gateway request stand_slow. The selected mode keeps running.
+async function stopMovement() {
+  const clickToken = activeActionToken;
+  releaseMovement(); // a held-key session sends its own stop request
+  const message = 'Movement stopped; stand_slow requested.';
+  if (state.demo) { toast(`Demo · ${message}`); return; }
+  if (!clickToken) return;
+  return runWrite('Stop movement', () => requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+    method: 'POST', timeout: 140000, body: JSON.stringify({ action: 'stop', token: clickToken })
+  }), { stop: true, message });
+}
+// ---- Data a page needs once per connection (read-only requests) ----
+// Settings → Board connection, Status → Servo count and the Gamepad duration table.
+async function loadBoard() {
+  const epoch = state.epoch;
+  state.board = { ...state.board, epoch, loading: true };
+  try {
+    const data = await command('GetBoardCommunication');
+    if (epoch !== state.epoch) return;
+    if (!data?.active || !data?.configured) throw new Error('The robot returned an invalid board connection status.');
+    state.board = { ...state.board, data, error: '', draft: null };
+  } catch (error) {
+    if (epoch === state.epoch) state.board = { ...state.board, data: null, error: `Board connection could not be read: ${error.details?.reason || error.message}` };
+  } finally { if (epoch === state.epoch) state.board.loading = false; }
+}
+async function loadServoCount() {
+  const epoch = state.epoch;
+  state.servoCountEpoch = epoch;
+  const result = await command('GetServoCount');
+  if (epoch !== state.epoch) return;
+  const count = result?.servo_count;
+  if (!Number.isInteger(count) || count < 1 || count > 253) throw new Error('The robot returned an invalid servo count.');
+  state.servoCount = count;
+}
+async function loadJoystickTiming() {
+  const epoch = state.epoch, view = state.joystickTiming;
+  if (view.loading) return;
+  view.loading = true; view.epoch = epoch;
+  try {
+    const data = await command('GetJoystickMovementTiming');
+    if (epoch !== state.epoch) return;
+    if (!data || typeof data.actions !== 'object') throw new Error('The robot returned invalid joystick timing.');
+    state.joystickTiming = { ...state.joystickTiming, data, error: '' };
+  } catch (error) {
+    if (epoch === state.epoch) state.joystickTiming = { ...state.joystickTiming, error: `Durations could not be read: ${error.details?.reason || error.message}` };
+  } finally { state.joystickTiming.loading = false; }
+}
+// The shared walking speed panel is on both Mode 1 tabs (Manual PC and Gamepad).
+const speedPanelOpen = () => state.page === 'control' && state.robotMode === 1 && active()
+  && (state.demo || hasCommand(state.catalog, 'GetJoystickMovementTiming', state.hardware));
+function loadPageData() {
+  if (!active()) return;
+  const settingsOpen = state.page === 'settings' && state.settingsTab === 'general';
+  if (settingsOpen && state.board.epoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetBoardCommunication', state.hardware))) {
+    loadBoard().finally(() => { if (state.page === 'settings' && !state.busy && !root.contains(document.activeElement)) render(); });
+  }
+  if (state.page === 'status' && state.statusTab === 'servo-count' && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
+    loadServoCount().catch(() => {}).finally(() => { if (state.page === 'status' && !state.busy) render(); });
+  }
+  // The walking speed panel reads this getter.
+  if (speedPanelOpen() && !bodyMoving() && state.joystickTiming.epoch !== state.epoch && !state.joystickTiming.loading
+    && (state.demo || hasCommand(state.catalog, 'GetJoystickMovementTiming', state.hardware))) {
+    loadJoystickTiming().finally(() => { if (state.page === 'control' && !state.busy) updateJoystickDom(); });
+  }
+}
+// While the walking speed panel is shown, re-read saved vs applied durations every 2 s
+// so the "applied" column follows the joystick program. Read-only; never while typing.
+let joystickTimer = null;
+function syncJoystickTimer() {
+  const wanted = speedPanelOpen();
+  if (wanted && !joystickTimer) joystickTimer = setInterval(() => {
+    if (document.hidden || state.busy || state.joystickTiming.saving || bodyMoving()) return;
+    loadJoystickTiming().then(updateJoystickDom).catch(() => {});
+  }, 2000);
+  if (!wanted && joystickTimer) { clearInterval(joystickTimer); joystickTimer = null; }
+}
+// Replace only the duration table (re-rendering the page would reload the camera).
+function updateJoystickDom() {
+  const panel = $('#walking-speed-panel');
+  if (panel) {
+    if (panel.contains(document.activeElement?.closest?.('input'))) return; // never under the user's typing
+    panel.outerHTML = walkingSpeedPanel(state); syncButtons();
+  }
+}
+function stopHeartbeat() { clearInterval(heartbeatTimer); heartbeatTimer = undefined; }
+function startHeartbeat() {
+  stopHeartbeat(); const epoch = state.epoch;
+  heartbeatTimer = setInterval(async () => {
+    if (!state.modeOwned || epoch !== state.epoch || document.hidden) return;
+    try { await command('Heartbeat'); }
+    catch {
+      // The robot ends a function without heartbeats, but a gamepad service or
+      // movement session could keep going, so ask the gateway to stop everything too.
+      stopHeartbeat(); toast('Mode heartbeat was lost. Stopping the mode; check the robot before starting again.', 'error');
+      modeController.stop().catch(() => {});
+    }
+  }, 2000);
+}
+async function registry() {
+  try {
+    const data = await requestApi('/api/robots'); state.robots = data.robots || []; state.gateway = true;
+    if (!state.demo && state.robot) {
+      const previous = state.robot.status;
+      state.robot = state.robots.find(r => r.id === state.robot.id) || { ...state.robot, status: 'stale', online: false };
+      if (!active()) { releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
+      if (previous !== state.robot.status) render();
+    }
+    updateChrome();
+  } catch { state.gateway = false; updateChrome(); }
+}
+function renderRobotList() {
+  $('#robot-list').innerHTML = state.robots.length ? state.robots.map(robot => `<button class="discovered-robot" data-select-robot="${esc(robot.id)}" ${robot.status !== 'online' ? 'disabled' : ''}><span class="robot-mini">${icon('servo')}</span><span><strong>${esc(robot.model)}</strong><small>${esc(robot.ip || robot.ips?.join(', ') || 'No current address')} · ${esc(robot.version || '')}</small><code>${esc(robot.id)}</code></span><span class="tag ${robot.status === 'online' ? 'green' : 'neutral'}">${esc(robot.status)}</span>${icon('arrow')}</button>`).join('') : `<div class="empty-state"><span class="empty-symbol">${icon('network')}</span><h3>Waiting for a first hello.</h3><p>Run discovery to find robots on your local network.</p></div>`;
+}
+async function openConnections() {
+  if (headControl.active) { headControl.stop(); toast('Release the head control before changing robots.'); return; }
+  if (heldMovement.active) { releaseMovement(); toast('Release the movement key before changing robots.'); return; }
+  if (state.busy || state.modeOwned) { toast('Finish the active request or stop the behavior before changing robots.'); return; }
+  $('#connection-dialog').showModal(); renderRobotList(); await registry(); renderRobotList();
+}
+async function selectRobot(id) {
+  state.keyTiming = null;
+  const robot = state.robots.find(r => r.id === id && r.status === 'online'); if (!robot) return;
+  resetRobotPages();
+  recoveryMonitor.reset(); // a new robot starts with no recovery or approval state
+  stopHeartbeat(); state.epoch++; state.cameraAttempted = false; state.cameraError = false; state.robot = robot; state.demo = false; state.hardware = null; state.positions = []; state.imu = null; state.recovery = null; state.preview = false; state.streamUrl = null; state.modeOwned = false; state.servoDraft = null; resetCalibration(); state.latency = null; state.syncedAt = null;
+  const epoch = state.epoch; $('#connection-dialog').close(); render();
+  try {
+    const hardware = await command('GetHardwareConfig');
+    if (epoch !== state.epoch) return;
+    state.hardware = hardware; state.controlRunning = false; state.programStatus = null; state.headPan = hardware.head_centers?.servo2 ?? null; state.headTilt = hardware.head_centers?.servo1 ?? null;
+    // Reconnect to an existing session after a page reload; never start/cancel it.
+    if (hasCommand(state.catalog, 'GetIMUCalibrationStatus', state.hardware)) {
+      try {
+        const job = await command('GetIMUCalibrationStatus');
+        if (epoch !== state.epoch) return;
+        if (ACTIVE_STATES.includes(jobState(job))) await calibrationResult(job);
+      } catch { /* A robot without an active calibration can still be connected. */ }
+    }
+    if (epoch !== state.epoch) return;
+    state.selectedServo = 1; log('Robot connected', robot.ip); render(); await telemetry({ rerender: true });
+    modeController.status().catch(() => {});
+  } catch (error) { failure(error); render(); }
+}
+async function toggleDemo() {
+  if (headControl.active) { headControl.stop(); toast('Release the head control first.'); return; }
+  state.cameraAttempted = false; state.cameraError = false;
+  if (heldMovement.active) { releaseMovement(); toast('Release the movement key before changing workspaces.'); return; }
+  if (state.busy || state.modeOwned) { toast('Finish the active request or stop the behavior first.'); return; }
+  recoveryMonitor.reset(); // demo on/off starts with no recovery or approval state
+  resetRobotPages();
+  state.epoch++; stopHeartbeat(); state.demo = !state.demo; state.preview = false; state.streamUrl = null; state.positions = []; state.imu = null; state.recovery = null; state.servoDraft = null; state.syncedAt = null; state.latency = null; resetCalibration(); state.lastAction = null;
+  if (state.demo) { state.demoClient = createDemo(); state.hardware = structuredClone(state.demoClient.hardware); state.robot = state.demoClient.robot; }
+  else { state.robot = null; state.hardware = null; }
+  state.controlRunning = false; state.programStatus = null;
+  state.headPan = state.hardware?.head_centers?.servo2 ?? null; state.headTilt = state.hardware?.head_centers?.servo1 ?? null;
+  state.keyTiming = null;
+  render(); if (state.demo) { await telemetry({ rerender: true }); await modeController.status(); }
+}
+// A different robot (or demo on/off): forget everything read from the previous one.
+function resetRobotPages() {
+  servoPoller.reset(); servoSetup.reset();
+  state.servoCount = null; state.servoCountEpoch = null;
+  state.board = { data: null, error: '', draft: null, epoch: null };
+  state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
+}
+function persistRecords() { localStorage.setItem('rcsa.studio.records', JSON.stringify(state.records)); }
+function openEditor(title, html, submit) { $('#editor-title').innerHTML = `${esc(title)}<span>.</span>`; $('#editor-form').innerHTML = html; editorSubmit = submit; $('#editor-dialog').showModal(); }
+function savePose() {
+  if (!state.positions.length || state.positions.some(v => !Number.isInteger(v))) { toast('Read the current joint positions before saving a pose.'); return; }
+  const targets = servoTargets(state.positions, state.hardware.servo_count);
+  openEditor('Keep that pose', `<p class="muted">Save ${targets.length} current joint positions in this browser.</p><label class="field">Pose name<input name="name" required maxlength="60" placeholder="A new beginning" autofocus></label><label class="field">Transition time (ms)<input name="duration" type="number" min="100" max="30000" step="100" value="1000" required></label><div class="dialog-footer"><span class="muted">No movement is sent when saving.</span><button class="button primary" type="submit">Save pose</button></div>`, form => {
+    const record = { id: crypto.randomUUID(), kind: 'pose', name: form.elements.name.value.trim(), duration: Number(form.elements.duration.value), targets };
+    if (!validRecord(record)) throw new Error('Enter a valid pose name and transition time.');
+    state.records.push(record); persistRecords(); $('#editor-dialog').close(); toast('Pose saved to this browser.'); render();
+  });
+}
+function addAction() {
+  openEditor('Add an action shortcut', `<p class="muted">Point to a .d6a action already installed on your robot.</p><label class="field">Display name<input name="name" required maxlength="60" placeholder="My first dance" autofocus></label><label class="field">Robot library folder<input name="library" required pattern="[A-Za-z0-9_-]+" value="RCSA_actionGroup"></label><label class="field">Action filename, without .d6a<input name="action" required pattern="[A-Za-z0-9_-]+" placeholder="my_action"></label><div class="dialog-footer"><span class="muted">The robot checks the file when you run it.</span><button class="button primary" type="submit">Save shortcut</button></div>`, form => {
+    const record = { id: crypto.randomUUID(), kind: 'action', name: form.elements.name.value.trim(), library: form.elements.library.value, action: form.elements.action.value };
+    if (!validRecord(record)) throw new Error('Use letters, numbers, underscores or hyphens for the folder and action.');
+    state.records.push(record); persistRecords(); $('#editor-dialog').close(); toast('Action shortcut saved.'); render();
+  });
+}
+async function calibrationResult(result) {
+  state.calibrationJob = result?.job || result;
+  state.calibrationJobId = state.calibrationJob?.job_id || state.calibrationJob?.id || result?.job_id || state.calibrationJobId;
+}
+function resetCalibration() {
+  Object.assign(state, { calibrationJob: null, calibrationJobId: null, calibrationKind: null, calibrationDraft: null, calibrationStep: null,
+    calibrationCapturing: null, calibrationJustCaptured: null, calibrationSaved: false, calibrationStillSince: null, calibrationAccelLog: [] });
+}
+// A capture finished: show the confirmation, or the Pi's reason if it rejected the pose.
+function finishCapture() {
+  const pose = state.calibrationCapturing; if (!pose) return;
+  state.calibrationCapturing = null;
+  const job = state.calibrationJob;
+  const done = capturedPoses(job);
+  // A rejected REDO keeps the previous capture under the same name, so "the pose is in
+  // the list" is not proof. Accepted = the robot's stored summary for this pose changed.
+  const summaries = job?.poses && typeof job.poses === 'object' && !Array.isArray(job.poses);
+  const accepted = summaries
+    ? job.poses[pose] !== undefined && JSON.stringify(job.poses[pose]) !== state.calibrationPoseBefore
+    : !done || done.includes(pose);
+  if (!accepted) {
+    // The page also shows last_error above the instructions until the next capture.
+    const kept = state.calibrationPoseBefore !== 'null' ? ' The previous capture of this position is kept.' : '';
+    toast((jobError(job) || 'The robot did not confirm this position. Capture it again.') + kept, 'error');
+    return;
+  }
+  // All six captured but the combined result is not valid: go straight to the fixes.
+  if (sixPoseCheck(job, state.calibrationSettings).status === 'invalid') {
+    state.calibrationJustCaptured = null; state.calibrationStep = 'review';
+    toast('Needs correction — calibration is not valid yet.', 'error');
+    return;
+  }
+  state.calibrationJustCaptured = pose; state.calibrationStep = pose;
+}
+// ---- Cancelling a calibration session on the Pi ----
+// Clearing the browser state alone is not enough: the Pi keeps the session and refuses
+// to start another. So: ask the Pi to cancel, then poll until it reports "cancelled".
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function cancelCalibrationOnRobot(jobId) {
+  let status = await command('CancelIMUCalibration', [jobId]);
+  for (let i = 0; i < 40 && jobState(status) === 'cancelling'; i++) { // up to ~10 s for sampling to stop
+    await sleep(250);
+    status = await command('GetIMUCalibrationStatus', [jobId]);
+  }
+  if (jobState(status) !== 'cancelled') throw new Error(`The robot did not confirm the cancellation (state: ${jobState(status)}). Nothing was cleared.`);
+  return status;
+}
+// The session the Pi currently holds (it survives page reloads), or null.
+async function calibrationOnRobot() {
+  const status = await command('GetIMUCalibrationStatus', [null]);
+  return ACTIVE_STATES.includes(jobState(status)) ? status : null;
+}
+// Start a new session. If the Pi still has one, ask first, cancel it, confirm, then start.
+async function startCalibration(kind) {
+  const samples = Math.max(100, Math.min(1000, Math.round(Number(state.calibrationSamples) || 200)));
+  const begin = () => runWrite(`Start ${kind === 'gyro' ? 'gyroscope' : 'accelerometer'} calibration`, async guard => {
+    const existing = state.calibrationJob && ACTIVE_STATES.includes(jobState(state.calibrationJob)) ? state.calibrationJob : await calibrationOnRobot();
+    guard();
+    if (existing) { await cancelCalibrationOnRobot(existing.job_id); guard(); }
+    resetCalibration(); state.calibrationKind = kind; state.calibrationSamples = samples;
+    if (kind === 'gyro') state.calibrationDraft = 'gyro';
+    if (state.demo) await state.demoClient.command('DemoTiltNextSet', [state.calibrationDemoTilt]); // demo checkbox, per session
+    await calibrationResult(await command('StartIMUCalibration', [kind, samples])); guard();
+    if (!state.calibrationJob || typeof state.calibrationJob !== 'object') state.calibrationJob = { state: 'started' };
+  }, { message: kind === 'gyro' ? 'Sampling started. Keep the robot still.' : 'Calibration started. Follow the steps.' });
+  let existing = null;
+  try { existing = state.calibrationJob && ACTIVE_STATES.includes(jobState(state.calibrationJob)) ? state.calibrationJob : await calibrationOnRobot(); }
+  catch (error) { failure(error); return; }
+  if (!existing) return begin();
+  confirmDiscard(existing, `Start ${kind === 'gyro' ? 'gyroscope' : 'accelerometer'} calibration`, begin);
+}
+// Ask before throwing away a session the Pi still holds (captured poses are lost).
+function confirmDiscard(job, action, then) {
+  const captured = (capturedPoses(job) || []).length;
+  openEditor('Discard the current calibration?', `<p>The robot still has a ${esc(job.kind === 'accel6' ? 'accelerometer' : 'gyroscope')} calibration session (state: <strong>${esc(jobState(job))}</strong>${captured ? `, ${captured} of 6 positions captured` : ''}).</p><p>It will be cancelled on the robot first. Nothing is saved.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Keep it</button><button class="button primary" type="submit">Cancel it and ${esc(action.toLowerCase())}</button></div>`,
+    async () => { $('#editor-dialog').close(); await then(); });
+}
+// Leave the flow (Cancel calibration / Start over / switch type): cancel on the Pi first.
+async function leaveCalibration(nextDraft = null) {
+  const job = state.calibrationJob;
+  const finish = () => { resetCalibration(); state.calibrationDraft = nextDraft; render(); };
+  if (!job || !ACTIVE_STATES.includes(jobState(job))) { finish(); return; } // nothing to cancel (saved, failed, cancelled)
+  await runWrite('Cancel IMU calibration', async guard => {
+    await cancelCalibrationOnRobot(state.calibrationJobId || job.job_id); guard();
+    resetCalibration(); state.calibrationDraft = nextDraft;
+  }, { message: 'Calibration cancelled on the robot. Nothing was saved.' });
+}
+
+// While the calibration flow is open: fast IMU reads for the live check, and job
+// status polling while the Pi is sampling. Read-only requests only.
+let calibrationTimer = null, calibrationPolling = false, calibrationStatusAt = 0;
+function calibrationOpen() { return state.page === 'settings' && state.settingsTab === 'imu' && active() && !!(state.calibrationJob || state.calibrationDraft); }
+function syncCalibrationTimer() {
+  if (calibrationOpen() && !calibrationTimer) calibrationTimer = setInterval(() => { if (!document.hidden) calibrationTick().catch(() => {}); }, 350);
+  if (!calibrationOpen() && calibrationTimer) { clearInterval(calibrationTimer); calibrationTimer = null; }
+}
+// Live guidance uses fresh readings spanning one second; the Pi validates capture.
+function recordStillness() {
+  recordCalibrationStillness(state);
+}
+async function calibrationTick() {
+  if (!calibrationOpen()) return;
+  // Update age even while the previous network request is still pending.
+  updateCalibrationLive();
+  if (calibrationPolling) return;
+  calibrationPolling = true; const epoch = state.epoch;
+  try {
+    if (state.calibrationSettingsEpoch !== epoch) {
+      state.calibrationSettingsEpoch = epoch;
+      state.calibrationSettings = null;
+      if (hasCommand(state.catalog, 'GetIMUCalibrationSettings', state.hardware)) {
+        try {
+          const settings = await command('GetIMUCalibrationSettings');
+          if (epoch !== state.epoch) return;
+          state.calibrationSettings = settings;
+        } catch { /* Active jobs still report their own captured tolerance. */ }
+      }
+    }
+    if (state.calibrationCapturing || isSampling(state.calibrationJob)) {
+      if (state.busy || Date.now() - calibrationStatusAt < 500) return; // the capture request itself is still running
+      calibrationStatusAt = Date.now();
+      const status = await command('GetIMUCalibrationStatus', [state.calibrationJobId]); if (epoch !== state.epoch) return;
+      await calibrationResult(status);
+      if (state.calibrationCapturing && !isSampling(state.calibrationJob)) finishCapture();
+      if (!state.busy) render();
+      return;
+    }
+    if (!$('[data-cal-live]') || state.busy) return;
+    const imu = await command('GetIMUData'); if (epoch !== state.epoch) return;
+    state.imu = imu; recordStillness(); updateCalibrationLive();
+  } finally { calibrationPolling = false; }
+}
+function updateCalibrationLive() {
+  const panel = $('[data-cal-live]'); if (!panel) return;
+  if (state.demo) state.demoClient.showPose(panel.dataset.calLive || null); // demo: placed as shown
+  const check = liveCheck(state, panel.dataset.calLive || null);
+  const pose = panel.dataset.calLive;
+  const tolerance = $('[data-cal-tolerance]', panel);
+  if (pose && tolerance) tolerance.textContent = `Raw sensor reading: ${pose[0].toUpperCase()} should read ${pose.endsWith('_pos') ? '+' : '−'}1 g (±${check.tolerance.toFixed(2)}) and the other axes 0 g (±${check.tolerance.toFixed(2)}). The Pi checks stability during capture.`;
+  const chip = $('[data-cal-chip]', panel); if (chip) { chip.textContent = check.chip; chip.className = `cal-chip ${check.tone}`; }
+  panel.querySelectorAll('[data-cal-value]').forEach(el => { el.textContent = format(check.values[Number(el.dataset.calValue)], 2); });
+  panel.querySelectorAll('[data-cal-dot]').forEach(el => { const i = Number(el.dataset.calDot); el.style.left = `${dotPercent(check.values[i])}%`; el.classList.toggle('ok', check.axisOk[i]); });
+  const up = $('[data-cal-up]', panel); if (up) up.textContent = check.up;
+  const still = $('[data-cal-still]', panel); if (still) still.textContent = `${check.still.toFixed(1)} s`;
+  const button = $('[data-cal-capture]'); if (!button) return;
+  const start = button.dataset.op === 'start-calibration';
+  button.classList.toggle('primary', check.ready);
+  button.textContent = check.ready ? (start ? 'Start sampling' : 'Capture this position') : (start ? 'Start anyway' : 'Capture anyway');
+}
+
+// A page button's data-op attribute chooses an operation in this switch.
+async function perform(op, button) {
+  if (modeOperations.includes(op)) return modeController.operation(op);
+  switch (op) {
+    case 'connect': return openConnections();
+    case 'refresh': await telemetry({ rerender: true }); return;
+    case 'model-front': state.modelView = 'front'; render(); return;
+    case 'model-angle': state.modelView = 'angle'; render(); return;
+    case 'servo-focus': state.selectedServo = Number(button.dataset.id); state.servoDraft = null; navigate('control'); return;
+    case 'stop': return stopAction();
+    case 'movement-stop': return stopMovement();
+    case 'walk': return stepAction(button.dataset.direction);
+    case 'stand': return runWrite('Standing pose', async () => { await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]); state.lastAction = 'Standing pose'; });
+    case 'head-center': return centerHeadNow();
+    case 'apply-servo': {
+      const target = Number($('#servo-target').value), duration = Number($('#servo-duration').value), id = state.selectedServo;
+      return runWrite(`Joint ${id} target`, async () => { await command('SetBusServoPulse', [duration, 1, id, target]); state.servoDraft = target; });
+    }
+    case 'hold-servo': return runWrite(`Hold joint ${state.selectedServo}`, () => command('HoldBusServoIDs', [state.selectedServo]));
+    case 'release-servo': {
+      const id = state.selectedServo;
+      openEditor(`Release joint ${String(id).padStart(2, '0')}?`, `<p>This joint will lose holding torque. Support the robot before releasing it.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Keep holding</button><button class="button primary" type="submit">Release joint</button></div>`, async () => { $('#editor-dialog').close(); await runWrite(`Release joint ${id}`, () => command('UnloadBusServoIDs', [id])); }); return;
+    }
+    case 'save-pose': return savePose();
+    case 'add-action': return addAction();
+    case 'run-record': {
+      const record = [...actionPresets, ...state.records].find(r => r.id === button.dataset.id); if (!record) return;
+      return runWrite(record.name, async () => { if (record.kind === 'pose') await command('SetBusServoPulse', moveParams(record.targets, record.duration)); else await playThenStand(record.library, record.action, state.repeats); state.lastAction = record.kind === 'pose' ? record.name : `${record.name} → stand_slow`; });
+    }
+    case 'start-preview': state.cameraAttempted = true; return runWrite('Camera preview', async guard => {
+      const result = await command('StartCameraPreview'); guard();
+      if (!state.demo) { const links = result?.stream_url ? result : await command('GetCameraStreamUrl'); guard(); state.streamUrl = safeCameraUrl(links?.stream_url, state.robot.ip); if (!state.streamUrl) throw new Error('The robot did not return a camera URL for its own address.'); }
+      state.cameraError = false; state.preview = true;
+    }, { message: 'Camera preview requested.' });
+    case 'stop-preview': state.cameraAttempted = true; return runWrite('Stop camera preview', async () => { await command('StopCameraPreview'); state.preview = false; state.streamUrl = null; });
+    case 'start-behavior': return runWrite('Start behavior', async guard => { await command('LoadFunc', [state.behaviorMode]); guard(); await command('StartFunc'); guard(); state.modeOwned = true; startHeartbeat(); });
+    case 'stop-behavior': return runWrite('Stop behavior', async () => { await command('StopFunc'); stopHeartbeat(); state.modeOwned = false; });
+    case 'apply-vision': {
+      const mode = state.behaviorMode, point = [Number($('#vision-x').value), Number($('#vision-y').value)], threshold = Number($('#vision-threshold').value);
+      if (![2, 4, 5].includes(mode)) throw new Error('Choose ball tracking, line following or color tracking to set a target.');
+      return runWrite('Vision target', async guard => { await command('SetPoint', [mode, point]); guard(); await command('SetThreshold', [mode, threshold]); });
+    }
+    case 'stand-up': return runWrite('Stand-up recovery', () => command('StandUp'));
+    // ---- Mode 1 fall recovery ----
+    case 'recovery-continue': return recoveryMonitor.approve();
+    case 'recovery-stay': return recoveryMonitor.decline();
+    case 'recovery-refresh': return recoveryMonitor.refresh();
+    case 'recovery-notice-close': state.recoveryView.notice = ''; render(); return;
+    case 'demo-fall': // demo only: the simulated robot falls (nothing is sent to a robot)
+      if (!state.demo) return;
+      try { await state.demoClient.command('DemoSimulateFall', [{ outcome: button.dataset.outcome === 'fail' ? 'fail' : 'recover' }]); await recoveryTick(); }
+      catch (error) { failure(error); }
+      return;
+    // ---- Guided IMU calibration ----
+    // Switching type or starting over always cancels the robot's session first.
+    case 'calibration-open': return leaveCalibration(button.dataset.kind === 'accel6' ? 'accel6' : 'gyro');
+    case 'calibration-close': return leaveCalibration();
+    case 'start-calibration': return startCalibration(button?.dataset.kind === 'accel6' ? 'accel6' : 'gyro');
+    case 'refresh-calibration': {
+      try { await calibrationResult(await command('GetIMUCalibrationStatus', [state.calibrationJobId || null])); render(); } catch (error) { failure(error); } return;
+    }
+    case 'capture-pose': {
+      const pose = button.dataset.pose;
+      return runWrite(`Capture ${pose}`, async guard => {
+        // Remember the robot's current summary for this pose (to detect a rejected redo).
+        state.calibrationPoseBefore = JSON.stringify(state.calibrationJob?.poses?.[pose] ?? null);
+        if (state.demo) state.demoClient.showPose(pose); // demo: the robot is placed as shown
+        state.calibrationCapturing = pose; state.calibrationJustCaptured = null; state.calibrationStep = pose; render();
+        try {
+          await command('CaptureIMUCalibrationPose', [state.calibrationJobId, pose]); guard();
+          await calibrationResult(await command('GetIMUCalibrationStatus', [state.calibrationJobId])); guard();
+        } catch (error) { state.calibrationCapturing = null; throw error; }
+        // If the Pi still reports sampling, the calibration timer keeps polling until it finishes.
+        if (!isSampling(state.calibrationJob)) finishCapture();
+      }, { message: 'Capture request sent. The page shows whether the robot accepted the position.' });
+    }
+    case 'calibration-next': {
+      const from = state.calibrationJustCaptured || currentStep(state);
+      state.calibrationJustCaptured = null; state.calibrationStep = nextStep(state, from); state.calibrationStillSince = null; render(); return;
+    }
+    case 'calibration-redo': case 'calibration-step':
+      state.calibrationJustCaptured = null; state.calibrationStep = button.dataset.pose || null; state.calibrationStillSince = null; render(); return;
+    case 'save-calibration': return runWrite('Save IMU calibration', async guard => {
+      await command('SaveIMUCalibration', [state.calibrationJobId]); guard(); state.calibrationSaved = true;
+      try { await calibrationResult(await command('GetIMUCalibrationStatus', [state.calibrationJobId])); } catch { /* saved; status is informational */ }
+    }, { message: 'Calibration saved to the robot.' });
+    case 'cancel-calibration': return leaveCalibration();
+    // ---- Status page ----
+    case 'servo-status-refresh': return servoPoller.refresh();
+    case 'servo-status-live': servoPoller.setLive(!state.servoStatus.live); render(); return;
+    case 'setup-get-status': if (state.busy) return; return servoSetup.getStatus();
+    case 'servo-count-load': return runWrite('Read servo count', loadServoCount, { message: 'Servo count read from the robot.' });
+    // ---- Settings → Board connection ----
+    case 'board-load': state.board.epoch = null; await loadBoard(); render(); return;
+    case 'board-save': return saveBoard();
+    // ---- Gamepad durations and Run one action ----
+    case 'action-timing-load': state.joystickTiming.epoch = null; await loadJoystickTiming(); render(); return;
+    case 'action-duration-save': return saveActionDuration(button.dataset.action);
+    case 'export-workspace': {
+      const blob = new Blob([JSON.stringify({ format: 'rcsa-studio-workspace', version: 1, records: state.records }, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob), anchor = document.createElement('a'); anchor.href = url; anchor.download = 'rcsa-studio-workspace.json'; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); toast('Workspace exported.'); return;
+    }
+  }
+}
+
+// Event delegation: one listener handles buttons even after the page HTML changes.
+document.addEventListener('click', event => {
+  const mode = event.target.closest('[data-robot-mode]');
+  if (mode && !mode.disabled && Number(mode.dataset.robotMode)!==state.robotMode) { modeController.select(Number(mode.dataset.robotMode)).catch(failure); return; }
+  const method = event.target.closest('[data-control-method]');
+  if (method && !method.disabled && method.dataset.controlMethod!==state.controlMethod) { modeController.select(1,method.dataset.controlMethod).catch(failure); return; }
+  const close = event.target.closest('[data-close-dialog]'); if (close) { close.closest('dialog').close(); return; }
+  const nav = event.target.closest('[data-nav]'); if (nav) { event.preventDefault(); navigate(nav.dataset.nav, true, nav.dataset.settingsTab || nav.dataset.statusTab); return; }
+  const select = event.target.closest('[data-select-robot]'); if (select) { selectRobot(select.dataset.selectRobot).catch(failure); return; }
+  const filter = event.target.closest('[data-filter]'); if (filter) { state.actionFilter = filter.dataset.filter; render(); return; }
+  const op = event.target.closest('[data-op]'); if (op && !op.disabled) Promise.resolve(perform(op.dataset.op, op)).catch(failure);
+});
+$('#connect-button').addEventListener('click', () => openConnections().catch(failure));
+$('#demo-button').addEventListener('click', () => toggleDemo().catch(failure));
+$('#stop-button').addEventListener('click', stopAction);
+$('#help-button').addEventListener('click', () => $('#guide-dialog').showModal());
+$('#editor-form').addEventListener('submit', async event => { event.preventDefault(); try { await editorSubmit?.(event.target); } catch (error) { failure(error); } });
+$('#discover-button').addEventListener('click', async () => {
+  const button = $('#discover-button'); button.disabled = true; $('#discovery-status').textContent = 'Listening for robot replies…';
+  try { const data = await requestApi('/api/discover', { method: 'POST' }); state.robots = data.robots || []; state.gateway = true; renderRobotList(); $('#discovery-status').textContent = `${state.robots.filter(r => r.status === 'online').length} robot(s) online.`; }
+  catch (error) { $('#discovery-status').textContent = error.message; }
+  finally { button.disabled = false; updateChrome(); }
+});
+document.addEventListener('input', event => {
+  const target = event.target;
+  if (target.id === 'servo-target') { state.servoDraft = Number(target.value); $('#target-output').textContent = target.value; }
+  if (target.id === 'vision-x') $('#target-x-output').textContent = Number(target.value).toFixed(2);
+  if (target.id === 'vision-y') $('#target-y-output').textContent = Number(target.value).toFixed(2);
+  if (target.id === 'calibration-samples') state.calibrationSamples = Number(target.value);
+  if (target.dataset?.actionDuration) { state.joystickTiming.drafts = { ...state.joystickTiming.drafts, [target.dataset.actionDuration]: target.value === '' ? NaN : Number(target.value) }; }
+  if (target.id === 'action-repeats') state.repeats = Math.max(1, Math.min(20, Number(target.value) || 1));
+  if (target.id === 'component-search') $$('.component-card').forEach(card => { card.hidden = !card.textContent.toLowerCase().includes(target.value.toLowerCase()); });
+  if (target.id === 'action-search' || target.id === 'catalog-search') {
+    const id = target.id, cursor = target.selectionStart;
+    state[id === 'action-search' ? 'actionSearch' : 'catalogSearch'] = target.value; render();
+    $(`#${id}`).focus(); $(`#${id}`).setSelectionRange(cursor, cursor);
+  }
+});
+document.addEventListener('change', event => {
+  // Demo only: make the capture that completes the six slightly tilted (shows the redo flow).
+  if (event.target.id === 'demo-tilt-capture' && state.demo) { state.calibrationDemoTilt = event.target.checked; state.demoClient.command('DemoTiltNextSet', [event.target.checked]).catch(failure); return; }
+  if (event.target.id === 'servo-select') { state.selectedServo = Number(event.target.value); state.servoDraft = null; render(); }
+  if (event.target.id === 'step-size') state.stepSize = event.target.value;
+  if (event.target.id === 'mode-lab-color') { state.labColor = event.target.value; render(); }
+  if (event.target.name === 'board-channel') state.board.draft = event.target.value;
+  if (event.target.id === 'behavior-mode') { if (state.modeOwned) { toast('Stop the current behavior before choosing another.'); event.target.value = state.behaviorMode; } else state.behaviorMode = Number(event.target.value); }
+  if (event.target.id === 'auto-standup') { event.target.checked = !!state.recovery?.enabled; modeController.operation('confirm-auto'); }
+});
+document.addEventListener('submit', event => {
+  const form = event.target; if (form.id === 'editor-form') return;
+  if (!['servo-count-form', 'camera-config-form', 'ai-key-form', 'servo-id-form'].includes(form.id)) return;
+  event.preventDefault();
+  if (form.id === 'servo-count-form') {
+    const count = Number($('#servo-count-setting').value);
+    if (!Number.isInteger(count) || count < 1 || count > 253) { toast('Enter a whole number from 1 to 253.', 'error'); return; }
+    runWrite('Servo count', async () => {
+      const saved = await command('SetServoCount', [count]);
+      state.servoCount = Number.isInteger(saved?.servo_count) ? saved.servo_count : count;
+      state.hardware = await command('GetHardwareConfig'); state.selectedServo = 1; state.positions = [];
+      servoPoller.reset(); // Status reads the new ID list (1 … count) from now on
+    }, { message: `Servo count saved. Status now reads IDs 1–${count}.` });
+  }
+  if (form.id === 'servo-id-form') {
+    const current = idFromInput($('#setup-current-id')?.value), next = idFromInput($('#setup-new-id')?.value);
+    runWrite('Set servo ID', async () => {
+      const outcome = await servoSetup.setId(next, current);
+      if (outcome?.kind !== 'verified') throw new Error(outcome?.text || 'The ID was not changed.');
+    }, { message: 'Servo ID change verified by the robot.' });
+  }
+  if (form.id === 'camera-config-form') {
+    if (state.preview || state.modeOwned) { toast('Stop the preview and behavior before changing camera settings.'); return; }
+    const backend = $('#camera-source').value, settings = { backend, width: Number($('#camera-width').value), height: Number($('#camera-height').value), fps: Number($('#camera-fps').value), [backend === 'usb' ? 'usb_device' : 'csi_index']: 'auto' };
+    runWrite('Camera settings', async () => { await command('SetCameraConfig', [settings]); state.hardware = await command('GetHardwareConfig'); }, { message: 'Camera settings saved.' });
+  }
+  if (form.id === 'ai-key-form') {
+    const llm = $('#llm-key').value, vllm = $('#vllm-key').value;
+    if (!llm && !vllm) { toast('Enter at least one new key.'); return; }
+    runWrite('AI key settings', async guard => { if (llm) { await command('SetLLMKey', [llm]); guard(); } if (vllm) await command('SetVLLMKey', [vllm]); }, { message: 'Entered keys updated.' });
+  }
+});
+// Remember whether the Walking speed panel is open, so re-rendering keeps it open.
+document.addEventListener('toggle', event => {
+  if (event.target.id === 'walking-speed-panel') state.joystickTiming.open = event.target.open;
+}, true);
+window.addEventListener('popstate', () => { const route = routeFromPath(location.pathname); navigate(route.page, false, route.tab); });
+// Keyboard shortcuts. While Manual PC is started:
+//   W / S = forward / backward, A / D = rotate, Shift+A / Shift+D = shift sideways (body)
+//   Arrow keys = head (gradual while held), Home = center head
+// Body and head keys work at the same time. Auto-repeated keydown events are ignored.
+const typingTarget = target => target.closest?.('input,select,textarea,[contenteditable]');
+document.addEventListener('keydown', event => {
+  // Typing, open dialogs and browser shortcuts never drive the robot.
+  if (event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]') || typingTarget(event.target)) { releaseMovement(); return; }
+  const head = headDirection(event.key);
+  // Stop arrows/Home from scrolling the page, including their auto-repeat events.
+  if (manualPC(state) && (head || event.key === 'Home')) event.preventDefault();
+  if (event.repeat) return;
+  if (event.key === ' ' && active()) { event.preventDefault(); stopAction(); return; }
+  if (event.key === '/' && state.page === 'overview') { event.preventDefault(); $('#component-search')?.focus(); return; }
+  if (!manualPC(state)) return;
+  if (head) { heldHeadKey = event.key; headControl.start(head); return; }
+  if (event.key === 'Home') { centerHeadNow(); return; }
+  if (event.key === 'Shift' && heldCode && !state.busy) { heldMovement.setDirection(movementDirection(heldCode, true)); updateHeldStatus(); return; }
+  const direction = movementDirection(event.code, event.shiftKey);
+  if (!direction || !active() || state.busy || !hasCommand(state.catalog, 'StartPCMovement', state.hardware)) return;
+  event.preventDefault(); heldCode = event.code; heldMovement.setDirection(direction); syncButtons(); updateHeldStatus();
+});
+document.addEventListener('keyup', event => {
+  // Release only what this key was holding, so the head and body stay independent.
+  if (event.code === heldCode) { event.preventDefault(); heldCode = null; heldMovement.stop(); updateHeldStatus(); }
+  else if (event.key === heldHeadKey) { event.preventDefault(); heldHeadKey = null; headControl.stop(); }
+  else if (event.key === 'Shift' && heldCode) { heldMovement.setDirection(movementDirection(heldCode)); updateHeldStatus(); }
+});
+document.addEventListener('pointerdown', event => {
+  const button = event.target.closest('[data-head]');
+  if (button && !button.disabled && manualPC(state)) {
+    event.preventDefault(); button.setPointerCapture?.(event.pointerId); headControl.start(button.dataset.head); return;
+  }
+  const view = event.target.closest('[data-camera-target]');
+  if (view && state.page==='control' && state.controlRunning && [2,5].includes(state.robotMode)) {
+    const image = $('#camera-feed') || view;
+    const rect = image.getBoundingClientRect();
+    const scale = image.naturalWidth ? Math.min(rect.width/image.naturalWidth, rect.height/image.naturalHeight) : 1;
+    const width = image.naturalWidth ? image.naturalWidth*scale : rect.width;
+    const height = image.naturalHeight ? image.naturalHeight*scale : rect.height;
+    const x = (event.clientX-rect.left-(rect.width-width)/2)/width;
+    const y = (event.clientY-rect.top-(rect.height-height)/2)/height;
+    if (x<0 || x>1 || y<0 || y>1) return;
+    $('#mode-target-x').value = x.toFixed(2); $('#mode-target-y').value = y.toFixed(2);
+  }
+});
+document.addEventListener('pointerup', () => headControl.stop());
+document.addEventListener('pointercancel', () => headControl.stop());
+document.addEventListener('lostpointercapture', () => headControl.stop());
+window.addEventListener('blur', releaseMovement);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseMovement(); else servoPoller.sync(); });
+document.addEventListener('focusin', event => { if (event.target.closest('input,select,textarea,[contenteditable],dialog')) releaseMovement(); });
+window.addEventListener('pagehide', () => {
+  const token = heldMovement.token;
+  if (token && !state.demo && state.robot) fetch(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'stop', token }), keepalive: true }).catch(() => {});
+  releaseMovement(); stopHeartbeat(); clearInterval(telemetryTimer); clearInterval(registryTimer); clearInterval(calibrationTimer); clearInterval(joystickTimer); servoPoller.reset();
+});
+
+// Application startup. Loading a page does not select or move a physical robot.
+async function init() {
+  // Old addresses (for example /sensors) are replaced by their current address.
+  const current = pathFor(state.page, state.page === 'status' ? state.statusTab : state.settingsTab);
+  if (location.pathname !== current && location.pathname !== '/index.html') history.replaceState({}, '', current);
+  render();
+  const results = await Promise.allSettled([requestApi('/api/health'), requestApi('/api/commands'), requestApi('/api/robots')]);
+  state.gateway = results[0].status === 'fulfilled';
+  if (results[1].status === 'fulfilled') state.catalog = results[1].value.commands || [];
+  if (results[2].status === 'fulfilled') state.robots = results[2].value.robots || [];
+  render();
+  telemetryTimer = setInterval(() => { if (!document.hidden && !state.busy) telemetry().catch(() => {}); }, 2500);
+  registryTimer = setInterval(() => { if (!document.hidden) registry().catch(() => {}); }, 10000);
+}
+init().catch(failure);

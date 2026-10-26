@@ -1,0 +1,300 @@
+const commands = require("./commands/index.cjs");
+const { AppError } = require("./errors.cjs");
+const { PC_MOVEMENT_RULES } = require("./commands/pcMovement.cjs");
+const { SERVO_STATUS_RULES } = require("./commands/servoStatus.cjs");
+const { ACTION_TIMING_RULES } = require("./commands/actionTiming.cjs");
+
+function check(condition, message) {
+  if (!condition) throw new AppError("INVALID_PARAMS", message);
+}
+function number(value, name, min = -Infinity, max = Infinity) {
+  check(typeof value === "number" && Number.isFinite(value) && value >= min && value <= max,
+    name + " must be a finite number from " + min + " to " + max);
+}
+function integer(value, name, min, max) {
+  number(value, name, min, max);
+  check(Number.isSafeInteger(value), name + " must be an integer");
+}
+function string(value, name, max = 128, empty = false) {
+  check(typeof value === "string" && value.length <= max &&
+    (empty || value.trim().length > 0) && !/[\u0000-\u001f]/.test(value),
+  name + " must be " + (empty ? "a" : "a nonempty") + " string of at most " + max + " characters");
+}
+function oneOf(value, allowed, name) {
+  check(allowed.includes(value), name + " must be one of: " + allowed.join(", "));
+}
+function object(value, name) {
+  check(value !== null && typeof value === "object" && !Array.isArray(value), name + " must be an object");
+}
+function component(value, name) {
+  string(value, name);
+  check(/^[A-Za-z0-9_-]+$/.test(value), name + " can contain letters, numbers, underscores and hyphens");
+}
+
+// The Pi's recovery IDs are uuid4().hex: exactly 32 lowercase hexadecimal characters.
+function recoveryId(value) {
+  check(typeof value === "string" && /^[0-9a-f]{32}$/.test(value), "recovery_id must be the 32-character ID from the robot status");
+}
+
+function pcToken(value) {
+  check(typeof value === "string" && PC_MOVEMENT_RULES.token.test(value),
+    "token must be 8 to 80 letters, numbers, underscores or hyphens");
+}
+
+// Movement duration multiplier: a finite number from 0.85 to 3.0 (larger = slower).
+function multiplier(value, name) {
+  const { min, max } = PC_MOVEMENT_RULES.multiplier;
+  check(typeof value === "number" && Number.isFinite(value) && value >= min && value <= max,
+    name + " must be a movement duration multiplier from " + min + " to " + max);
+}
+// { slow, normal, fast }: exactly these three keys, each a multiplier, slow >= normal >= fast.
+function timingProfiles(value) {
+  object(value, "profiles");
+  const keys = Object.keys(value).sort().join(",");
+  check(keys === "fast,normal,slow", "profiles must contain exactly slow, normal and fast");
+  for (const name of PC_MOVEMENT_RULES.speeds) multiplier(value[name], name);
+  check(value.slow >= value.normal && value.normal >= value.fast, "Use slow >= normal >= fast multipliers");
+}
+
+// A physical bus servo ID: integer 0..253. 254 is broadcast and always refused.
+function busId(value, name) {
+  const { min, max } = SERVO_STATUS_RULES.busId;
+  check(value !== 254, name + " must not be 254 (broadcast)");
+  integer(value, name, min, max);
+}
+function busIdList(value) {
+  check(Array.isArray(value) && value.length >= 1 && value.length <= SERVO_STATUS_RULES.maxIdsPerRead,
+    "servo_ids must be a list of 1 to " + SERVO_STATUS_RULES.maxIdsPerRead + " IDs");
+  value.forEach(id => busId(id, "servo ID"));
+  check(new Set(value).size === value.length, "Servo IDs must be unique");
+}
+// The isolation confirmation must be the literal boolean true, never a truthy value.
+function confirmedSingleServo(value) {
+  check(value === true, "single_servo_connected must be true: confirm exactly one bus servo is physically connected");
+}
+// "Action duration (seconds)": finite, 0.1..120; go_forward (forward) 0.5..3.0.
+// Other action-specific limits come from the action files, so the Pi checks those.
+function actionSeconds(action, seconds) {
+  const { seconds: range, forwardSeconds, aliases } = ACTION_TIMING_RULES;
+  number(seconds, "seconds", range.min, range.max);
+  if ((aliases[action] || action) === "go_forward") {
+    check(seconds >= forwardSeconds.min && seconds <= forwardSeconds.max,
+      "go_forward duration must be from " + forwardSeconds.min + " to " + forwardSeconds.max.toFixed(1) + " seconds");
+  }
+}
+function joystickAction(value) {
+  const { joystickActions, aliases } = ACTION_TIMING_RULES;
+  oneOf(value, [...joystickActions, ...Object.keys(aliases)], "action");
+}
+
+function validateCamera(settings) {
+  object(settings, "settings");
+  const allowed = ["backend", "usb_device", "csi_index", "width", "height", "fps"];
+  const keys = Object.keys(settings);
+  check(keys.length > 0 && keys.every(key => allowed.includes(key)), "Unknown or empty camera settings");
+  for (const key of keys) {
+    const value = settings[key];
+    if (key === "backend") oneOf(value, ["usb", "csi"], key);
+    if (key === "width" || key === "height") {
+      integer(value, key, 16, 8192);
+      check(value % 2 === 0, key + " must be even");
+    }
+    if (key === "fps") {
+      number(value, key, 0, 120);
+      check(value > 0, "fps must be greater than zero");
+    }
+    if (key === "csi_index" && value !== "auto") integer(value, key, 0, 2147483647);
+    if (key === "usb_device" && value !== "auto") {
+      if (typeof value === "number") integer(value, key, -1, 2147483647);
+      else {
+        string(value, key, 512);
+        check(value.startsWith("/dev/") && !value.split("/").includes(".."), "usb_device must be an index, auto, or a /dev/ path");
+      }
+    }
+  }
+}
+
+function validateServoIds(ids, hardware) {
+  const count = hardware?.servo_count ?? 253;
+  integer(count, "robot servo_count", 1, 253);
+  check(ids.length > 0, "At least one servo ID is required");
+  ids.forEach(id => integer(id, "servoId", 1, count));
+  check(new Set(ids).size === ids.length, "Servo IDs must be unique");
+}
+
+function validateServoMove(params, hardware, pwm) {
+  const [duration, count, ...pairs] = params;
+  integer(duration, "durationMs", 0, 30000);
+  integer(count, "count", 1, pwm ? 2 : 253);
+  check(pairs.length === count * 2, "count must match the number of servo ID/pulse pairs");
+  const ids = pairs.filter((_, index) => index % 2 === 0);
+  if (pwm) {
+    ids.forEach(id => integer(id, "PWM servoId", 1, 2));
+    check(new Set(ids).size === ids.length, "Servo IDs must be unique");
+  } else validateServoIds(ids, hardware);
+  for (let index = 0; index < pairs.length; index += 2) {
+    const id = pairs[index];
+    const pulse = pairs[index + 1];
+    integer(pulse, "pulse", pwm ? 500 : 0, pwm ? 2500 : 1000);
+    if (!pwm && hardware?.servos?.[id]) {
+      const limits = hardware.servos[id];
+      const min = limits.limit_min ?? 0;
+      const max = limits.limit_max ?? 1000;
+      if (!Number.isFinite(min) || !Number.isFinite(max) || min > max) {
+        throw new AppError("INVALID_ROBOT_RESPONSE", "Robot returned invalid servo limits", 502);
+      }
+      check(pulse >= min && pulse <= max, "pulse is outside configured limits for servo " + id);
+    }
+  }
+}
+
+function needsHardware(method) {
+  return commands[method]?.category === "servos" || commands[method]?.category === "imu";
+}
+
+function validateCommand(method, input = [], hardware) {
+  if (typeof method !== "string" || !Object.hasOwn(commands, method)) {
+    throw new AppError("UNKNOWN_COMMAND", "Unknown command: " + (typeof method === "string" ? method.slice(0, 128) : "(invalid method)"));
+  }
+  check(Array.isArray(input), "Params must be an array");
+  const definition = commands[method];
+  const names = definition.parameters;
+  const rest = names.findIndex(name => name.startsWith("..."));
+  const defaults = definition.defaults || {};
+  const minimum = names.filter(name => !Object.hasOwn(defaults, name)).length;
+  check(input.length >= minimum && (rest >= 0 || input.length <= names.length),
+    "Wrong number of parameters for " + method);
+  const params = [...input];
+  for (let index = params.length; index < names.length; index += 1) {
+    if (Object.hasOwn(defaults, names[index])) params.push(defaults[names[index]]);
+  }
+  if (hardware) {
+    object(hardware.hardware, "robot hardware");
+    if (definition.unsupportedBackends?.includes(hardware.hardware.bus?.backend)) {
+      throw new AppError("UNSUPPORTED_HARDWARE", method + " is unsupported by this robot's bus backend", 501);
+    }
+    if (definition.category === "imu" && hardware.hardware.imu?.backend !== "mpu6050_i2c") {
+      throw new AppError("UNSUPPORTED_HARDWARE", "This IMU API requires mpu6050_i2c", 501);
+    }
+  }
+  const [first, second] = params;
+  switch (method) {
+    case "echo":
+      check(typeof first === "string" && first.length <= 4096, "text must be a string of at most 4096 characters");
+      break;
+    case "add":
+      number(first, "a");
+      number(second, "b");
+      break;
+    case "RunAction":
+      component(first, "actionName");
+      integer(second, "times", 0, Number.MAX_SAFE_INTEGER);
+      break;
+    case "RunActionFrom":
+      component(first, "library");
+      component(second, "actionName");
+      integer(params[2], "times", 0, Number.MAX_SAFE_INTEGER);
+      break;
+    case "StopActionGroup": oneOf(first, ["stopActionGroup"], "command"); break;
+    case "StopBusServo": oneOf(first, ["stopAction"], "command"); break;
+    case "UnloadBusServo": oneOf(first, ["servoPowerDown"], "command"); break;
+    case "LoadBusServo": oneOf(first, ["servoPowerUp"], "command"); break;
+    case "GetBusServosPulse": oneOf(first, ["angularReadback"], "command"); break;
+    case "GetBusServosDeviation": oneOf(first, ["readDeviation"], "command"); break;
+    case "SaveBusServosDeviation": oneOf(first, ["downloadDeviation"], "command"); break;
+    case "SingAndDance": integer(first, "number", 0, 4); break;
+    case "SetAutoStandUp": check(typeof first === "boolean", "enabled must be boolean"); break;
+    case "ApproveRecovery":
+    case "DeclineRecovery": recoveryId(first); break;
+    case "SetPWMServo":
+    case "set_pwm_servo": validateServoMove(params, hardware, true); break;
+    case "SetBusServoPulse": validateServoMove(params, hardware, false); break;
+    case "UnloadBusServoIDs":
+    case "HoldBusServoIDs": validateServoIds(params, hardware); break;
+    case "SetBusServoDeviation":
+      validateServoIds([first], hardware);
+      integer(second, "deviation", -125, 125);
+      break;
+    case "StartPCMovement":
+      oneOf(first, PC_MOVEMENT_RULES.directions, "direction");
+      oneOf(second, PC_MOVEMENT_RULES.speeds, "speed");
+      pcToken(params[2]);
+      break;
+    case "RenewPCMovement": pcToken(first); break;
+    case "StopPCMovement": if (first !== null) pcToken(first); break;
+    case "RunActionWithSpeed":
+      component(first, "action");
+      multiplier(second, "duration_multiplier");
+      integer(params[2], "repeats", 1, 20);
+      component(params[3], "library");
+      break;
+    case "SetMovementTiming": timingProfiles(first); break;
+    case "SetHeadCalibration":
+      integer(first, "tilt", 500, 2500);
+      integer(second, "pan", 500, 2500);
+      break;
+    case "CenterHead": integer(first, "duration_ms", 100, 5000); break;
+    case "LoadFunc": integer(first, "mode", 0, 18); break;
+    case "SetServoCount": integer(first, "count", 1, 253); break;
+    case "SetBoardCommunication": oneOf(first, ["usb", "gpio"], "channel"); break;
+    case "GetBusServosStatus": busIdList(first); break;
+    case "GetSingleBusServoStatus": confirmedSingleServo(first); break;
+    case "SetBusServoID":
+      busId(first, "old_id");
+      busId(second, "new_id");
+      confirmedSingleServo(params[2]);
+      break;
+    case "ActionForDuration":
+      component(first, "action");
+      actionSeconds(first, second);
+      break;
+    case "SetJoystickActionDuration":
+      joystickAction(first);
+      actionSeconds(first, second);
+      break;
+    case "SetCameraConfig": validateCamera(first); break;
+    case "StartIMUCalibration":
+      oneOf(first, ["gyro", "accel6"], "kind");
+      integer(second, "samples", 100, 1000);
+      break;
+    case "CaptureIMUCalibrationPose":
+      string(first, "jobId");
+      oneOf(second, ["x_pos", "x_neg", "y_pos", "y_neg", "z_pos", "z_neg"], "pose");
+      break;
+    case "GetIMUCalibrationStatus":
+      if (first !== null) string(first, "jobId");
+      break;
+    case "SaveIMUCalibration":
+    case "CancelIMUCalibration": string(first, "jobId"); break;
+    case "SetLABValue":
+      object(first, "labValue");
+      check(Object.keys(first).every(key => ["color", "min", "max"].includes(key)), "Unknown LAB setting");
+      string(first.color, "color", 64);
+      for (const key of ["min", "max"]) {
+        check(Array.isArray(first[key]) && first[key].length === 3, key + " must contain three LAB values");
+        first[key].forEach(value => integer(value, key, 0, 255));
+      }
+      check(first.min.every((value, index) => value <= first.max[index]), "LAB min must not exceed max");
+      break;
+    case "SaveLABValue": string(first, "color", 64, true); break;
+    case "SetPoint":
+      oneOf(first, [2, 4, 5], "mode");
+      check(Array.isArray(second) && second.length === 2, "point must be [x, y]");
+      second.forEach(value => number(value, "normalized coordinate", 0, 1));
+      break;
+    case "SetThreshold":
+      oneOf(first, [2, 4, 5], "mode");
+      number(second, "threshold", 0, 1);
+      break;
+    case "GetRGBValue": oneOf(first, [2, 4, 5], "mode"); break;
+    case "SetAPIKey":
+    case "SetLLMKey":
+    case "SetVLLMKey": string(first, "apiKey", 8192); break;
+    default:
+      // Every remaining registered command takes no parameters.
+      check(names.length === 0, "No parameter validator defined for " + method);
+  }
+  return { definition, params };
+}
+
+module.exports = { timingProfiles, validateCommand, needsHardware };

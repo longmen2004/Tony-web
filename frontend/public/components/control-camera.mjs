@@ -1,0 +1,19 @@
+import { esc, icon } from '../ui-core.mjs';
+import { disabled, panelHead } from '../shared/view-helpers.mjs';
+import { selectedMode } from '../controls/modes.mjs';
+
+// This panel stays on the control page in both Action and Function modes.
+export function controlCamera(state) {
+  const status = state.preview ? state.demo ? 'SIMULATED CAMERA' : state.cameraError ? 'STREAM UNAVAILABLE' : 'LIVE CAMERA' : 'CAMERA STANDBY';
+  const mode = selectedMode(state);
+  const source = mode.id === 1 ? state.controlMethod === 'gamepad' ? 'Physical gamepad' : 'Manual PC' : mode.name;
+  return `<section class="panel control-camera">
+    ${panelHead('Robot camera', `${esc(source)} · ${state.controlRunning?'function output':'preview'}`, `<span class="tag">${status}</span>`)}
+    <div class="control-camera-view" data-camera-target>
+      ${state.preview && !state.demo && state.streamUrl && !state.cameraError
+        ? `<img id="camera-feed" src="${esc(state.streamUrl)}" alt="Live robot camera stream">`
+        : `<div class="control-camera-placeholder">${icon('camera')}<strong>${state.preview && state.demo ? 'Demo camera preview' : state.cameraError ? 'Camera stream unavailable' : 'See through your robot’s eyes'}</strong><span>${state.demo ? 'Simulated preview — connect a robot for live video.' : 'Use Start camera to open the live feed.'}</span></div>`}
+    </div>
+    <div class="mode-camera-footer"><span>${state.demo?'Simulated preview':`${state.hardware?.hardware?.camera?.width || '—'} × ${state.hardware?.hardware?.camera?.height || '—'}`} · Camera stays visible across modes</span><button class="button small" data-op="start-preview" ${disabled(state, 'StartCameraPreview')}>${state.preview?'Reconnect camera':'Start camera'}</button></div>
+  </section>`;
+}

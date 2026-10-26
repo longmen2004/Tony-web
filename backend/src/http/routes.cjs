@@ -1,0 +1,241 @@
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const commands = require("../domain/commands/index.cjs");
+const { AppError } = require("../domain/errors.cjs");
+
+function readJson(request, limit, optional = false) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    request.on("error", reject);
+    request.on("aborted", () => reject(new AppError("REQUEST_ABORTED", "Request was interrupted")));
+    request.on("data", chunk => {
+      size += chunk.length;
+      if (size > limit) {
+        failed = true;
+        reject(new AppError("BODY_TOO_LARGE", "Request body is too large", 413));
+      } else if (!failed) chunks.push(chunk);
+    });
+    request.on("end", () => {
+      if (failed) return;
+      if (!size && optional) { resolve({}); return; }
+      if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] || "")) {
+        reject(new AppError("UNSUPPORTED_MEDIA_TYPE", "Use Content-Type: application/json", 415));
+        return;
+      }
+      try {
+        const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!value || Array.isArray(value) || typeof value !== "object") throw new Error();
+        resolve(value);
+      } catch { reject(new AppError("INVALID_JSON", "Body must be a JSON object")); }
+    });
+  });
+}
+
+function createRoutes({ config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, publicDirectory }) {
+  const startedAt = Date.now();
+  const assets = {
+    "/": ["index.html", "text/html; charset=utf-8"],
+    "/index.html": ["index.html", "text/html; charset=utf-8"],
+    "/robots.html": ["index.html", "text/html; charset=utf-8"],
+    "/motion.html": ["index.html", "text/html; charset=utf-8"],
+    "/controls.html": ["index.html", "text/html; charset=utf-8"],
+    "/control": ["index.html", "text/html; charset=utf-8"],
+    "/actions": ["index.html", "text/html; charset=utf-8"],
+    "/vision": ["index.html", "text/html; charset=utf-8"],
+    "/settings": ["index.html", "text/html; charset=utf-8"],
+    "/settings/imu-calibration": ["index.html", "text/html; charset=utf-8"],
+    "/status": ["index.html", "text/html; charset=utf-8"],
+    "/status/set-id": ["index.html", "text/html; charset=utf-8"],
+    "/status/servo-count": ["index.html", "text/html; charset=utf-8"],
+    "/Style.css": ["Style.css", "text/css; charset=utf-8"],
+    "/pageStyle.css": ["Style.css", "text/css; charset=utf-8"],
+    "/app.js": ["app.js", "text/javascript; charset=utf-8"],
+    "/ui-core.mjs": ["ui-core.mjs", "text/javascript; charset=utf-8"],
+    "/views.mjs": ["views.mjs", "text/javascript; charset=utf-8"],
+    "/demo.mjs": ["demo.mjs", "text/javascript; charset=utf-8"],
+    "/demo-recovery.mjs": ["demo-recovery.mjs", "text/javascript; charset=utf-8"],
+    "/demo-timing.mjs": ["demo-timing.mjs", "text/javascript; charset=utf-8"],
+    "/tokens.css": ["tokens.css", "text/css; charset=utf-8"],
+    "/control.css": ["control.css", "text/css; charset=utf-8"],
+    "/status.css": ["status.css", "text/css; charset=utf-8"],
+    "/mark.svg": ["mark.svg", "image/svg+xml"],
+    "/robot-studio.svg": ["robot-studio.svg", "image/svg+xml"],
+    "/robot.svg": ["robot.svg", "image/svg+xml"],
+    // Robot photos for the guided IMU calibration (components/imu-calibration.mjs).
+    "/imag/robot_front.jpg": ["imag/robot_front.jpg", "image/jpeg"],
+    "/imag/robot_back.jpg": ["imag/robot_back.jpg", "image/jpeg"],
+    "/imag/robot_left.jpg": ["imag/robot_left.jpg", "image/jpeg"],
+    "/imag/robot_right.jpg": ["imag/robot_right.jpg", "image/jpeg"]
+  };
+  // Explicit module list: serve the frontend's files without exposing other folders.
+  const frontendModules = [
+    'pages/overview.mjs', 'pages/control.mjs', 'pages/actions.mjs',
+    'pages/vision.mjs', 'pages/settings.mjs',
+    'components/robot-stage.mjs', 'components/activity-list.mjs',
+    'shared/view-helpers.mjs', 'shared/connection-notice.mjs',
+    'components/control-camera.mjs', 'controls/held-movement.mjs',
+    'controls/modes.mjs', 'controls/head-control.mjs', 'controls/mode-controller.mjs',
+    'components/mode-settings.mjs', 'controls/movement-timing.mjs',
+    'components/imu-calibration.mjs', 'components/imu-validation.mjs',
+    'controls/recovery-monitor.mjs', 'components/recovery-status.mjs', 'components/recovery-panel.mjs', 'components/feedback-panel.mjs',
+    // Status page, servo setup, board connection and per-action durations.
+    'pages/status.mjs', 'components/servo-diagram.mjs', 'components/servo-setup.mjs', 'components/board-communication.mjs',
+    'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs'
+  ];
+  for (const file of frontendModules) {
+    assets['/' + file] = [file, 'text/javascript; charset=utf-8'];
+  }
+  return async function handle(request, response) {
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Referrer-Policy", "no-referrer");
+    response.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' http: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
+    function json(status, value) {
+      response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+      response.end(request.method === "HEAD" ? undefined : JSON.stringify(value));
+    }
+    function allow(methods) {
+      const method = request.method === "HEAD" ? "GET" : request.method;
+      if (!methods.includes(method)) {
+        response.setHeader("Allow", methods.join(", "));
+        throw new AppError("METHOD_NOT_ALLOWED", "Method not allowed", 405);
+      }
+    }
+    try {
+      const origin = request.headers.origin;
+      const ownOrigin = "http://" + request.headers.host;
+      if (origin && origin !== ownOrigin && origin !== config.frontendOrigin) {
+        throw new AppError("ORIGIN_NOT_ALLOWED", "Origin is not allowed", 403);
+      }
+      if (origin && origin === config.frontendOrigin) {
+        response.setHeader("Access-Control-Allow-Origin", origin);
+        response.setHeader("Vary", "Origin");
+      }
+      if (request.method === "OPTIONS") {
+        response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        response.writeHead(204);
+        response.end();
+        return;
+      }
+      const url = new URL(request.url, "http://localhost");
+      const pathname = url.pathname;
+      // The old Sensors page moved to Settings → IMU Calibration.
+      if (pathname === "/sensors" || pathname === "/sensors/") {
+        allow(["GET"]);
+        response.writeHead(302, { Location: "/settings/imu-calibration" });
+        response.end();
+        return;
+      }
+      if (Object.hasOwn(assets, pathname)) {
+        allow(["GET"]);
+        const [name, type] = assets[pathname];
+        const content = await fs.readFile(path.join(publicDirectory, name));
+        response.writeHead(200, { "Content-Type": type });
+        response.end(request.method === "HEAD" ? undefined : content);
+        return;
+      }
+      if (pathname === "/api/health") {
+        allow(["GET"]);
+        json(200, { status: "ok", uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), commands: Object.keys(commands).length });
+        return;
+      }
+      if (pathname === "/api/commands") {
+        allow(["GET"]);
+        const entries = Object.entries(commands).map(([method, definition]) => ({ method, ...definition }));
+        json(200, { commands: entries });
+        return;
+      }
+      if (pathname === "/api/robots" || pathname === "/api/state") {
+        allow(["GET"]);
+        json(200, { robots: repository.getAllRobots(), discovery: robotService.getState() });
+        return;
+      }
+      if (pathname === "/api/discover" || pathname === "/discover") {
+        allow(pathname === "/discover" ? ["GET"] : ["POST"]);
+        if (request.method === "POST") {
+          const body = await readJson(request, config.maxBodyBytes, true);
+          if (Object.keys(body).length) throw new AppError("INVALID_PARAMS", "Discovery does not accept parameters");
+        }
+        const robots = await robotService.discoverAndSaveRobots();
+        const value = { robots, discovery: robotService.getState() };
+        if (pathname === "/discover") value.ips = robots.filter(robot => robot.online && robot.status !== "conflict").map(robot => robot.ip);
+        json(200, value);
+        return;
+      }
+      const match = /^\/api\/robots\/([^/]+)(?:\/(commands|health|manual-movement|movement-timing|control|program-status|servo-status|servo-setup))?$/.exec(pathname);
+      if (match) {
+        let id;
+        try { id = decodeURIComponent(match[1]); } catch { throw new AppError("INVALID_ROBOT_ID", "Invalid robot ID"); }
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new AppError("INVALID_ROBOT_ID", "Invalid robot ID");
+        if (match[2] === 'program-status') {
+          allow(['GET']);
+          json(200, await programService.run(id, 'status'));
+        } else if (match[2] === 'control') {
+          allow(['POST']);
+          repository.requireRobot(id);
+          json(200, await controlService.handle(id, await readJson(request, config.maxBodyBytes)));
+        } else if (match[2] === 'servo-status') {
+          // Measured positions for the Status page: batched, never overlapping.
+          allow(['POST']);
+          repository.requireRobot(id);
+          const body = await readJson(request, config.maxBodyBytes);
+          if (Object.keys(body).some(key => key !== 'ids')) throw new AppError('INVALID_PARAMS', 'Only ids is accepted');
+          manualMovement.checkBusRead(id, 'GetBusServosPulse'); // same servo bus as the gait
+          json(200, await servoStatus.readPositions(id, body.ids));
+        } else if (match[2] === 'servo-setup') {
+          // Isolated single-servo diagnostic and ID change (USB + confirmation checked here).
+          allow(['POST']);
+          repository.requireRobot(id);
+          json(200, await servoStatus.setup(id, await readJson(request, config.maxBodyBytes)));
+        } else if (match[2] === 'movement-timing') {
+          // Save Slow/Normal/Fast multipliers: stops movement and waits for idle first.
+          allow(['POST']);
+          repository.requireRobot(id);
+          const body = await readJson(request, config.maxBodyBytes);
+          if (Object.keys(body).some(key => key !== 'profiles')) throw new AppError('INVALID_PARAMS', 'Only profiles is accepted');
+          json(200, await manualMovement.saveTiming(id, body.profiles));
+        } else if (match[2] === 'manual-movement') {
+          allow(['POST']);
+          repository.requireRobot(id);
+          json(200, await manualMovement.handle(id, await readJson(request, config.maxBodyBytes)));
+        } else if (match[2] === "commands") {
+          allow(["POST"]);
+          const body = await readJson(request, config.maxBodyBytes);
+          if (Object.keys(body).some(key => !["method", "params"].includes(key))) {
+            throw new AppError("INVALID_PARAMS", "Only method and params are accepted");
+          }
+          // Some methods need the checks of their own route (see routeOnly in the catalog).
+          const routeOnly = typeof body.method === "string" && Object.hasOwn(commands, body.method) && commands[body.method].routeOnly;
+          if (routeOnly) throw new AppError("USE_DEDICATED_ROUTE", body.method + " is only available through /api/robots/:id/" + routeOnly);
+          manualMovement.checkBusRead(id, body.method); // joint reads wait while a key walks
+          const result = await commandService.sendCommand(id, body.method, body.params === undefined ? [] : body.params);
+          json(200, { robotId: id, method: body.method, result });
+        } else if (match[2] === "health") {
+          allow(["GET"]);
+          json(200, { robotId: id, ...await commandService.checkHealth(id) });
+        } else {
+          allow(["GET"]);
+          const robot = repository.getRobot(id);
+          if (!robot) throw new AppError("ROBOT_NOT_FOUND", "Robot not found", 404);
+          json(200, { robot });
+        }
+        return;
+      }
+      throw new AppError("NOT_FOUND", "Route not found", 404);
+    } catch (error) {
+      if (response.destroyed || response.headersSent) return;
+      const known = error instanceof AppError;
+      const value = { error: {
+        code: known ? error.code : "INTERNAL_ERROR",
+        message: known ? error.message : "Internal server error"
+      } };
+      if (known && error.details !== undefined) value.error.details = error.details;
+      json(known ? error.status : 500, value);
+    }
+  };
+}
+
+module.exports = { createRoutes, readJson };
