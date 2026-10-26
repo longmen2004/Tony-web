@@ -167,3 +167,34 @@ test('mode switch and Gamepad wait for PC movement to report active:false before
   assert.ok(calls.lastIndexOf('GetPCMovementStatus') < calls.indexOf('UnloadFunc'), 'unload only after active:false');
   assert.equal(calls.at(-1), 'ssh:startGamepad');
 });
+
+test('Gamepad control pauses joint reads (same servo bus as the gait) until it is stopped', async () => {
+  const { createManualMovementService } = require('../src/services/manualMovementService.cjs');
+  const movement = createManualMovementService({ commandService: { async sendCommand(id, method) { return method === 'GetPCMovementStatus' ? { active: false } : []; } } });
+  const programService = { async run(id, action) { return action === 'status' ? { gamepadConnected: true } : { accepted: true }; } };
+  const service = createControlService({ commandService: { async sendCommand() { return []; } }, manualMovement: movement, programService });
+  assert.doesNotThrow(() => movement.checkBusRead('r', 'GetBusServosPulse'));
+  await service.handle('r', { action: 'start', mode: 1, method: 'gamepad' });
+  assert.throws(() => movement.checkBusRead('r', 'GetBusServosPulse'), { code: 'MOTION_ACTIVE' });
+  assert.doesNotThrow(() => movement.checkBusRead('r', 'GetIMUData'), 'only joint reads are paused');
+  await service.handle('r', { action: 'stop' });
+  assert.doesNotThrow(() => movement.checkBusRead('r', 'GetBusServosPulse'));
+  // Manual PC never marks the gamepad.
+  await service.handle('r', { action: 'start', mode: 1, method: 'pc' });
+  assert.doesNotThrow(() => movement.checkBusRead('r', 'GetBusServosPulse'));
+});
+
+test('a gamepad stop that fails keeps joint reads paused', async () => {
+  const { createManualMovementService } = require('../src/services/manualMovementService.cjs');
+  const movement = createManualMovementService({ commandService: { async sendCommand(id, method) { return method === 'GetPCMovementStatus' ? { active: false } : []; } } });
+  let failPause = false;
+  const programService = { async run(id, action) {
+    if (action === 'pauseGamepad' && failPause) throw new AppError('SSH_FAILED', 'ssh failed', 502);
+    return action === 'status' ? { gamepadConnected: true } : { accepted: true };
+  } };
+  const service = createControlService({ commandService: { async sendCommand() { return []; } }, manualMovement: movement, programService });
+  await service.handle('r', { action: 'start', mode: 1, method: 'gamepad' });
+  failPause = true;
+  await assert.rejects(service.handle('r', { action: 'stop' }), { code: 'STOP_UNCONFIRMED' });
+  assert.throws(() => movement.checkBusRead('r', 'GetBusServosPulse'), { code: 'MOTION_ACTIVE' });
+});

@@ -104,6 +104,12 @@ const heldMovement = createHeldMovement({
 // Background robot reads wait while the body moves (controls/motion-quiet.mjs).
 const motionQuiet = createMotionQuiet();
 const bodyMoving = () => motionQuiet.quiet(heldMovement.active || !!activeActionToken);
+// Gamepad control: joystick.service walks the robot by itself, so the page cannot see
+// when the body moves. Joint reads use the same servo bus as its gait frames, so they
+// wait for the whole time Gamepad control runs (also when another tab started it).
+const gamepadRunning = () => ((state.robotMode || 1) === 1 && state.controlMethod === 'gamepad' && !!state.controlRunning)
+  || state.programStatus?.gamepadService === 'active';
+const busQuiet = () => bodyMoving() || gamepadRunning();
 const directionLabels = { forward: 'forward', backward: 'backward', rotate_left: 'rotate left', rotate_right: 'rotate right', shift_left: 'shift left', shift_right: 'shift right' };
 // The timing of the key press being held, e.g. " · 1 s per action (×2.00)".
 function keyTimingText() {
@@ -182,7 +188,7 @@ $('#recovery-dialog').addEventListener('close', () => recoveryMonitor.dismiss())
 const robotPath = suffix => `/api/robots/${encodeURIComponent(state.robot.id)}/${suffix}`;
 const servoPoller = createServoStatusPoller({
   state,
-  wanted: () => state.page === 'status' && state.statusTab === 'positions' && active() && !document.hidden && !state.busy && !bodyMoving(),
+  wanted: () => state.page === 'status' && state.statusTab === 'positions' && active() && !document.hidden && !state.busy && !busQuiet(),
   read: async ids => {
     if (state.demo) { await new Promise(resolve => setTimeout(resolve, 200)); return state.demoClient.servoStatus(ids); }
     if (!hasCommand(state.catalog, 'GetBusServosStatus', state.hardware)) throw Object.assign(new Error('This gateway does not provide GetBusServosStatus.'), { code: 'GATEWAY_UNSUPPORTED' });
@@ -352,9 +358,9 @@ function updateSensorDom() {
 function $$(selector) { return [...document.querySelectorAll(selector)]; }
 
 async function telemetry({ rerender = false } = {}) {
-  // While the body moves, joint reads would share the servo bus with the gait and
-  // could delay renewals; the fall-recovery status has its own poll (recoveryTick).
-  if (!active() || state.polling || bodyMoving()) return;
+  // While the body moves (held key, button action or Gamepad control), joint reads would
+  // share the servo bus with the gait; the fall-recovery status has its own poll (recoveryTick).
+  if (!active() || state.polling || busQuiet()) return;
   state.polling = true; const epoch = state.epoch; const started = performance.now();
   const methods = ['GetBusServosPulse', 'GetIMUData', 'GetAutoStandUpStatus'];
   try {

@@ -44,7 +44,8 @@ const STEP_ACTIONS = {
 };
 
 // Joint-position reads ask every servo over the same bus the walking gait writes to,
-// so they can delay gait frames. They are refused while a key press is walking.
+// so they can delay gait frames. They are refused while a key press is walking and
+// while Gamepad control runs (joystick.service plays its gait on the same bus).
 const BUS_READS_PAUSED_WHILE_WALKING = ['GetBusServosPulse'];
 // A press counts as walking until this long after its last start/renewal: the Pi lease
 // (1.8 s) has then run out, so a press that was never stopped cannot block reads forever.
@@ -345,10 +346,14 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
   async function close() {
     await Promise.allSettled([...playSessions].map(([id, session]) => stopPlay(id, session)));
   }
-  // Is a held key walking on this robot right now (started/renewed recently)?
+  // Gamepad control (joystick.service) walks by itself; controlService marks it on/off.
+  const gamepads = new Set();
+  function setGamepad(robotId, running) { if (running) gamepads.add(robotId); else gamepads.delete(robotId); }
+  // Can the body be walking on this robot right now (held key started/renewed recently,
+  // or Gamepad control running)?
   function isWalking(robotId) {
     const held = keyPresses.get(robotId);
-    return !!held && now() - held.seenAt < WALKING_GRACE_MS;
+    return gamepads.has(robotId) || (!!held && now() - held.seenAt < WALKING_GRACE_MS);
   }
   // Refuse a joint-position read while walking (nothing is sent to the robot).
   function checkBusRead(robotId, method) {
@@ -356,7 +361,7 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
       throw new AppError('MOTION_ACTIVE', 'Joint position reads wait while the robot walks: they share the servo bus with the gait.', 409);
     }
   }
-  return { handle, close, stopAll, status, saveTiming, isWalking, checkBusRead };
+  return { handle, close, stopAll, status, saveTiming, isWalking, checkBusRead, setGamepad };
 }
 
 module.exports = { createManualMovementService };

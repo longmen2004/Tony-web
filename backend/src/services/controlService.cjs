@@ -38,6 +38,8 @@ function createControlService({ commandService, manualMovement, programService }
       attempt('StopFunc', () => send(id, 'StopFunc')),
       attempt('StopActionGroup', () => send(id, 'StopActionGroup', ['stopActionGroup']))
     ]);
+    // The gamepad no longer walks (or its stop failed and was reported): joint reads may run again.
+    if (!failed.includes('gamepad service')) manualMovement.setGamepad?.(id, false);
     // 2. A held/one-click movement session stops its action and then requests
     //    stand_slow. This runs AFTER StopActionGroup so nothing cancels the stand.
     await attempt('manual movement', () => manualMovement.stopAll(id));
@@ -98,7 +100,8 @@ function createControlService({ commandService, manualMovement, programService }
         await stopEverything(id); guard();
         await send(id, 'LoadFunc', [mode]); guard();
         await send(id, 'StartFunc'); guard();
-        if (gamepad) { await programService.run(id, 'startGamepad'); guard(); }
+        // Marked before starting: joint reads must not hit the bus while it walks.
+        if (gamepad) { manualMovement.setGamepad?.(id, true); await programService.run(id, 'startGamepad'); guard(); }
         return { started: true, mode, method: mode === 1 ? method : null };
       } catch (error) {
         // Never leave a half-started mode running.
