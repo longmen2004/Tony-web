@@ -50,7 +50,9 @@ const BUS_READS_PAUSED_WHILE_WALKING = ['GetBusServosPulse'];
 // (1.8 s) has then run out, so a press that was never stopped cannot block reads forever.
 const WALKING_GRACE_MS = 3000;
 
-function createManualMovementService({ commandService, wait = ms => new Promise(resolve => setTimeout(resolve, ms)), idleTimeoutMs = 20000, stepTimeoutMs = 130000, standOptions = {}, now = () => Date.now() }) {
+// trace (optional): called once per held-key start/renew/stop with its timing, for the
+// live walking investigation (MOVEMENT_TRACE in config.cjs). It never changes behavior.
+function createManualMovementService({ commandService, wait = ms => new Promise(resolve => setTimeout(resolve, ms)), idleTimeoutMs = 20000, stepTimeoutMs = 130000, standOptions = {}, now = () => Date.now(), trace = null }) {
   const send = (robotId, method, params = []) => commandService.sendCommand(robotId, method, params);
   const cancelledTokens = new Map(); // "robot:token" -> expiry time; a released key cannot start later
   const playSessions = new Map();    // robotId -> action-library playback session
@@ -304,6 +306,26 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     }
   }
 
+  // Held-key requests, timed for the trace: arrival gap since the previous request of the
+  // same press (a browser/network stall shows here) and the time spent answering it.
+  const lastArrival = new Map(); // token -> time the previous start/renew/stop arrived
+  async function traced(robotId, body, run) {
+    if (!trace || !['start', 'renew', 'stop'].includes(body.action)) return run();
+    const arrived = now();
+    const gapMs = lastArrival.has(body.token) ? arrived - lastArrival.get(body.token) : null;
+    if (body.action === 'stop') lastArrival.delete(body.token); else lastArrival.set(body.token, arrived);
+    if (lastArrival.size > 50) lastArrival.delete(lastArrival.keys().next().value);
+    const event = { at: new Date(arrived).toISOString(), robotId, action: body.action, token: body.token.slice(0, 8), direction: body.direction, gapMs };
+    try {
+      const result = await run();
+      trace({ ...event, ms: now() - arrived, ok: true, stopped: result?.stopped || undefined });
+      return result;
+    } catch (error) {
+      trace({ ...event, ms: now() - arrived, ok: false, code: error.code, message: error.message });
+      throw error;
+    }
+  }
+
   async function handle(robotId, body) {
     const { action, token } = body;
     const allowed = ['action', 'token', 'direction', 'library', 'actionName', 'times', 'seconds'];
@@ -311,9 +333,9 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
       throw new AppError('INVALID_PARAMS', 'Use start, renew, stop, step, play or duration with an 8-80 character movement token.');
     }
     if (Object.keys(body).some(key => !allowed.includes(key))) throw new AppError('INVALID_PARAMS', 'Unknown movement field.');
-    if (action === 'start') return start(robotId, body);
-    if (action === 'renew') return renew(robotId, token);
-    if (action === 'stop') return stop(robotId, token);
+    if (action === 'start') return traced(robotId, body, () => start(robotId, body));
+    if (action === 'renew') return traced(robotId, body, () => renew(robotId, token));
+    if (action === 'stop') return traced(robotId, body, () => stop(robotId, token));
     if (action === 'step') return step(robotId, body);
     if (action === 'duration') return duration(robotId, body);
     return play(robotId, body);
