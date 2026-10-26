@@ -50,7 +50,7 @@ test('gamepad start checks the physical controller and starts joystick.service l
 
 test('invalid control requests never reach the robot', async () => {
   const { service, calls } = setup();
-  for (const body of [{ action: 'reboot' }, { action: 'start', mode: 0 }, { action: 'start', mode: 19 }, { action: 'start', mode: 1 }, { action: 'start', mode: 1, method: 'joystick' }, { action: 'stop', extra: 1 }]) {
+  for (const body of [{ action: 'poweroff' }, { action: 'start', mode: 0 }, { action: 'start', mode: 19 }, { action: 'start', mode: 1 }, { action: 'start', mode: 1, method: 'joystick' }, { action: 'stop', extra: 1 }]) {
     await assert.rejects(service.handle('r', body), { code: 'INVALID_PARAMS' });
   }
   assert.deepEqual(calls, []);
@@ -126,6 +126,25 @@ test('restart restarts the program even when a hung program cannot confirm stop'
   const { service, calls } = setup({ send: async () => { throw new Error('robot program not answering'); } });
   assert.deepEqual(await service.handle('r', { action: 'restart' }), { restarting: true });
   assert.equal(calls.at(-1), 'ssh:restart');
+});
+
+test('reboot stops every task first, then reboots the Pi over SSH, even if the program is hung', async () => {
+  const { service, calls } = setup();
+  assert.deepEqual(await service.handle('r', { action: 'reboot' }), { rebooting: true });
+  assert.ok(calls.indexOf('manual.stopAll') < calls.indexOf('ssh:reboot'), 'movement stops before the reboot');
+  assert.equal(calls.at(-1), 'ssh:reboot');
+  const hung = setup({ send: async () => { throw new Error('robot program not answering'); } });
+  assert.deepEqual(await hung.service.handle('r', { action: 'reboot' }), { rebooting: true });
+  assert.equal(hung.calls.at(-1), 'ssh:reboot');
+});
+
+test('the reboot command is fixed and scheduled so SSH can answer first', async () => {
+  const executed = [];
+  const repository = { requireRobot: () => ({ ip: '192.168.0.205' }) };
+  const config = { sshKeyPath: 'C:/key', sshUser: 'pi', sshRobotAddress: '192.168.0.205' };
+  const service = createRobotProgramService({ config, repository, execute: (file, args, options, done) => { executed.push(args.at(-1)); done(null, ''); } });
+  assert.deepEqual(await service.run('r', 'reboot'), { accepted: true, action: 'reboot' });
+  assert.match(executed[0], /systemd-run --on-active=2 systemctl reboot/);
 });
 
 test('program service uses fixed commands and never reboots the Raspberry Pi', async () => {

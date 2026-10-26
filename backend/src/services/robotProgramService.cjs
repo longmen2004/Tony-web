@@ -7,6 +7,9 @@ const remoteCommands = {
   pauseGamepad: 'sudo -n systemctl stop joystick.service',
   startGamepad: 'sudo -n systemctl start joystick.service',
   restart: 'sudo -n systemctl stop joystick.service && sudo -n systemctl restart tonypi.service',
+  // Whole-system reboot (Control page "Reboot system", only after the user confirms).
+  // The reboot is scheduled 2 s later so this SSH command can answer before the link drops.
+  reboot: 'sudo -n systemctl stop joystick.service; sudo -n systemd-run --on-active=2 systemctl reboot',
   status: "python3 -c 'import json,pathlib,subprocess; active=lambda name: subprocess.run([\"systemctl\",\"is-active\",name],capture_output=True,text=True).stdout.strip(); p=pathlib.Path(\"/sys/class/input/js0/device/name\"); print(json.dumps({\"program\":active(\"tonypi.service\"),\"gamepadService\":active(\"joystick.service\"),\"gamepadConnected\":pathlib.Path(\"/dev/input/js0\").exists(),\"gamepadName\":p.read_text().strip() if p.exists() else None}))'"
 };
 

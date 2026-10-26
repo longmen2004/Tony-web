@@ -26,7 +26,7 @@ Select **Explore demo** to try the complete interface without sending commands t
 | Page | Path | Features |
 | --- | --- | --- |
 | Overview | `/` | Hardware inventory, reference illustration, joint feedback, IMU/link summary |
-| Robot control | `/control` | Sidebar of the robot's 18 modes, large camera with compact controls, Start/Stop, Manual PC and Gamepad tabs, AUTO stand up, Reset robot, Restart program |
+| Robot control | `/control` | Sidebar of the robot's 18 modes, large camera with compact controls, Start/Stop, Manual PC and Gamepad tabs, AUTO stand up, Reboot system |
 | Actions & dance | `/actions` | Presets, search/filter, repetitions, local poses and action shortcuts, automatic stand-up status and manual stand-up recovery, activity |
 | Camera & vision | `/vision` | Explicit camera preview, behavior sessions, normalized target/threshold |
 | Status | `/status`, `/status/set-id`, `/status/servo-count` | Measured servo positions on a robot diagram + exact ID list, isolated single-servo ID change, configured servo count |
@@ -136,11 +136,11 @@ The app polls read-only position/IMU/recovery data only after a robot has been s
 - **Global bar:**
   - **AUTO stand up** asks for confirmation before changing.
   - **Stop** stops every task and works even while another request is pending.
-  - **Reset robot** stops tasks and requests `stand_slow`, keeping AUTO stand up as it was.
+  - **Reboot system** (one button; replaces the former Reset robot and Restart program buttons on this page) asks for confirmation and warns to hold or support the robot. The gateway then stops every mode and movement and reboots the whole Raspberry Pi over SSH (`systemd-run --on-active=2 systemctl reboot`, so SSH can answer first). The robot is offline for about a minute; a hung program does not prevent the reboot. Not yet verified on the robot; it needs passwordless `sudo` for `systemd-run` on the Pi.
   - Stop, mode switches, Gamepad and Reset first stop PC movement and **wait until the Pi reports `active:false`**. An error reported by the Pi is shown, and the switch does not continue.
-  - **Restart program** asks for confirmation. It then restarts only the robot application (`tonypi.service`), never the Raspberry Pi.
+  - **Restart program** (Settings → Board connection only) asks for confirmation. It then restarts only the robot application (`tonypi.service`), not the Raspberry Pi.
 
-Gamepad control and Restart program use fixed SSH commands from the gateway to `pi@192.168.0.205`, with the key `~/.ssh/codex_hiwonder_ed25519`. You can change these with `ROBOT_SSH_ADDRESS` and `ROBOT_SSH_KEY`. Without SSH, the other modes still start and stop through the robot API. Gamepad and Restart then report that program control is unavailable.
+Gamepad control, Restart program and Reboot system use fixed SSH commands from the gateway to `pi@192.168.0.205`, with the key `~/.ssh/codex_hiwonder_ed25519`. You can change these with `ROBOT_SSH_ADDRESS` and `ROBOT_SSH_KEY`. Without SSH, the other modes still start and stop through the robot API. Gamepad, Restart and Reboot then report that program control is unavailable.
 
 AI keys are entered in password fields and are not saved to browser storage, displayed from the robot, included in exports, or logged by the UI. The gateway has no user authentication; retain its localhost default for local operation.
 
@@ -296,6 +296,6 @@ Not verified on hardware: whether the bus reads were the cause of the visible pa
 npm test
 ```
 
-Tests use simulated robots and SSH. They check backend contracts, discovery/validation, all page routes and module assets, frontend payload compatibility, URL sanitization, stored-record validation and local demo isolation. They also cover the Control page rules: selecting never starts a mode, Stop cancels a pending Start, a second Stop joins the first, Reset keeps AUTO stand up, Restart never reboots the Pi, and head control moves gradually and stops on release. Mode 1 recovery tests cover the stages, the input pause, the single Continue / Stay stopped request, timeouts, stale IDs, invalidation and older Pi software. Browser QA exercises demo operation without sending physical robot commands. Live camera output per mode, head direction and limits, gamepad hand-over, Reset and Restart still require verification on the connected robot.
+Tests use simulated robots and SSH. They check backend contracts, discovery/validation, all page routes and module assets, frontend payload compatibility, URL sanitization, stored-record validation and local demo isolation. They also cover the Control page rules: selecting never starts a mode, Stop cancels a pending Start, a second Stop joins the first, Reboot asks first and stops every task before rebooting the Pi, Restart program never reboots it, and head control moves gradually and stops on release. Mode 1 recovery tests cover the stages, the input pause, the single Continue / Stay stopped request, timeouts, stale IDs, invalidation and older Pi software. Browser QA exercises demo operation without sending physical robot commands. Live camera output per mode, head direction and limits, gamepad hand-over, Reset and Restart still require verification on the connected robot.
 
 Frontend files live in `frontend/public`. Edit `tokens.css` for the theme, `pages/*.mjs` for page layouts, and `app.js` for interactions. `views.mjs` is the page registry. See [frontend/BEGINNER_GUIDE.md](frontend/BEGINNER_GUIDE.md) for a guided introduction. Backend route changes require a server restart; frontend changes need a browser refresh. See [backend/README.md](backend/README.md) for LAN discovery and gateway configuration.

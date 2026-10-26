@@ -2,7 +2,7 @@
 // Buttons carry data-op / data-robot-mode / data-head attributes; app.js and
 // controls/mode-controller.mjs react to those clicks.
 //
-// Layout:  global bar (AUTO stand up, Stop, Reset, Restart)
+// Layout:  global bar (AUTO stand up, Stop, Reboot system)
 //          sidebar with the 18 modes | stage: camera + control rail side by side
 //          (golden ratio, ~62 : 38; stacked on narrow screens), then Walking speed.
 //          Sizes come from the spacing/type scale at the top of control.css.
@@ -73,7 +73,7 @@ export function control(state) {
   return `${connectionNotice(state)}<div class="mode-studio">
     <div class="mode-global-bar">
       <button class="mode-auto" data-op="confirm-auto" role="switch" aria-checked="${!!state.recovery?.enabled}" ${autoDisabled}><span class="mode-switch" aria-hidden="true"></span>AUTO stand up <strong id="mode-auto-state">${state.recovery ? state.recovery.enabled?'On':'Off':'Unavailable'}</strong></button>
-      <div class="mode-button-row"><button class="mode-stop" data-op="mode-stop" ${!connected?'disabled':''}>■ Stop</button><button data-op="mode-reset" ${!connected||busy?'disabled':''}>Reset robot</button><button data-op="confirm-restart" ${!connected||busy?'disabled':''}>Restart program</button></div>
+      <div class="mode-button-row"><button class="mode-stop" data-op="mode-stop" ${!connected?'disabled':''}>■ Stop</button><button data-op="confirm-reboot" ${!connected||busy?'disabled':''}>${icon('refresh')} Reboot system</button></div>
     </div>
     <div class="mode-layout">
       <aside class="mode-sidebar"><span class="mode-eyebrow">ROBOT MODES / 18</span><nav aria-label="Robot modes">${robotModes.map(item => `<button data-robot-mode="${item.id}" class="${item.id===mode.id?'selected':''}" ${item.id===mode.id?'aria-current="page"':''}><small>${String(item.id).padStart(2,'0')}</small><span>${esc(item.name)}</span></button>`).join('')}</nav></aside>

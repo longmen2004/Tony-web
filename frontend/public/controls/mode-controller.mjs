@@ -8,7 +8,8 @@ import { requestApi, safeCameraUrl } from '../ui-core.mjs';
 //   * Selecting a mode never starts it. If something is running, it is stopped first.
 //   * Start is the only way to run a mode.
 //   * Stop always works, even while another request is still in progress.
-//   * Reset keeps the AUTO stand up setting; Restart restarts only the robot program.
+//   * Reset keeps the AUTO stand up setting; Restart restarts only the robot program
+//     (Settings → Board connection); Reboot system (Control page) restarts the whole Pi.
 //
 // `ctx` is supplied by app.js (and by the tests), so this file has no hidden globals.
 export function createModeController(ctx) {
@@ -162,6 +163,24 @@ export function createModeController(ctx) {
       });
   }
 
+  // Control page "Reboot system": reboots the whole Raspberry Pi (replaces the separate
+  // Reset robot / Restart program buttons there). Always asks first.
+  function confirmReboot() {
+    releaseBody(); stopHead();
+    openEditor('Reboot the whole system?',
+      '<p>Every mode and movement stops, then the Raspberry Pi restarts. The robot is offline for about a minute and the camera stops.</p><p><strong>Hold or support the robot first:</strong> while the Pi restarts nothing controls the servos, so the robot may sag or fall.</p><p>The page finds the robot again when it is back. Press Start to run a mode after that.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Reboot system</button></div>',
+      async () => {
+        closeEditor();
+        pause();
+        await runWrite('Reboot system', async () => {
+          await controlRequest('reboot');
+          restarted();
+          state.preview = false; state.streamUrl = null; state.cameraAttempted = true;
+          state.positions = []; state.imu = null; state.recovery = null; state.programStatus = null;
+        }, { stop: true, message: 'Reboot accepted. The robot is offline for about a minute; reconnect when it is back.' });
+      });
+  }
+
   async function loadLAB() {
     const raw = await command('GetLABValue');
     const data = raw?.color_range || raw;
@@ -192,6 +211,7 @@ export function createModeController(ctx) {
       case 'mode-reset': return reset();
       case 'confirm-auto': return confirmAuto();
       case 'confirm-restart': return confirmRestart();
+      case 'confirm-reboot': return confirmReboot();
       case 'program-status': try { await status(); render(); } catch (error) { toast(error.message, 'error'); } return;
       case 'mode-lab-load': return runWrite('Read LAB profiles', loadLAB);
       case 'mode-target': return applyTarget();
@@ -210,4 +230,4 @@ export function createModeController(ctx) {
 }
 
 // Operations handled by this controller (app.js forwards these data-op values here).
-export const modeOperations = ['mode-start', 'mode-stop', 'mode-reset', 'confirm-auto', 'confirm-restart', 'program-status', 'mode-target', 'mode-lab-load', 'mode-lab-apply', 'mode-lab-save'];
+export const modeOperations = ['mode-start', 'mode-stop', 'mode-reset', 'confirm-auto', 'confirm-restart', 'confirm-reboot', 'program-status', 'mode-target', 'mode-lab-load', 'mode-lab-apply', 'mode-lab-save'];

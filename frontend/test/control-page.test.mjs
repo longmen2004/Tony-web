@@ -27,7 +27,9 @@ test('sidebar lists all 18 modes and every mode keeps the camera visible', () =>
     assert.equal(html.match(/data-robot-mode="/g).length, 18);
     assert.ok(html.includes('control-camera-view'), `camera missing in mode ${mode.id}`);
     assert.ok(html.includes('data-op="mode-start"'), `Start missing in mode ${mode.id}`);
-    for (const global of ['data-op="confirm-auto"', 'data-op="mode-stop"', 'data-op="mode-reset"', 'data-op="confirm-restart"']) assert.ok(html.includes(global));
+    for (const global of ['data-op="confirm-auto"', 'data-op="mode-stop"', 'data-op="confirm-reboot"']) assert.ok(html.includes(global));
+    // Reset robot and Restart program are merged into the one Reboot system button.
+    assert.ok(!html.includes('data-op="mode-reset"') && !html.includes('data-op="confirm-restart"'));
   }
 });
 
@@ -94,7 +96,7 @@ function harness({ demo = true, gate = {}, failCenter = false, recovery = { enab
       return [];
     },
     api: async (url, options) => { apiCalls.push(JSON.parse(options?.body || '{}').action || url); return { autoStandUp: true }; },
-    openEditor: (title, html, submit) => { editor = { title, submit }; },
+    openEditor: (title, html, submit) => { editor = { title, html, submit }; },
     closeEditor: () => {},
     releaseBody: () => calls.push('releaseBody'), stopHead: () => calls.push('stopHead'),
     centerHead: async () => { calls.push('centerHead'); if (failCenter) throw new Error('servo busy'); },
@@ -180,6 +182,17 @@ test('AUTO stand up and Restart program change nothing until confirmed', async (
   assert.deepEqual(h.apiCalls, []);
   await h.editor().submit();
   assert.deepEqual(h.apiCalls, ['restart']);
+});
+
+test('Reboot system changes nothing until confirmed, warns to support the robot, then sends one reboot', async () => {
+  const h = harness({ demo: false });
+  h.controller.operation('confirm-reboot');
+  assert.match(h.editor().title, /Reboot the whole system/);
+  assert.match(h.editor().html, /Hold or support the robot first/);
+  assert.deepEqual(h.apiCalls, []);
+  await h.editor().submit();
+  assert.deepEqual(h.apiCalls, ['reboot']);
+  assert.equal(h.state.controlRunning, false);
 });
 
 // ---------- Head control ----------
