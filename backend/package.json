@@ -9,5 +9,8 @@
     "start": "node --env-file-if-exists=.env src/app.cjs",
     "test": "node --test test/*.test.cjs",
     "test:robot": "node --env-file-if-exists=.env scripts/smoke-test.cjs"
+  },
+  "dependencies": {
+    "jpeg-js": "0.4.4"
   }
 }

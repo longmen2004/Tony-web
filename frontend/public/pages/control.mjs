@@ -82,7 +82,7 @@ export function control(state) {
           <span class="mode-status" id="mode-status">${state.controlRunning?'Started':'Ready'}</span>
           <button class="button primary" data-op="mode-start" ${!connected||busy||state.controlRunning?'disabled':''}>${icon('play')} Start</button>
         </div>
-        ${mode.id === 1 ? recoveryStatus(state, { supported: canApprove(state) }) : ''}
+        ${[1, 2].includes(mode.id) ? recoveryStatus(state, { supported: canApprove(state) }) : ''}
         <div class="mode-stage">
           ${controlCamera(state)}
           <div class="mode-controls">${mode.id===1?inputControls(state):modeSettings(state)}</div>

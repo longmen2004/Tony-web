@@ -46,6 +46,35 @@ function harness({ demo = true, catalog = [], reply, statusAfter } = {}) {
   const sent = method => calls.commands.filter(c => c[0] === method).length;
   return { state, monitor, calls, feed, sent };
 }
+
+test('Mode 2 recovery is shown only when the Pi reports support and approval clears the old ball target', async () => {
+  let cleared = 0;
+  const h = harness({ reply: () => pi('monitoring', {
+    supported_modes: [1, 2], recovery_mode: 2, last_decision: decided('approved')
+  }) });
+  h.state.robotMode = 2;
+  // Old Pi: Mode 2 is not supported, so no lock or popup is invented.
+  assert.equal(h.feed(pi('awaiting_approval')), false);
+  assert.equal(h.state.recoveryLock, false);
+  const monitor = createRecoveryMonitor({
+    state: h.state,
+    command: async () => pi('monitoring', { supported_modes: [1, 2], recovery_mode: 2, last_decision: decided('approved') }),
+    render: () => {}, toast: () => {}, releaseInputs: () => {}, openDialog: () => {}, closeDialog: () => {},
+    approved: mode => { assert.equal(mode, 2); cleared++; }
+  });
+  h.state.recovery = pi('awaiting_approval', { supported_modes: [1, 2], recovery_mode: 2 });
+  monitor.apply(h.state.recovery);
+  assert.equal(h.state.recoveryLock, true);
+  await monitor.approve();
+  assert.equal(cleared, 1);
+  assert.equal(h.state.recoveryLock, false);
+  assert.match(h.state.recoveryView.notice, /select or find the ball again.*Apply ball target/);
+  // A reload after approval still receives the Pi's persistent waiting state.
+  monitor.reset();
+  monitor.apply(pi('monitoring', { supported_modes: [1, 2], recovery_mode: 2, resume_requires_fresh_target: true }));
+  assert.equal(cleared, 2);
+  assert.match(h.state.recoveryView.notice, /paused after recovery.*Apply ball target/);
+});
 function pageBase() {
   const demo = createDemo();
   return { demo: true, robot: demo.robot, hardware: demo.hardware, catalog: [], positions: [], busy: false };

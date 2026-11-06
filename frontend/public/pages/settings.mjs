@@ -1,6 +1,6 @@
 import { connectionNotice } from '../shared/connection-notice.mjs';
 // Settings page layout, with two tabs:
-//   General          /settings                  connection, hardware, AI keys, workspace, API
+//   General          /settings                  connection, hardware, camera, AI keys, workspace, API
 //   IMU Calibration  /settings/imu-calibration  components/imu-calibration.mjs
 // state contains the current robot readings and UI selections from app.js.
 // These functions return HTML only. Button data-op values are handled in app.js.
@@ -9,6 +9,7 @@ import { disabled, count, panelHead } from '../shared/view-helpers.mjs';
 import { imuCalibration } from '../components/imu-calibration.mjs';
 import { feedbackPanel } from '../components/feedback-panel.mjs';
 import { boardPanel } from '../components/board-communication.mjs';
+import { cameraPanel } from '../components/camera-settings.mjs';
 
 export function settings(state) {
   const current = state.settingsTab === 'imu' ? 'imu' : 'general';
@@ -20,7 +21,7 @@ export function settings(state) {
 
 // General tab: everything Settings showed before the IMU Calibration tab existed.
 function generalSettings(state) {
-  const hw = state.hardware?.hardware, camera = hw?.camera || {}, matching = state.catalog.filter(c => `${c.method} ${c.category}`.toLowerCase().includes(state.catalogSearch.toLowerCase()));
+  const matching = state.catalog.filter(c => `${c.method} ${c.category}`.toLowerCase().includes(state.catalogSearch.toLowerCase()));
   return `<div class="settings-layout">
         <section class="settings-primary">
         <section class="panel">${panelHead('Your connection', 'One robot. One workspace.', icon('network'))}<div class="settings-info">
@@ -39,26 +40,8 @@ function generalSettings(state) {
         <strong>${count(state) || '—'}</strong>
         </div>
         <p class="inline-note">The servo count is edited in one place: <a href="/status/servo-count" data-nav="status" data-status-tab="servo-count">Status → Servo count ↗</a></p>
-        <div class="form-divider">
-        </div>
-        <form id="camera-config-form">
-        <div class="settings-fields">
-        <label class="field">Camera source<select id="camera-source">
-        <option value="usb" ${camera.backend !== 'csi' ? 'selected' : ''}>USB camera</option>
-        <option value="csi" ${camera.backend === 'csi' ? 'selected' : ''}>CSI ribbon camera</option>
-        </select>
-        </label>
-        <label class="field">Frames per second<input id="camera-fps" type="number" min="1" max="120" value="${camera.fps || 30}">
-        </label>
-        <label class="field">Width<input id="camera-width" type="number" min="16" max="8192" step="2" value="${camera.width || 640}">
-        </label>
-        <label class="field">Height<input id="camera-height" type="number" min="16" max="8192" step="2" value="${camera.height || 480}">
-        </label>
-        </div>
-        <button class="button" type="submit" ${disabled(state, 'SetCameraConfig')}>Save camera settings</button>
-        <span class="form-note">Close the preview before changing camera settings.</span>
-        </form>
         </section>
+        ${cameraPanel(state)}
         <section class="panel">${panelHead('AI connections', 'Update keys without displaying existing credentials.')}<form id="ai-key-form">
         <div class="settings-fields">
         <label class="field">Language model API key<input id="llm-key" type="password" autocomplete="new-password" placeholder="Enter a new key">

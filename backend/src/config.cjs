@@ -32,6 +32,9 @@ function loadConfig(env = process.env) {
     host: env.HOST || "127.0.0.1",
     port: integer("PORT", 3000, 0, 65535),
     robotApiPort: integer("ROBOT_API_PORT", 9030, 1, 65535),
+    // Robot camera server (MJPEG /?action=stream). Mode 2 Find ball reads one /?action=snapshot.
+    cameraStreamPort: integer("CAMERA_STREAM_PORT", 8080, 1, 65535),
+    snapshotTimeoutMs: integer("SNAPSHOT_TIMEOUT_MS", 4000, 500, 30000),
     // Optional file: one JSON line per held-key start/renew/stop (live walking investigation).
     movementTracePath: env.MOVEMENT_TRACE || "",
     rpcTimeoutMs: integer("RPC_TIMEOUT_MS", 5000, 100, 120000),

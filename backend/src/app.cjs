@@ -12,6 +12,7 @@ const { createManualMovementService } = require('./services/manualMovementServic
 const { createRobotProgramService } = require('./services/robotProgramService.cjs');
 const { createControlService } = require('./services/controlService.cjs');
 const { createServoStatusService } = require('./services/servoStatusService.cjs');
+const { createBallCandidateService } = require('./services/ballCandidateService.cjs');
 
 function createApplication(options = {}) {
   const config = options.config || loadConfig();
@@ -31,8 +32,12 @@ function createApplication(options = {}) {
   const programService = options.programService || createRobotProgramService({ config, repository });
   const controlService = createControlService({ commandService, manualMovement, programService });
   const servoStatus = createServoStatusService({ commandService });
+  // Mode 2 Find ball: one camera snapshot, decoded and searched here (read-only).
+  const ballCandidates = options.ballCandidates || createBallCandidateService({
+    repository, cameraPort: config.cameraStreamPort, timeoutMs: config.snapshotTimeoutMs, ...(options.fetchSnapshot ? { fetchImpl: options.fetchSnapshot } : {})
+  });
   const server = createWebServer(createRoutes({
-    config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus,
+    config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, ballCandidates,
     publicDirectory: path.join(__dirname, "../../frontend/public")
   }));
   let scanTimer;
