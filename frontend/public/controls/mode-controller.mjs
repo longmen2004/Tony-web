@@ -1,4 +1,5 @@
 import { requestApi, safeCameraUrl } from '../ui-core.mjs';
+import { applyBlocker, selectedPoint } from './ball-selection.mjs';
 
 // Robot-mode operations for the Control page: select, Start, Stop, Reset,
 // AUTO stand up and Restart program. The page layout lives in pages/control.mjs;
@@ -8,7 +9,8 @@ import { requestApi, safeCameraUrl } from '../ui-core.mjs';
 //   * Selecting a mode never starts it. If something is running, it is stopped first.
 //   * Start is the only way to run a mode.
 //   * Stop always works, even while another request is still in progress.
-//   * Reset keeps the AUTO stand up setting; Restart restarts only the robot program.
+//   * Reset keeps the AUTO stand up setting; Restart restarts only the robot program
+//     (Settings → Board connection); Reboot system (Control page) restarts the whole Pi.
 //
 // `ctx` is supplied by app.js (and by the tests), so this file has no hidden globals.
 export function createModeController(ctx) {
@@ -16,11 +18,15 @@ export function createModeController(ctx) {
     state, command, runWrite, render, toast, openEditor, releaseBody, stopHead,
     centerHead, stopHeartbeat, startHeartbeat,
     closeEditor = () => document.querySelector('#editor-dialog')?.close(),
-    // Mode 1 fall recovery: a pending "Continue?" approval no longer counts after this.
+    // Fall recovery (Modes 1 and 2): a pending "Continue?" approval no longer counts after this.
     invalidateRecovery = () => {},
     // Restart program accepted: the board connection, servo setup and joystick state
     // the page knew about are out of date (app.js clears them).
     restarted = () => {},
+    // Mode 2 ball selection (controls/ball-selection.mjs): forget the draft point/candidate
+    // whenever the running session ends or changes, and after a successful Apply.
+    invalidateSelection = () => {}, selectionApplied = () => {},
+    now = () => Date.now(),
     readNumber = id => Number(document.querySelector(`#${id}`)?.value),
     api = requestApi
   } = ctx;
@@ -44,6 +50,7 @@ export function createModeController(ctx) {
   // wait for the network, so the following Stop request is sent without delay.
   function pause() {
     invalidateRecovery(); // Stop, Reset, Restart, mode/tab change and Start all come through here
+    invalidateSelection(); // a Mode 2 point picked before this belongs to an old session
     releaseBody();
     stopHead();
     stopHeartbeat();
@@ -162,6 +169,24 @@ export function createModeController(ctx) {
       });
   }
 
+  // Control page "Reboot system": reboots the whole Raspberry Pi (replaces the separate
+  // Reset robot / Restart program buttons there). Always asks first.
+  function confirmReboot() {
+    releaseBody(); stopHead();
+    openEditor('Reboot the whole system?',
+      '<p>Every mode and movement stops, then the Raspberry Pi restarts. The robot is offline for about a minute and the camera stops.</p><p><strong>Hold or support the robot first:</strong> while the Pi restarts nothing controls the servos, so the robot may sag or fall.</p><p>The page finds the robot again when it is back. Press Start to run a mode after that.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Reboot system</button></div>',
+      async () => {
+        closeEditor();
+        pause();
+        await runWrite('Reboot system', async () => {
+          await controlRequest('reboot');
+          restarted();
+          state.preview = false; state.streamUrl = null; state.cameraAttempted = true;
+          state.positions = []; state.imu = null; state.recovery = null; state.programStatus = null;
+        }, { stop: true, message: 'Reboot accepted. The robot is offline for about a minute; reconnect when it is back.' });
+      });
+  }
+
   async function loadLAB() {
     const raw = await command('GetLABValue');
     const data = raw?.color_range || raw;
@@ -172,8 +197,11 @@ export function createModeController(ctx) {
 
   // Mode-specific settings. Only settings with reliable API acknowledgements are offered:
   // tracking target for modes 2 and 5, LAB profiles for mode 9 (see mode-settings.mjs).
+  // Mode 2 sends the point picked with Manual / Automatic selection (never a default);
+  // Mode 5 reads its fields exactly as before.
   async function applyTarget() {
     if (![2, 5].includes(state.robotMode) || !state.controlRunning) return;
+    if (state.robotMode === 2) return applyBallTarget();
     const point = [readNumber('mode-target-x'), readNumber('mode-target-y')];
     const threshold = readNumber('mode-threshold');
     if (![...point, threshold].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) { toast('Target values must be from 0 to 1.', 'error'); return; }
@@ -185,6 +213,24 @@ export function createModeController(ctx) {
     });
   }
 
+  async function applyBallTarget() {
+    const problem = applyBlocker(state, now());
+    if (problem) { toast(problem, 'error'); render(); return; }
+    const picked = selectedPoint(state.ballSelection, now());
+    const point = [picked.x, picked.y];
+    const threshold = readNumber('mode-threshold');
+    if (![...point, threshold].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) { toast('Target values must be from 0 to 1.', 'error'); return; }
+    const session = state.ballSelection.session;
+    return runWrite('Ball target', async guard => {
+      if (state.ballSelection?.session !== session) throw Object.assign(new Error('The selection changed. Pick the ball again.'), { code: 'COMMAND_CANCELLED' });
+      await command('SetPoint', [2, point]); guard();
+      await command('SetThreshold', [2, threshold]); guard();
+      state.visionDraft = { x: point[0], y: point[1], threshold };
+      selectionApplied(point);
+      state.pickedColor = await command('GetRGBValue', [2]);
+    }, { message: 'Ball target sent. Watch the robot; Stop is at the top of the page.' });
+  }
+
   async function operation(op) {
     switch (op) {
       case 'mode-start': return start();
@@ -192,6 +238,7 @@ export function createModeController(ctx) {
       case 'mode-reset': return reset();
       case 'confirm-auto': return confirmAuto();
       case 'confirm-restart': return confirmRestart();
+      case 'confirm-reboot': return confirmReboot();
       case 'program-status': try { await status(); render(); } catch (error) { toast(error.message, 'error'); } return;
       case 'mode-lab-load': return runWrite('Read LAB profiles', loadLAB);
       case 'mode-target': return applyTarget();
@@ -210,4 +257,4 @@ export function createModeController(ctx) {
 }
 
 // Operations handled by this controller (app.js forwards these data-op values here).
-export const modeOperations = ['mode-start', 'mode-stop', 'mode-reset', 'confirm-auto', 'confirm-restart', 'program-status', 'mode-target', 'mode-lab-load', 'mode-lab-apply', 'mode-lab-save'];
+export const modeOperations = ['mode-start', 'mode-stop', 'mode-reset', 'confirm-auto', 'confirm-restart', 'confirm-reboot', 'program-status', 'mode-target', 'mode-lab-load', 'mode-lab-apply', 'mode-lab-save'];

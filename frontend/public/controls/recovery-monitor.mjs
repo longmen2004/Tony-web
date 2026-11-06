@@ -1,4 +1,4 @@
-// Mode 1 fall recovery, as the website sees it.
+// Fall recovery for the modes reported by the Pi (currently Mode 1 and Mode 2).
 //
 // Pi contract: pi_pc_movement/MODE1_RECOVERY_APPROVAL.md (written by the Pi side).
 // The page reads GetAutoStandUpStatus, which on the approval-capable Pi returns the same
@@ -94,6 +94,15 @@ export const decisionFor = (status, id) =>
 
 // Mode 1 started and owned by this tab (Manual PC or Gamepad).
 export const mode1Owned = state => (state.robotMode || 1) === 1 && !!state.controlRunning && !!state.modeOwned;
+export const recoveryOwned = state => [1, 2].includes(state.robotMode || 1) && !!state.controlRunning && !!state.modeOwned;
+const supportsCurrentMode = (state, status) => {
+  const supported = Array.isArray(status?.supported_modes) ? status.supported_modes : [1];
+  return supported.includes(state.robotMode || 1);
+};
+
+// Identity of the phase the compact status popup is showing. Dismissing the popup hides it
+// for this key only; a new phase (or a new recovery) shows it again.
+export const popupKey = stage => (stage ? `${stage.id || ''}|${stage.phase}` : null);
 
 const isStatus = value => !!value && typeof value === 'object' && !Array.isArray(value) && 'phase' in value;
 
@@ -109,7 +118,7 @@ export function createRecoveryMonitor(ctx) {
   // decision: null | 'approving' | 'declining' | 'uncertain'
   // awaitingId: the recovery the robot asked us about (kept until the robot records a decision)
   const fresh = () => ({ stage: null, lastKey: null, previousPhase: null, awaitingId: null,
-    dismissedId: null, invalidatedIds: [], decision: null, decisionId: null, notice: '' });
+    dismissedId: null, invalidatedIds: [], decision: null, decisionId: null, notice: '', popupDismissed: null });
   state.recoveryView = fresh();
   state.recoveryLock = false;
   const view = () => state.recoveryView;
@@ -134,7 +143,12 @@ export function createRecoveryMonitor(ctx) {
     v.awaitingId = null; v.decision = null; v.decisionId = null;
     closeDialog();
     if (decision === 'approved') {
-      v.notice = 'Continuing — the robot confirmed. Press the keys again to move.';
+      if ((state.robotMode || 1) === 2) {
+        ctx.approved?.(2);
+        v.notice = 'Recovery approved. Kick Ball remains paused: select or find the ball again, then press Apply ball target to continue.';
+      } else {
+        v.notice = 'Continuing — the robot confirmed. Press the keys again to move.';
+      }
     } else if (decision === 'declined') {
       // The robot marked Control stopped. Show the same in the page; Start begins a new session.
       v.notice = 'The robot stays stopped as you asked. Press Start to begin a new session.';
@@ -150,7 +164,7 @@ export function createRecoveryMonitor(ctx) {
   // Feed every new status here. Returns true if the page changed.
   function apply(status) {
     const v = view();
-    if (!mode1Owned(state)) {
+    if (!recoveryOwned(state) || !supportsCurrentMode(state, status)) {
       if (!v.stage && !state.recoveryLock) return false;
       state.recoveryView = { ...fresh(), notice: v.notice, dismissedId: v.dismissedId, invalidatedIds: v.invalidatedIds };
       state.recoveryLock = false; closeDialog();
@@ -158,12 +172,17 @@ export function createRecoveryMonitor(ctx) {
     }
     const stage = recoveryStage(status);
     const last = status?.last_decision;
-    const key = [stage?.id, stage?.phase, stage?.attempt, stage?.error, stage?.recovering, stage?.controlsHeld, last?.recovery_id, last?.decision].join('|');
+    const key = [stage?.id, stage?.phase, stage?.attempt, stage?.error, stage?.recovering, stage?.controlsHeld,
+      status?.resume_requires_fresh_target, last?.recovery_id, last?.decision].join('|');
     if (key === v.lastKey) return false; // duplicate status update: nothing to do
     v.lastKey = key;
     const before = v.previousPhase;
     v.previousPhase = stage?.phase || null;
     v.stage = stage;
+    if (!stage && (state.robotMode || 1) === 2 && status?.resume_requires_fresh_target === true) {
+      ctx.approved?.(2);
+      v.notice = 'Kick Ball is paused after recovery. Select or find the ball again, then press Apply ball target to continue.';
+    }
     if (stage?.phase === 'awaiting_approval' && stage.id) v.awaitingId = stage.id;
     if (v.decision === 'uncertain' && stage?.id && stage.id !== v.decisionId) { v.decision = null; v.decisionId = null; }
 
@@ -176,6 +195,7 @@ export function createRecoveryMonitor(ctx) {
       // Back to normal. Inputs were cleared; the user presses keys again to move.
       setLock(false); closeDialog();
       if (before === 'resuming') v.notice = 'The robot stood up and resumed by itself — its current software does not ask for approval. Keyboard input was cleared: press the keys again to move.';
+      else if (before && (state.robotMode || 1) === 2) { if (!v.notice) v.notice = 'Recovery ended. Check the robot and the camera view before you continue Kick Ball.'; }
       else if (before) v.notice = 'Recovery ended. Keyboard input was cleared: press the keys again to move.';
     }
     const decided = decisionFor(status, v.awaitingId);
@@ -233,6 +253,9 @@ export function createRecoveryMonitor(ctx) {
     // Called from the dialog's "close" event; ignored when the website closed it itself.
     // Closing is NOT approval; the question is not reopened, it stays in the page banner.
     dismiss() { if (!dialogFor) return; view().dismissedId = dialogFor; dialogFor = null; render(); },
+    // The compact status popup: hide it for the current phase only. Changes nothing on the robot
+    // and does not touch the input lock or the approval question.
+    dismissPopup() { const v = view(); if (!v.stage) return; v.popupDismissed = popupKey(v.stage); render(); },
     // Read the robot's status again (read-only). The website never re-sends a decision;
     // after an uncertain result the user may choose again with a click.
     async refresh() {

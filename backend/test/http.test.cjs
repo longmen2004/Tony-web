@@ -95,10 +95,11 @@ test("the browser can load the entire frontend module graph", async t => {
   for (const page of ['overview', 'control', 'actions', 'vision', 'status', 'settings']) {
     assert.ok(visited.has(base + '/pages/' + page + '.mjs'), page);
   }
-  for (const part of ['imu-calibration', 'recovery-panel', 'feedback-panel', 'servo-diagram', 'servo-setup', 'board-communication', 'action-timing']) {
+  for (const part of ['imu-calibration', 'recovery-panel', 'feedback-panel', 'servo-diagram', 'servo-setup', 'board-communication', 'action-timing', 'camera-settings']) {
     assert.ok(visited.has(base + '/components/' + part + '.mjs'), part);
   }
   assert.equal((await fetch(base + '/pages/sensors.mjs')).status, 404, 'old Sensors module is gone');
+  assert.ok(visited.has(base + '/controls/ball-selection.mjs'), 'Mode 2 ball selection module');
   assert.deepEqual(calls, []);
 });
 

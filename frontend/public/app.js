@@ -11,11 +11,14 @@ import { createMotionQuiet } from './controls/motion-quiet.mjs';
 import { createHeadControl, headDirection } from './controls/head-control.mjs';
 import { createModeController, modeOperations } from './controls/mode-controller.mjs';
 import { manualPC } from './controls/modes.mjs';
-import { createRecoveryMonitor, mode1Owned } from './controls/recovery-monitor.mjs';
+import { createRecoveryMonitor, recoveryOwned } from './controls/recovery-monitor.mjs';
+import { recoveryPopup, approvalDialogText } from './components/recovery-status.mjs';
 import { createServoStatusPoller, freshServoStatus } from './controls/servo-status.mjs';
 import { createServoSetup, freshSetup, idFromInput } from './controls/servo-setup.mjs';
 import { checkDuration, joystickRows, keyboardTimingFor, keyboardSupported, seconds } from './controls/action-timing.mjs';
 import { walkingSpeedPanel } from './components/action-timing.mjs';
+import { createBallSelection, freshBallSelection, clearBallSelection, applyBlocker, clickToPoint, contentBox } from './controls/ball-selection.mjs';
+import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale } from './controls/camera-settings.mjs';
 
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const root = $('#page-content');
@@ -49,7 +52,11 @@ const state = {
   // configured servo count read with GetServoCount.
   servoStatus: freshServoStatus(), servoSetup: freshSetup(), servoCount: null, servoCountEpoch: null,
   // Settings → Board connection (GetBoardCommunication) and Gamepad durations.
-  board: { data: null, error: '', draft: null, epoch: null }, joystickTiming: { data: null, error: '', drafts: {}, epoch: null, open: true }
+  board: { data: null, error: '', draft: null, epoch: null }, joystickTiming: { data: null, error: '', drafts: {}, epoch: null, open: true },
+  // Settings → Camera (controls/camera-settings.mjs): saved config, live status, unsaved draft.
+  camera: freshCamera(),
+  // Control → Mode 2: Manual / Automatic ball selection draft (controls/ball-selection.mjs).
+  ballSelection: freshBallSelection()
 };
 let heldCode = null;     // keyboard code of the held W/A/S/D key
 let heldHeadKey = null;  // keyboard key of the held head arrow
@@ -155,9 +162,14 @@ async function centerHead() {
   if (!Number.isInteger(targets?.servo1) || !Number.isInteger(targets?.servo2)) throw new Error('The robot did not report its head center.');
   state.headTilt = targets.servo1; state.headPan = targets.servo2; updateHeadTarget();
 }
+// Mode 2 ball selection: Select ball (click) and Find ball (one read-only snapshot search).
+const ballSelection = createBallSelection({ state, render, toast });
+// Camera picture changed or closed: a picked point no longer matches what is shown.
+function cameraChanged() { if (state.ballSelection) state.ballSelection = clearBallSelection(state.ballSelection); }
 // Select / Start / Stop / Reset / Restart for the 18 robot modes (controls/mode-controller.mjs).
 const modeController = createModeController({
   state, command, runWrite, render, toast, openEditor, centerHead,
+  invalidateSelection: () => ballSelection.invalidate(), selectionApplied: point => ballSelection.applied(point),
   releaseBody: () => { heldCode = null; return heldMovement.stop(); },
   stopHead: () => { heldHeadKey = null; return headControl.stop(); }, stopHeartbeat, startHeartbeat,
   invalidateRecovery: () => recoveryMonitor.invalidate(),
@@ -168,17 +180,31 @@ const modeController = createModeController({
     servoSetup.invalidate('The robot program restarted. Press Get Status again.');
   }
 });
-// Mode 1 fall recovery (controls/recovery-monitor.mjs): pauses inputs while the robot
+// Fall recovery (Modes 1 and 2): pauses inputs while the robot
 // recovers and asks "Continue?" only when the robot and gateway support approval.
 const recoveryMonitor = createRecoveryMonitor({
   state, command, render, toast,
   releaseInputs: () => { releaseMovement(); },        // clears held keys/pointer, stops renewals
+  approved: mode => { if (mode === 2) ballSelection.invalidate(); },
   // "Stay stopped" confirmed: the robot marked Control stopped, so the page does the same.
   // Nothing is sent; a later Start begins a new session.
   markStopped: () => { releaseMovement(); stopHeartbeat(); state.controlRunning = false; state.modeOwned = false; },
-  openDialog: () => { const dialog = $('#recovery-dialog'); if (dialog && !dialog.open) dialog.showModal(); },
+  openDialog: () => {
+    const dialog = $('#recovery-dialog'); if (!dialog || dialog.open) return;
+    const text = approvalDialogText(state); // Mode 1 / Mode 2 wording
+    $('#recovery-dialog-eyebrow').textContent = text.eyebrow; $('#recovery-dialog-body').innerHTML = text.body;
+    dialog.showModal();
+  },
   closeDialog: () => { const dialog = $('#recovery-dialog'); if (dialog?.open) dialog.close(); }
 });
+// Compact recovery popup: update the persistent live region only when its text changes,
+// so screen readers announce each phase once. Never moves focus.
+let recoveryPopupHtml = '';
+function syncRecoveryPopup() {
+  const live = $('#recovery-popup-live'), html = recoveryPopup(state);
+  if (!live || html === recoveryPopupHtml) return;
+  recoveryPopupHtml = html; live.innerHTML = html;
+}
 // Closing the question (×, Esc) is never approval: remember it and do not reopen it.
 $('#recovery-dialog').addEventListener('close', () => recoveryMonitor.dismiss());
 
@@ -218,15 +244,15 @@ const servoSetup = createServoSetup({
 // Demo errors are certain refusals (the simulated robot said no).
 const demoRefusal = error => Object.assign(error, { code: error.code || 'ROBOT_REJECTED', details: { reason: error.message } });
 
-// While this tab owns Mode 1, read the recovery status often (read-only request).
+// While this tab owns a recovery-capable mode, read status often (read-only request).
 let recoveryTimer = null, recoveryPolling = false;
 function syncRecoveryTimer() {
-  const wanted = mode1Owned(state) && active();
+  const wanted = recoveryOwned(state) && active();
   if (wanted && !recoveryTimer) recoveryTimer = setInterval(() => { if (!document.hidden) recoveryTick().catch(() => {}); }, 600);
   if (!wanted && recoveryTimer) { clearInterval(recoveryTimer); recoveryTimer = null; }
 }
 async function recoveryTick() {
-  if (recoveryPolling || !mode1Owned(state)) return;
+  if (recoveryPolling || !recoveryOwned(state)) return;
   recoveryPolling = true; const epoch = state.epoch;
   try {
     const status = await command('GetAutoStandUpStatus');
@@ -264,7 +290,7 @@ async function command(method, params = []) {
 // Recovery decisions must work even while another request (e.g. a step) is waiting.
 const alwaysAvailable = ['stop', 'mode-stop', 'movement-stop', 'head-center',
   'recovery-continue', 'recovery-stay', 'recovery-refresh', 'recovery-notice-close',
-  'demo-fall']; // demo-fall only talks to the in-browser demo robot
+  'recovery-popup-dismiss', 'demo-fall']; // demo-fall only talks to the in-browser demo robot
 function syncButtons() {
   root.querySelectorAll('button[data-op], button[type="submit"]').forEach(button => {
     const jobState = state.calibrationJob?.state || state.calibrationJob?.status;
@@ -299,12 +325,31 @@ function updateChrome() {
   $('#sync-label').textContent = state.syncedAt ? `${state.demo ? 'Demo updated' : 'Last received'} ${new Date(state.syncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Awaiting telemetry';
   $('#stop-button').disabled = !active();
 }
+// Mode 2: size the marker layer to the visible picture (object-fit: contain letterbox).
+function placeBallOverlay() {
+  const layer = $('[data-ball-overlay]'), view = layer?.closest('[data-camera-target]'); if (!layer || !view) return;
+  const image = $('#camera-feed');
+  const width = image?.naturalWidth || Number(layer.dataset.frameWidth) || 0, height = image?.naturalHeight || Number(layer.dataset.frameHeight) || 0;
+  const box = contentBox(view.getBoundingClientRect(), width, height);
+  Object.assign(layer.style, { left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` });
+}
+window.addEventListener('resize', placeBallOverlay);
+// Mode 2 typed coordinates: update Apply without a re-render (keeps focus in the field).
+function syncBallApply() {
+  const button = root.querySelector('[data-op="mode-target"]'); if (!button || state.robotMode !== 2) return;
+  const blocker = applyBlocker(state);
+  button.dataset.initialDisabled = String(!!blocker); button.disabled = !!blocker || state.busy;
+  const hint = $('#ball-apply-hint'); if (hint) hint.textContent = blocker;
+  const status = $('#ball-status'), point = state.ballSelection?.manual;
+  if (status && state.ballSelection?.method === 'manual') status.textContent = point ? `Selected point: X ${point.x.toFixed(2)} · Y ${point.y.toFixed(2)} (typed). Nothing is sent until Apply.` : 'No ball selected yet.';
+}
 // Replace only the page container. The header/footer remain in index.html.
 function render() {
   recoveryMonitor.apply(state.recovery); // duplicate statuses are ignored inside
-  updateChrome(); root.innerHTML = renderers[state.page](state); syncButtons();
+  updateChrome(); root.innerHTML = renderers[state.page](state); syncButtons(); syncRecoveryPopup();
   syncRecoveryTimer();
-  const feed = $('#camera-feed'); if (feed) feed.addEventListener('error', () => { state.cameraError = true; feed.remove(); toast('The camera stream is unavailable. Check that the robot camera opened successfully.', 'error'); if (state.page === 'control') render(); }, { once: true });
+  const feed = $('#camera-feed'); if (feed) feed.addEventListener('error', () => { state.cameraError = true; cameraChanged(); feed.remove(); toast('The camera stream is unavailable. Check that the robot camera opened successfully.', 'error'); if (state.page === 'control') render(); }, { once: true });
+  placeBallOverlay(); feed?.addEventListener('load', placeBallOverlay, { once: true });
   updateHeldStatus();
   updateSensorDom();
   updateCalibrationLive();
@@ -541,6 +586,60 @@ async function loadJoystickTiming() {
     if (epoch === state.epoch) state.joystickTiming = { ...state.joystickTiming, error: `Durations could not be read: ${error.details?.reason || error.message}` };
   } finally { state.joystickTiming.loading = false; }
 }
+// ---- Settings → Camera: read saved config + live status (read-only) ----
+const cameraReadable = () => state.demo || (hasCommand(state.catalog, 'GetCameraConfig', state.hardware) && hasCommand(state.catalog, 'GetCameraStatus', state.hardware));
+async function loadCamera() {
+  const epoch = state.epoch;
+  state.camera.loading = true; state.camera.epoch = epoch;
+  try {
+    const read = await readCamera(command);
+    if (epoch !== state.epoch) return;
+    state.camera = { ...state.camera, config: read.config ?? state.camera.config, status: read.status ?? state.camera.status,
+      error: read.error ? `The camera could not be read: ${read.error}` : '' };
+    // This tab's preview flag is stale when the robot reports no preview at all.
+    if (previewIsStale(state.preview, read.status)) { state.preview = false; state.streamUrl = null; }
+  } finally { state.camera.loading = false; }
+}
+// Save the camera form. Blocked (with the reason shown) while a preview or mode holds
+// the camera; Settings never stops a mode itself. A lost answer is checked by reading
+// the saved config back; the save is never sent twice.
+function saveCameraSettings() {
+  for (const input of root.querySelectorAll('#camera-config-form [data-camera-field]')) state.camera = updateDraft(state.camera, input.dataset.cameraField, input.value);
+  const values = formValues(state);
+  const problem = saveBlocker(state) || checkValues(values);
+  if (problem) { state.camera = { ...state.camera, note: { text: problem, tone: 'error' } }; render(); toast(problem); return; }
+  const settings = settingsToSend(values);
+  return runWrite('Camera settings', async guard => {
+    let result;
+    try { result = await saveCamera(command, settings); }
+    catch (error) {
+      if (error.config) state.camera = { ...state.camera, config: error.config };
+      state.camera = { ...state.camera, note: { text: error.message, tone: 'error' } };
+      throw error;
+    }
+    guard();
+    const config = result.config || { ...(state.camera.config || {}), ...settings };
+    state.camera = { ...state.camera, config, draft: null, note: { tone: 'ok', text: result.recovered
+      ? `The answer was lost, but the robot's saved settings match (${describeCamera(config)}). Nothing was resent.`
+      : result.unverified ? `The robot accepted ${describeCamera(settings)}, but the saved settings could not be read back. Press Refresh to confirm.`
+      : `Saved ${describeCamera(config)}. It is used the next time the camera opens.` } };
+    if (state.hardware?.hardware) state.hardware = { ...state.hardware, hardware: { ...state.hardware.hardware, camera: config } };
+    // The Control page may open the camera once more, now with the new source.
+    state.cameraAttempted = false; state.cameraError = false;
+    const read = await readCamera(command); // status is informational; failures are ignored
+    if (read.status) state.camera.status = read.status;
+  }, { message: 'Camera settings saved.' });
+}
+// Close the camera preview from Settings (this tab's, or one the robot still reports).
+function closeCameraPreview() {
+  return runWrite('Close camera preview', async guard => {
+    const { keptOpen, status } = await closePreview(command); guard();
+    state.preview = false; state.streamUrl = null;
+    state.camera = { ...state.camera, status: status ?? null, note: keptOpen
+      ? { tone: 'error', text: 'This page closed its preview, but the robot keeps the camera open for another owner (for example a running vision mode). Stop that first, then press Refresh.' }
+      : { tone: 'ok', text: status ? 'Camera preview closed. You can save the camera settings now.' : 'Close request accepted, but the camera status could not be read. Press Refresh before saving.' } };
+  }, { message: 'Close camera preview request accepted.' });
+}
 // The shared walking speed panel is on both Mode 1 tabs (Manual PC and Gamepad).
 const speedPanelOpen = () => state.page === 'control' && state.robotMode === 1 && active()
   && (state.demo || hasCommand(state.catalog, 'GetJoystickMovementTiming', state.hardware));
@@ -549,6 +648,9 @@ function loadPageData() {
   const settingsOpen = state.page === 'settings' && state.settingsTab === 'general';
   if (settingsOpen && state.board.epoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetBoardCommunication', state.hardware))) {
     loadBoard().finally(() => { if (state.page === 'settings' && !state.busy && !root.contains(document.activeElement)) render(); });
+  }
+  if (settingsOpen && state.camera.epoch !== state.epoch && !state.camera.loading && cameraReadable()) {
+    loadCamera().finally(() => { if (state.page === 'settings' && !state.busy && !root.contains(document.activeElement)) render(); });
   }
   if (state.page === 'status' && state.statusTab === 'servo-count' && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
     loadServoCount().catch(() => {}).finally(() => { if (state.page === 'status' && !state.busy) render(); });
@@ -598,7 +700,7 @@ async function registry() {
     if (!state.demo && state.robot) {
       const previous = state.robot.status;
       state.robot = state.robots.find(r => r.id === state.robot.id) || { ...state.robot, status: 'stale', online: false };
-      if (!active()) { releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
+      if (!active()) { cameraChanged(); releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
       if (previous !== state.robot.status) render();
     }
     updateChrome();
@@ -658,6 +760,8 @@ function resetRobotPages() {
   state.servoCount = null; state.servoCountEpoch = null;
   state.board = { data: null, error: '', draft: null, epoch: null };
   state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
+  state.camera = freshCamera();
+  state.ballSelection = clearBallSelection(state.ballSelection); // keeps method/color, drops points
 }
 function persistRecords() { localStorage.setItem('rcsa.studio.records', JSON.stringify(state.records)); }
 function openEditor(title, html, submit) { $('#editor-title').innerHTML = `${esc(title)}<span>.</span>`; $('#editor-form').innerHTML = html; editorSubmit = submit; $('#editor-dialog').showModal(); }
@@ -856,12 +960,12 @@ async function perform(op, button) {
       const record = [...actionPresets, ...state.records].find(r => r.id === button.dataset.id); if (!record) return;
       return runWrite(record.name, async () => { if (record.kind === 'pose') await command('SetBusServoPulse', moveParams(record.targets, record.duration)); else await playThenStand(record.library, record.action, state.repeats); state.lastAction = record.kind === 'pose' ? record.name : `${record.name} → stand_slow`; });
     }
-    case 'start-preview': state.cameraAttempted = true; return runWrite('Camera preview', async guard => {
+    case 'start-preview': state.cameraAttempted = true; cameraChanged(); return runWrite('Camera preview', async guard => {
       const result = await command('StartCameraPreview'); guard();
       if (!state.demo) { const links = result?.stream_url ? result : await command('GetCameraStreamUrl'); guard(); state.streamUrl = safeCameraUrl(links?.stream_url, state.robot.ip); if (!state.streamUrl) throw new Error('The robot did not return a camera URL for its own address.'); }
       state.cameraError = false; state.preview = true;
     }, { message: 'Camera preview requested.' });
-    case 'stop-preview': state.cameraAttempted = true; return runWrite('Stop camera preview', async () => { await command('StopCameraPreview'); state.preview = false; state.streamUrl = null; });
+    case 'stop-preview': state.cameraAttempted = true; cameraChanged(); return runWrite('Stop camera preview', async () => { await command('StopCameraPreview'); state.preview = false; state.streamUrl = null; });
     case 'start-behavior': return runWrite('Start behavior', async guard => { await command('LoadFunc', [state.behaviorMode]); guard(); await command('StartFunc'); guard(); state.modeOwned = true; startHeartbeat(); });
     case 'stop-behavior': return runWrite('Stop behavior', async () => { await command('StopFunc'); stopHeartbeat(); state.modeOwned = false; });
     case 'apply-vision': {
@@ -870,11 +974,12 @@ async function perform(op, button) {
       return runWrite('Vision target', async guard => { await command('SetPoint', [mode, point]); guard(); await command('SetThreshold', [mode, threshold]); });
     }
     case 'stand-up': return runWrite('Stand-up recovery', () => command('StandUp'));
-    // ---- Mode 1 fall recovery ----
+    // ---- Fall recovery (Modes 1 and 2) ----
     case 'recovery-continue': return recoveryMonitor.approve();
     case 'recovery-stay': return recoveryMonitor.decline();
     case 'recovery-refresh': return recoveryMonitor.refresh();
     case 'recovery-notice-close': state.recoveryView.notice = ''; render(); return;
+    case 'recovery-popup-dismiss': recoveryMonitor.dismissPopup(); return; // hides the popup for this phase only
     case 'demo-fall': // demo only: the simulated robot falls (nothing is sent to a robot)
       if (!state.demo) return;
       try { await state.demoClient.command('DemoSimulateFall', [{ outcome: button.dataset.outcome === 'fail' ? 'fail' : 'recover' }]); await recoveryTick(); }
@@ -922,6 +1027,14 @@ async function perform(op, button) {
     // ---- Settings → Board connection ----
     case 'board-load': state.board.epoch = null; await loadBoard(); render(); return;
     case 'board-save': return saveBoard();
+    // ---- Settings → Camera ----
+    case 'camera-refresh': state.camera.note = null; await loadCamera(); render(); return;
+    case 'camera-close-preview': cameraChanged(); return closeCameraPreview();
+    // ---- Control → Mode 2 ball selection (no robot command) ----
+    case 'ball-select': return ballSelection.arm();
+    case 'ball-find': return ballSelection.find();
+    case 'ball-clear': return ballSelection.clear();
+    case 'camera-discard': state.camera = { ...state.camera, draft: null, note: null }; render(); return;
     // ---- Gamepad durations and Run one action ----
     case 'action-timing-load': state.joystickTiming.epoch = null; await loadJoystickTiming(); render(); return;
     case 'action-duration-save': return saveActionDuration(button.dataset.action);
@@ -961,6 +1074,16 @@ document.addEventListener('input', event => {
   if (target.id === 'vision-x') $('#target-x-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'vision-y') $('#target-y-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'calibration-samples') state.calibrationSamples = Number(target.value);
+  // Mode 2: typed X/Y (Manual) and the threshold are kept across re-renders.
+  if (state.page === 'control' && state.robotMode === 2) {
+    if ((target.id === 'mode-target-x' || target.id === 'mode-target-y') && !target.readOnly) {
+      const x = $('#mode-target-x')?.value, y = $('#mode-target-y')?.value;
+      ballSelection.type(x === '' ? NaN : Number(x), y === '' ? NaN : Number(y)); syncBallApply();
+    }
+    if (target.id === 'mode-threshold') state.visionDraft = { ...state.visionDraft, threshold: target.value };
+  }
+  // Camera form: remember the choice so a re-render shows it, not the saved value.
+  if (target.dataset?.cameraField) state.camera = updateDraft(state.camera, target.dataset.cameraField, target.value);
   if (target.dataset?.actionDuration) { state.joystickTiming.drafts = { ...state.joystickTiming.drafts, [target.dataset.actionDuration]: target.value === '' ? NaN : Number(target.value) }; }
   if (target.id === 'action-repeats') state.repeats = Math.max(1, Math.min(20, Number(target.value) || 1));
   if (target.id === 'component-search') $$('.component-card').forEach(card => { card.hidden = !card.textContent.toLowerCase().includes(target.value.toLowerCase()); });
@@ -977,6 +1100,11 @@ document.addEventListener('change', event => {
   if (event.target.id === 'step-size') state.stepSize = event.target.value;
   if (event.target.id === 'mode-lab-color') { state.labColor = event.target.value; render(); }
   if (event.target.name === 'board-channel') state.board.draft = event.target.value;
+  // Mode 2 method / color: only while stopped (ballSelection refuses and re-renders otherwise).
+  if (event.target.name === 'ball-method') { if (!ballSelection.setMethod(event.target.value)) render(); }
+  if (event.target.name === 'ball-color') { if (!ballSelection.setColor(event.target.value)) render(); }
+  // Source picked: show "Not saved yet" at once (number fields wait for the next render).
+  if (event.target.id === 'camera-source') { state.camera = updateDraft(state.camera, 'backend', event.target.value); render(); }
   if (event.target.id === 'behavior-mode') { if (state.modeOwned) { toast('Stop the current behavior before choosing another.'); event.target.value = state.behaviorMode; } else state.behaviorMode = Number(event.target.value); }
   if (event.target.id === 'auto-standup') { event.target.checked = !!state.recovery?.enabled; modeController.operation('confirm-auto'); }
 });
@@ -1001,11 +1129,7 @@ document.addEventListener('submit', event => {
       if (outcome?.kind !== 'verified') throw new Error(outcome?.text || 'The ID was not changed.');
     }, { message: 'Servo ID change verified by the robot.' });
   }
-  if (form.id === 'camera-config-form') {
-    if (state.preview || state.modeOwned) { toast('Stop the preview and behavior before changing camera settings.'); return; }
-    const backend = $('#camera-source').value, settings = { backend, width: Number($('#camera-width').value), height: Number($('#camera-height').value), fps: Number($('#camera-fps').value), [backend === 'usb' ? 'usb_device' : 'csi_index']: 'auto' };
-    runWrite('Camera settings', async () => { await command('SetCameraConfig', [settings]); state.hardware = await command('GetHardwareConfig'); }, { message: 'Camera settings saved.' });
-  }
+  if (form.id === 'camera-config-form') saveCameraSettings();
   if (form.id === 'ai-key-form') {
     const llm = $('#llm-key').value, vllm = $('#vllm-key').value;
     if (!llm && !vllm) { toast('Enter at least one new key.'); return; }
@@ -1051,6 +1175,14 @@ document.addEventListener('pointerdown', event => {
     event.preventDefault(); button.setPointerCapture?.(event.pointerId); headControl.start(button.dataset.head); return;
   }
   const view = event.target.closest('[data-camera-target]');
+  // Mode 2: a click only counts after Select ball (Manual); it picks a draft point, nothing is sent.
+  if (view && state.page === 'control' && state.robotMode === 2) {
+    if (!state.ballSelection?.armed) return;
+    const image = $('#camera-feed');
+    const point = clickToPoint(view.getBoundingClientRect(), image?.naturalWidth || 0, image?.naturalHeight || 0, event.clientX, event.clientY);
+    if (point) { event.preventDefault(); ballSelection.pick(point); }
+    return;
+  }
   if (view && state.page==='control' && state.controlRunning && [2,5].includes(state.robotMode)) {
     const image = $('#camera-feed') || view;
     const rect = image.getBoundingClientRect();

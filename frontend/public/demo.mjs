@@ -9,6 +9,9 @@ export function createDemo() {
   const hardware = { schema_version: 1, servo_count: 16, hardware: { bus: { backend: 'bus_servo_controller', transport: 'usb_hid', port: '/dev/hiwonder-bus', baudrate: 9600, timeout_s: 1 }, head: { backend: 'linux_pwm' }, imu: { backend: 'mpu6050_i2c', bus: 1, address: 104 }, camera: { backend: 'usb', usb_device: 'auto', width: 640, height: 480, fps: 30 }, auxiliary: { backend: 'disabled' } }, servos: Object.fromEntries(base.map((_, i) => [String(i + 1), { limit_min: [6, 7, 14, 15].includes(i + 1) ? 150 : 0, limit_max: [6, 7, 14, 15].includes(i + 1) ? 850 : 1000 }])) };
   hardware.head_centers = { servo1:933, servo2:1457 };
   let positions = [...base], enabled = false, preview = false, job = null, mode = 0, started = false;
+  let openCamera = null; // the camera config the demo preview opened with (like the Pi's active_camera)
+  // A certain refusal, shaped like the gateway's ROBOT_REJECTED (the Pi said no).
+  const refuse = reason => Object.assign(new Error(reason), { code: 'ROBOT_REJECTED', details: { reason } });
   // Demo Mode 1 fall recovery following the Pi's approval contract (demo-recovery.mjs).
   // "Stay stopped" marks Control stopped, like the Pi.
   const recovery = createDemoRecovery({ autoEnabled: () => enabled, mode1Running: () => mode === 1 && started, onDeclined: () => { started = false; } });
@@ -105,11 +108,17 @@ export function createDemo() {
         case 'DemoSimulateFall': return recovery.simulateFall(params[0] || {}); // demo/test only
         case 'DemoRecoveryReplies': return recovery.setReplies(params[0] || {}); // demo/test only
         case 'StartFunc': recovery.newSession(); started = true; return []; // cannot skip a pending approval
-        case 'GetCameraConfig': return { camera: hardware.hardware.camera };
-        case 'GetCameraStatus': return { preview, open: preview, backend: 'usb' };
-        case 'SetCameraConfig': Object.assign(hardware.hardware.camera, params[0]); return { camera: hardware.hardware.camera };
-        case 'StartCameraPreview': preview = true; return { preview: true };
-        case 'StopCameraPreview': preview = false; return { preview: false };
+        case 'GetCameraConfig': return { camera: structuredClone(hardware.hardware.camera) };
+        // Same fields and rules as the Pi: changes only while the camera is closed and no
+        // function runs; the saved source is used the next time the camera opens.
+        case 'GetCameraStatus': return { preview_active: preview, camera_open: preview, frame_available: preview, running_func: started ? mode : 0,
+          active_camera: openCamera ? { backend: openCamera.backend } : null, frame_size: openCamera ? [openCamera.width, openCamera.height] : null, last_error: null };
+        case 'SetCameraConfig':
+          if (started && mode !== 0) throw refuse('Stop the running function before changing camera settings');
+          if (preview) throw refuse('Close the camera before changing camera settings');
+          hardware.hardware.camera = { ...params[0] }; return { camera: structuredClone(hardware.hardware.camera) };
+        case 'StartCameraPreview': preview = true; openCamera = structuredClone(hardware.hardware.camera); return { preview_active: true, frame_available: true };
+        case 'StopCameraPreview': preview = false; openCamera = null; return { preview_active: false, camera_open: false };
         case 'LoadFunc': mode = params[0]; return [];
         case 'StopFunc': started = false; recovery.cancel(); timingSim.stopPC(); return [];
         case 'UnloadFunc': mode = 0; started = false; recovery.cancel(); return [];

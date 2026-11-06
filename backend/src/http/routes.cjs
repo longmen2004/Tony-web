@@ -33,7 +33,7 @@ function readJson(request, limit, optional = false) {
   });
 }
 
-function createRoutes({ config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, publicDirectory }) {
+function createRoutes({ config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, ballCandidates, publicDirectory }) {
   const startedAt = Date.now();
   const assets = {
     "/": ["index.html", "text/html; charset=utf-8"],
@@ -82,7 +82,11 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'controls/recovery-monitor.mjs', 'components/recovery-status.mjs', 'components/recovery-panel.mjs', 'components/feedback-panel.mjs',
     // Status page, servo setup, board connection and per-action durations.
     'pages/status.mjs', 'components/servo-diagram.mjs', 'components/servo-setup.mjs', 'components/board-communication.mjs',
-    'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs'
+    'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs',
+    // Settings → Camera source (USB / CSI) and preview close.
+    'components/camera-settings.mjs', 'controls/camera-settings.mjs',
+    // Control → Mode 2 Manual / Automatic ball selection.
+    'controls/ball-selection.mjs'
   ];
   for (const file of frontendModules) {
     assets['/' + file] = [file, 'text/javascript; charset=utf-8'];
@@ -165,7 +169,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
         json(200, value);
         return;
       }
-      const match = /^\/api\/robots\/([^/]+)(?:\/(commands|health|manual-movement|movement-timing|control|program-status|servo-status|servo-setup))?$/.exec(pathname);
+      const match = /^\/api\/robots\/([^/]+)(?:\/(commands|health|manual-movement|movement-timing|control|program-status|servo-status|servo-setup|ball-candidate))?$/.exec(pathname);
       if (match) {
         let id;
         try { id = decodeURIComponent(match[1]); } catch { throw new AppError("INVALID_ROBOT_ID", "Invalid robot ID"); }
@@ -185,6 +189,11 @@ function createRoutes({ config, repository, robotService, commandService, manual
           if (Object.keys(body).some(key => key !== 'ids')) throw new AppError('INVALID_PARAMS', 'Only ids is accepted');
           manualMovement.checkBusRead(id, 'GetBusServosPulse'); // same servo bus as the gait
           json(200, await servoStatus.readPositions(id, body.ids));
+        } else if (match[2] === 'ball-candidate') {
+          // Mode 2 Automatic: read-only color search in one camera snapshot. Body { color }.
+          // Sends no robot command and does not take the movement/write lock.
+          allow(['POST']);
+          json(200, await ballCandidates.find(id, await readJson(request, config.maxBodyBytes)));
         } else if (match[2] === 'servo-setup') {
           // Isolated single-servo diagnostic and ID change (USB + confirmation checked here).
           allow(['POST']);

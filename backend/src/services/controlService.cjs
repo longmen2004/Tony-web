@@ -114,9 +114,18 @@ function createControlService({ commandService, manualMovement, programService }
     finally { if (pendingStarts.get(id) === work) pendingStarts.delete(id); }
   }
 
+  // Reboots the whole Raspberry Pi. Movement and modes are stopped first so the robot
+  // is not walking when the program disappears; like restart, a hung program that cannot
+  // confirm the stop does not prevent the reboot.
+  async function reboot(id) {
+    try { await cancelAndStop(id); } catch { /* the reboot ends every task anyway */ }
+    await programService.run(id, 'reboot');
+    return { rebooting: true };
+  }
+
   async function handle(id, body) {
     const { action, mode, method } = body;
-    if (Object.keys(body).some(key => !['action', 'mode', 'method'].includes(key)) || !['start', 'stop', 'reset', 'restart'].includes(action)) {
+    if (Object.keys(body).some(key => !['action', 'mode', 'method'].includes(key)) || !['start', 'stop', 'reset', 'restart', 'reboot'].includes(action)) {
       throw new AppError('INVALID_PARAMS', 'Invalid control action.');
     }
     if (action === 'start' && (!Number.isInteger(mode) || mode < 1 || mode > 18 || (mode === 1 && !['pc', 'gamepad'].includes(method)))) {
@@ -140,6 +149,7 @@ function createControlService({ commandService, manualMovement, programService }
 
     const work = action === 'stop' ? cancelAndStop(id).then(() => ({ stopped: true }))
       : action === 'reset' ? reset(id)
+      : action === 'reboot' ? reboot(id)
       : restart(id);
     stopping.set(id, work);
     try { return await work; }
