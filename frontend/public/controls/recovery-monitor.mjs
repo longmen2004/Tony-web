@@ -1,4 +1,6 @@
-// Fall recovery for the modes reported by the Pi (currently Mode 1 and Mode 2).
+// Fall recovery for the modes reported by the Pi (supported_modes: Modes 1, 2 and, on
+// updated Pi software, Mode 3 Gesture control and Mode 4 Line following).
+// A mode is followed ONLY when the robot lists it in supported_modes.
 //
 // Pi contract: pi_pc_movement/MODE1_RECOVERY_APPROVAL.md (written by the Pi side).
 // The page reads GetAutoStandUpStatus, which on the approval-capable Pi returns the same
@@ -26,6 +28,7 @@
 // approval is not available on that robot.
 
 import { hasCommand } from '../ui-core.mjs';
+import { robotModes } from './modes.mjs';
 
 export const APPROVAL_METHODS = { approve: 'ApproveRecovery', decline: 'DeclineRecovery' };
 export const STATUS_METHOD = 'GetAutoStandUpStatus'; // works on old and new Pi software
@@ -94,11 +97,16 @@ export const decisionFor = (status, id) =>
 
 // Mode 1 started and owned by this tab (Manual PC or Gamepad).
 export const mode1Owned = state => (state.robotMode || 1) === 1 && !!state.controlRunning && !!state.modeOwned;
-export const recoveryOwned = state => [1, 2].includes(state.robotMode || 1) && !!state.controlRunning && !!state.modeOwned;
-const supportsCurrentMode = (state, status) => {
-  const supported = Array.isArray(status?.supported_modes) ? status.supported_modes : [1];
-  return supported.includes(state.robotMode || 1);
-};
+// Modes this website can follow. The robot must ALSO report the mode (supportedRecoveryModes).
+export const RECOVERY_MODES = [1, 2, 3, 4];
+export const recoveryOwned = state => RECOVERY_MODES.includes(state.robotMode || 1) && !!state.controlRunning && !!state.modeOwned;
+// Modes the robot says AUTO stand up covers. Older Pi software sends no list: Mode 1 only.
+export const supportedRecoveryModes = status => (Array.isArray(status?.supported_modes) ? status.supported_modes : [1]);
+const supportsCurrentMode = (state, status) => supportedRecoveryModes(status).includes(state.robotMode || 1);
+// "Mode 1 · Control, Mode 3 · Gesture control" — only modes the robot reports.
+export const recoveryModesText = status => robotModes
+  .filter(mode => RECOVERY_MODES.includes(mode.id) && supportedRecoveryModes(status).includes(mode.id))
+  .map(mode => `Mode ${mode.id} · ${mode.name}`).join(', ');
 
 // Identity of the phase the compact status popup is showing. Dismissing the popup hides it
 // for this key only; a new phase (or a new recovery) shows it again.
@@ -146,6 +154,11 @@ export function createRecoveryMonitor(ctx) {
       if ((state.robotMode || 1) === 2) {
         ctx.approved?.(2);
         v.notice = 'Recovery approved. Kick Ball remains paused: select or find the ball again, then press Apply ball target to continue.';
+      } else if ((state.robotMode || 1) === 3) {
+        v.notice = 'Continuing — the robot watches for gestures again with a fresh, empty trace. Show one index finger to start a new trace; nothing traced before the fall will run.';
+      } else if ((state.robotMode || 1) === 4) {
+        ctx.approved?.(4); // the Pi kept the line colour; the page drops any draft marker
+        v.notice = 'Continuing — the robot confirmed. Line following starts again from a fresh camera view; the line position seen before the fall is not reused. Keep Stop within reach.';
       } else {
         v.notice = 'Continuing — the robot confirmed. Press the keys again to move.';
       }
@@ -196,6 +209,8 @@ export function createRecoveryMonitor(ctx) {
       setLock(false); closeDialog();
       if (before === 'resuming') v.notice = 'The robot stood up and resumed by itself — its current software does not ask for approval. Keyboard input was cleared: press the keys again to move.';
       else if (before && (state.robotMode || 1) === 2) { if (!v.notice) v.notice = 'Recovery ended. Check the robot and the camera view before you continue Kick Ball.'; }
+      else if (before && (state.robotMode || 1) === 3) v.notice = 'Recovery ended. Any unfinished gesture trace was discarded: show one index finger to start a new trace.';
+      else if (before && (state.robotMode || 1) === 4) v.notice = 'Recovery ended. Check in the camera that the line is in front of the robot; the line position seen before the fall is not reused.';
       else if (before) v.notice = 'Recovery ended. Keyboard input was cleared: press the keys again to move.';
     }
     const decided = decisionFor(status, v.awaitingId);

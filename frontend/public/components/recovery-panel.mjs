@@ -3,6 +3,7 @@
 // confirmation as the AUTO stand up switch on the Control page.
 import { icon, esc } from '../ui-core.mjs';
 import { disabled, panelHead } from '../shared/view-helpers.mjs';
+import { recoveryModesText } from '../controls/recovery-monitor.mjs';
 
 export function recoveryPanel(state) {
   return `<section class="panel recovery-panel">${panelHead('Back on your feet', 'Automatic stand-up recovery.', icon('shield'))}<div class="recovery-art">${icon('servo')}<span>↗</span>
@@ -21,6 +22,10 @@ export function recoveryPanel(state) {
         <div class="health-row">
         <span>Monitor</span>
         <strong>${state.recovery ? state.recovery.enabled ? 'Enabled' : 'Off' : '—'}</strong>
+        </div>
+        <div class="health-row">
+        <span>Covers</span>
+        <strong>${state.recovery ? esc(recoveryModesText(state.recovery) || 'None') : '—'}</strong>
         </div>
         <div class="health-row">
         <span>Detected pose</span>

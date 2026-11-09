@@ -1,4 +1,6 @@
 import { esc } from '../ui-core.mjs';
+import { gestureControlGuide } from './gesture-control.mjs';
+import { lineFollowingGuide } from './line-following.mjs';
 import { BALL_COLORS, CANDIDATE_MAX_AGE_MS, applyBlocker, colorLabel, freshBallSelection, methodLocked, pickBlocker } from '../controls/ball-selection.mjs';
 
 // Settings shown under the camera for modes 2-18 (mode 1 uses the Manual PC / Gamepad tabs).
@@ -6,13 +8,17 @@ import { BALL_COLORS, CANDIDATE_MAX_AGE_MS, applyBlocker, colorLabel, freshBallS
 //   modes 2 and 5 -> tracking point + threshold (SetPoint / SetThreshold);
 //                    mode 2 adds kick-ball instructions and Manual / Automatic ball
 //                    selection (kickBallSettings below, controls/ball-selection.mjs)
+//   mode 3        -> no settings; a beginner guide (components/gesture-control.mjs)
 //   mode 9        -> LAB colour profiles (GetLABValue / SetLABValue / SaveLABValue)
-//   mode 4        -> none: its setters can time out after applying, so success cannot be confirmed
+//   mode 4        -> Start → Select line (one camera click) → Apply line: SetThreshold(4) once,
+//                    then SetPoint(4) once; success only from the GetRGBValue(4) colour readback
+//                    (components/line-following.mjs, controls/line-selection.mjs)
 
 export function modeSettings(state) {
   const id = state.robotMode || 1;
   const disabled = !state.controlRunning || state.busy ? 'disabled' : '';
   if (id === 2) return kickBallSettings(state);
+  if (id === 3) return gestureControlGuide(state);
   if ([2,5].includes(id)) {
     const point = state.visionDraft || { x:.5, y:.5, threshold:.3 };
     return `<section class="mode-settings"><h3>Tracking target</h3>
@@ -35,7 +41,7 @@ export function modeSettings(state) {
       <div class="mode-button-row"><button class="button" data-op="mode-lab-load" ${state.busy?'disabled':''}>Read profiles</button><button class="button" data-op="mode-lab-apply" ${disabled}>Apply preview</button><button class="button" data-op="mode-lab-save" ${disabled}>Save all color profiles</button></div>
     </section>`;
   }
-  if (id === 4) return '<p class="mode-hint">Start and Stop are available. Target adjustments need a robot software update before changes can be confirmed reliably.</p>';
+  if (id === 4) return lineFollowingGuide(state);
   return `<p class="mode-hint">Use Start to run this mode. Stop and Reset robot stay available above the camera.${id>=13?' AI credentials can be updated in Settings.':''}</p>`;
 }
 

@@ -86,7 +86,11 @@ function createRoutes({ config, repository, robotService, commandService, manual
     // Settings → Camera source (USB / CSI) and preview close.
     'components/camera-settings.mjs', 'controls/camera-settings.mjs',
     // Control → Mode 2 Manual / Automatic ball selection.
-    'controls/ball-selection.mjs'
+    'controls/ball-selection.mjs',
+    // Control → Mode 3 Gesture control guide.
+    'components/gesture-control.mjs',
+    // Control → Mode 4 Line following panel and line selection.
+    'components/line-following.mjs', 'controls/line-selection.mjs'
   ];
   for (const file of frontendModules) {
     assets['/' + file] = [file, 'text/javascript; charset=utf-8'];

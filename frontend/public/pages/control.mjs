@@ -13,7 +13,7 @@ import { controlCamera } from '../components/control-camera.mjs';
 import { robotModes, selectedMode } from '../controls/modes.mjs';
 import { modeSettings } from '../components/mode-settings.mjs';
 import { recoveryStatus } from '../components/recovery-status.mjs';
-import { canApprove } from '../controls/recovery-monitor.mjs';
+import { canApprove, RECOVERY_MODES } from '../controls/recovery-monitor.mjs';
 import { walkingSpeedPanel } from '../components/action-timing.mjs';
 
 // Manual PC tab: body movement pad and head pad. Enabled only after Start.
@@ -82,7 +82,7 @@ export function control(state) {
           <span class="mode-status" id="mode-status">${state.controlRunning?'Started':'Ready'}</span>
           <button class="button primary" data-op="mode-start" ${!connected||busy||state.controlRunning?'disabled':''}>${icon('play')} Start</button>
         </div>
-        ${[1, 2].includes(mode.id) ? recoveryStatus(state, { supported: canApprove(state) }) : ''}
+        ${RECOVERY_MODES.includes(mode.id) ? recoveryStatus(state, { supported: canApprove(state) }) : ''}
         <div class="mode-stage">
           ${controlCamera(state)}
           <div class="mode-controls">${mode.id===1?inputControls(state):modeSettings(state)}</div>

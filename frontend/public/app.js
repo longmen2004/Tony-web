@@ -18,6 +18,7 @@ import { createServoSetup, freshSetup, idFromInput } from './controls/servo-setu
 import { checkDuration, joystickRows, keyboardTimingFor, keyboardSupported, seconds } from './controls/action-timing.mjs';
 import { walkingSpeedPanel } from './components/action-timing.mjs';
 import { createBallSelection, freshBallSelection, clearBallSelection, applyBlocker, clickToPoint, contentBox } from './controls/ball-selection.mjs';
+import { createLineSelection, freshLineSelection, lineApplyBlocker } from './controls/line-selection.mjs';
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale } from './controls/camera-settings.mjs';
 
 const $ = (selector, parent = document) => parent.querySelector(selector);
@@ -56,7 +57,9 @@ const state = {
   // Settings → Camera (controls/camera-settings.mjs): saved config, live status, unsaved draft.
   camera: freshCamera(),
   // Control → Mode 2: Manual / Automatic ball selection draft (controls/ball-selection.mjs).
-  ballSelection: freshBallSelection()
+  ballSelection: freshBallSelection(),
+  // Control → Mode 4: line point draft and the colour the robot confirmed (controls/line-selection.mjs).
+  lineSelection: freshLineSelection()
 };
 let heldCode = null;     // keyboard code of the held W/A/S/D key
 let heldHeadKey = null;  // keyboard key of the held head arrow
@@ -164,12 +167,15 @@ async function centerHead() {
 }
 // Mode 2 ball selection: Select ball (click) and Find ball (one read-only snapshot search).
 const ballSelection = createBallSelection({ state, render, toast });
+// Mode 4 line selection: Select line (one click), Apply = SetThreshold(4) once, then SetPoint(4) once + colour readback.
+const lineSelection = createLineSelection({ state, render, toast, command, runWrite });
 // Camera picture changed or closed: a picked point no longer matches what is shown.
-function cameraChanged() { if (state.ballSelection) state.ballSelection = clearBallSelection(state.ballSelection); }
+function cameraChanged() { if (state.ballSelection) state.ballSelection = clearBallSelection(state.ballSelection); lineSelection.cameraChanged(); }
 // Select / Start / Stop / Reset / Restart for the 18 robot modes (controls/mode-controller.mjs).
 const modeController = createModeController({
   state, command, runWrite, render, toast, openEditor, centerHead,
   invalidateSelection: () => ballSelection.invalidate(), selectionApplied: point => ballSelection.applied(point),
+  invalidateLine: () => lineSelection.invalidate(),
   releaseBody: () => { heldCode = null; return heldMovement.stop(); },
   stopHead: () => { heldHeadKey = null; return headControl.stop(); }, stopHeartbeat, startHeartbeat,
   invalidateRecovery: () => recoveryMonitor.invalidate(),
@@ -180,18 +186,18 @@ const modeController = createModeController({
     servoSetup.invalidate('The robot program restarted. Press Get Status again.');
   }
 });
-// Fall recovery (Modes 1 and 2): pauses inputs while the robot
+// Fall recovery (Modes 1, 2, 3 and 4, as reported by the robot): pauses inputs while the robot
 // recovers and asks "Continue?" only when the robot and gateway support approval.
 const recoveryMonitor = createRecoveryMonitor({
   state, command, render, toast,
   releaseInputs: () => { releaseMovement(); },        // clears held keys/pointer, stops renewals
-  approved: mode => { if (mode === 2) ballSelection.invalidate(); },
+  approved: mode => { if (mode === 2) ballSelection.invalidate(); if (mode === 4) lineSelection.recoveryContinued(); },
   // "Stay stopped" confirmed: the robot marked Control stopped, so the page does the same.
   // Nothing is sent; a later Start begins a new session.
-  markStopped: () => { releaseMovement(); stopHeartbeat(); state.controlRunning = false; state.modeOwned = false; },
+  markStopped: () => { releaseMovement(); stopHeartbeat(); state.controlRunning = false; state.modeOwned = false; lineSelection.invalidate(); },
   openDialog: () => {
     const dialog = $('#recovery-dialog'); if (!dialog || dialog.open) return;
-    const text = approvalDialogText(state); // Mode 1 / Mode 2 wording
+    const text = approvalDialogText(state); // Mode 1 / 2 / 3 / 4 wording
     $('#recovery-dialog-eyebrow').textContent = text.eyebrow; $('#recovery-dialog-body').innerHTML = text.body;
     dialog.showModal();
   },
@@ -325,9 +331,9 @@ function updateChrome() {
   $('#sync-label').textContent = state.syncedAt ? `${state.demo ? 'Demo updated' : 'Last received'} ${new Date(state.syncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Awaiting telemetry';
   $('#stop-button').disabled = !active();
 }
-// Mode 2: size the marker layer to the visible picture (object-fit: contain letterbox).
+// Mode 2 / Mode 4: size the marker layer to the visible picture (object-fit: contain letterbox).
 function placeBallOverlay() {
-  const layer = $('[data-ball-overlay]'), view = layer?.closest('[data-camera-target]'); if (!layer || !view) return;
+  const layer = $('[data-ball-overlay], [data-line-overlay]'), view = layer?.closest('[data-camera-target]'); if (!layer || !view) return;
   const image = $('#camera-feed');
   const width = image?.naturalWidth || Number(layer.dataset.frameWidth) || 0, height = image?.naturalHeight || Number(layer.dataset.frameHeight) || 0;
   const box = contentBox(view.getBoundingClientRect(), width, height);
@@ -342,6 +348,13 @@ function syncBallApply() {
   const hint = $('#ball-apply-hint'); if (hint) hint.textContent = blocker;
   const status = $('#ball-status'), point = state.ballSelection?.manual;
   if (status && state.ballSelection?.method === 'manual') status.textContent = point ? `Selected point: X ${point.x.toFixed(2)} · Y ${point.y.toFixed(2)} (typed). Nothing is sent until Apply.` : 'No ball selected yet.';
+}
+// Mode 4 threshold typed: update Apply line without a re-render.
+function syncLineApply() {
+  const button = root.querySelector('[data-op="line-apply"]'); if (!button || state.robotMode !== 4) return;
+  const blocker = lineApplyBlocker(state);
+  button.dataset.initialDisabled = String(!!blocker); button.disabled = !!blocker || state.busy;
+  const hint = $('#line-apply-hint'); if (hint) hint.textContent = blocker;
 }
 // Replace only the page container. The header/footer remain in index.html.
 function render() {
@@ -700,7 +713,7 @@ async function registry() {
     if (!state.demo && state.robot) {
       const previous = state.robot.status;
       state.robot = state.robots.find(r => r.id === state.robot.id) || { ...state.robot, status: 'stale', online: false };
-      if (!active()) { cameraChanged(); releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
+      if (!active()) { cameraChanged(); lineSelection.invalidate(); releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
       if (previous !== state.robot.status) render();
     }
     updateChrome();
@@ -762,6 +775,7 @@ function resetRobotPages() {
   state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
   state.camera = freshCamera();
   state.ballSelection = clearBallSelection(state.ballSelection); // keeps method/color, drops points
+  lineSelection.invalidate(); // Mode 4: no line point or colour carries over to another robot
 }
 function persistRecords() { localStorage.setItem('rcsa.studio.records', JSON.stringify(state.records)); }
 function openEditor(title, html, submit) { $('#editor-title').innerHTML = `${esc(title)}<span>.</span>`; $('#editor-form').innerHTML = html; editorSubmit = submit; $('#editor-dialog').showModal(); }
@@ -1034,6 +1048,10 @@ async function perform(op, button) {
     case 'ball-select': return ballSelection.arm();
     case 'ball-find': return ballSelection.find();
     case 'ball-clear': return ballSelection.clear();
+    // ---- Mode 4 line selection ----
+    case 'line-select': return lineSelection.arm();
+    case 'line-clear': return lineSelection.clear();
+    case 'line-apply': return lineSelection.apply();
     case 'camera-discard': state.camera = { ...state.camera, draft: null, note: null }; render(); return;
     // ---- Gamepad durations and Run one action ----
     case 'action-timing-load': state.joystickTiming.epoch = null; await loadJoystickTiming(); render(); return;
@@ -1082,6 +1100,8 @@ document.addEventListener('input', event => {
     }
     if (target.id === 'mode-threshold') state.visionDraft = { ...state.visionDraft, threshold: target.value };
   }
+  // Mode 4 threshold: kept across re-renders; Apply updates without a re-render (keeps focus).
+  if (state.page === 'control' && state.robotMode === 4 && target.id === 'line-threshold') { lineSelection.setThreshold(target.value); syncLineApply(); }
   // Camera form: remember the choice so a re-render shows it, not the saved value.
   if (target.dataset?.cameraField) state.camera = updateDraft(state.camera, target.dataset.cameraField, target.value);
   if (target.dataset?.actionDuration) { state.joystickTiming.drafts = { ...state.joystickTiming.drafts, [target.dataset.actionDuration]: target.value === '' ? NaN : Number(target.value) }; }
@@ -1181,6 +1201,14 @@ document.addEventListener('pointerdown', event => {
     const image = $('#camera-feed');
     const point = clickToPoint(view.getBoundingClientRect(), image?.naturalWidth || 0, image?.naturalHeight || 0, event.clientX, event.clientY);
     if (point) { event.preventDefault(); ballSelection.pick(point); }
+    return;
+  }
+  // Mode 4: a click only counts after Select line; it picks ONE draft point, nothing is sent.
+  if (view && state.page === 'control' && state.robotMode === 4) {
+    if (!state.lineSelection?.armed) return;
+    const image = $('#camera-feed');
+    const point = clickToPoint(view.getBoundingClientRect(), image?.naturalWidth || 0, image?.naturalHeight || 0, event.clientX, event.clientY);
+    if (point) { event.preventDefault(); lineSelection.pick(point); }
     return;
   }
   if (view && state.page==='control' && state.controlRunning && [2,5].includes(state.robotMode)) {

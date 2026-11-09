@@ -328,7 +328,7 @@ test('live: unsupported robot or gateway shows the stages but no working buttons
   assert.match(page(failed, { demo: false }), /Recovery failed.*Attempt 3 of 3.*Robot did not become upright after 3 attempts/s);
 });
 
-test('the page shows the question only while awaiting approval, Mode 1 only', () => {
+test('the page shows the question only while awaiting approval, only in a mode the robot reports', () => {
   const h = harness();
   h.feed(pi('retrying', { attempt: 1 }));
   let html = page(h);
@@ -342,7 +342,9 @@ test('the page shows the question only while awaiting approval, Mode 1 only', ()
   assert.match(html, /data-op="recovery-stay"[^>]*>Stay stopped</);
   assert.match(html, /Closing the question does not approve anything/);
   assert.match(page(h, { controlMethod: 'gamepad' }), /return the sticks to neutral/, 'Mode 1 Gamepad too');
-  assert.ok(!page(h, { robotMode: 4 }).includes('Fall recovery'), 'Mode 1 only');
+  // This robot reports supported_modes [1]: after switching to Mode 4 the page (render → apply) shows nothing.
+  h.state.robotMode = 4; h.monitor.apply(h.state.recovery);
+  assert.ok(!page(h).includes('Fall recovery'), 'Mode 4 is not reported by this robot');
 });
 
 test('demo robot follows the Pi timeline: retry, finishing, approval, stale IDs, failure, cancel', t => {

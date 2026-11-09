@@ -1,4 +1,5 @@
-import { requestApi, safeCameraUrl } from '../ui-core.mjs';
+import { requestApi, safeCameraUrl, esc } from '../ui-core.mjs';
+import { recoveryModesText } from './recovery-monitor.mjs';
 import { applyBlocker, selectedPoint } from './ball-selection.mjs';
 
 // Robot-mode operations for the Control page: select, Start, Stop, Reset,
@@ -26,6 +27,9 @@ export function createModeController(ctx) {
     // Mode 2 ball selection (controls/ball-selection.mjs): forget the draft point/candidate
     // whenever the running session ends or changes, and after a successful Apply.
     invalidateSelection = () => {}, selectionApplied = () => {},
+    // Mode 4 line selection (controls/line-selection.mjs): forget the draft point and the
+    // applied line colour whenever the running session ends or changes.
+    invalidateLine = () => {},
     now = () => Date.now(),
     readNumber = id => Number(document.querySelector(`#${id}`)?.value),
     api = requestApi
@@ -51,6 +55,7 @@ export function createModeController(ctx) {
   function pause() {
     invalidateRecovery(); // Stop, Reset, Restart, mode/tab change and Start all come through here
     invalidateSelection(); // a Mode 2 point picked before this belongs to an old session
+    invalidateLine();      // a Mode 4 line point / colour belongs to an old session too
     releaseBody();
     stopHead();
     stopHeartbeat();
@@ -122,7 +127,9 @@ export function createModeController(ctx) {
       if (mode === 9) await loadLAB().catch(error => warnings.push(`LAB profiles: ${error.message}`));
       await status().catch(() => {});
       warnings.forEach(text => toast(text, 'error'));
-    }, { message: 'Mode started. The camera shows its output.' });
+    }, { message: state.robotMode === 4
+      ? 'Mode 4 started. It only opens camera processing and waits for line selection; the robot does not walk yet. Press Select line.'
+      : 'Mode started. The camera shows its output.' });
   }
 
   // The AUTO stand up switch always asks before changing.
@@ -131,7 +138,7 @@ export function createModeController(ctx) {
     const enabled = !state.recovery.enabled;
     releaseBody(); stopHead();
     openEditor(`${enabled ? 'Enable' : 'Disable'} AUTO stand up?`,
-      `<p>${enabled ? 'The robot may stand up automatically after a detected fall.' : 'Automatic fall recovery will be disabled.'} The current mode keeps running.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Confirm</button></div>`,
+      `<p>${enabled ? 'The robot may stand up automatically after a detected fall.' : 'Automatic fall recovery will be disabled.'} The current mode keeps running.</p><p class="muted">Covers (as reported by the robot): ${esc(recoveryModesText(state.recovery) || 'none')}.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Confirm</button></div>`,
       async () => {
         closeEditor();
         await runWrite('AUTO stand up', async () => {

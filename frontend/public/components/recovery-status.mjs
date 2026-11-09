@@ -1,4 +1,4 @@
-// Fall recovery (Modes 1 and 2) on the page (HTML / text only):
+// Fall recovery (Modes 1, 2, 3 and 4) on the page (HTML / text only):
 //   recoveryStatus()      banner above the camera, with the approval buttons
 //   recoveryPopup()       compact non-modal status popup (any page, polite live region)
 //   approvalDialogText()  mode-specific wording for the #recovery-dialog question
@@ -10,7 +10,9 @@ import { STAGE_STEPS, mode1Owned, popupKey } from '../controls/recovery-monitor.
 import { selectedMode } from '../controls/modes.mjs';
 
 const isMode2 = state => (state.robotMode || 1) === 2;
-// "Mode 1 · Control", "Mode 2 · Kick ball"
+const isMode3 = state => (state.robotMode || 1) === 3;
+const isMode4 = state => (state.robotMode || 1) === 4;
+// "Mode 1 · Control", "Mode 2 · Kick ball", "Mode 3 · Gesture control", "Mode 4 · Line following"
 export const recoveryModeLabel = state => { const mode = selectedMode(state); return `Mode ${mode.id} · ${mode.name}`; };
 const attemptText = stage => (stage.attempt ? `${stage.attempt}${stage.maxAttempts ? ` of ${stage.maxAttempts}` : ''}` : '');
 
@@ -47,7 +49,11 @@ function approvalBlock(state, stage, supported) {
     ? ' With the gamepad, return the sticks to neutral after Continue.' : '';
   const continuation = (state.robotMode || 1) === 2
     ? ' After Continue, select or find the ball again and press Apply ball target. The old target is never reused.'
-    : ' After Continue, press the keys again (old key presses are not replayed).';
+    : isMode3(state)
+      ? ' Continue resumes gesture monitoring with a fresh, empty trace: show one index finger to start a new trace. Nothing traced before the fall runs. Stay stopped ends this Gesture control session.'
+      : isMode4(state)
+        ? ' Line following does not resume by itself. Continue asks the robot once to follow the line again from a fresh camera view; the line position seen before the fall is not reused. First check in the camera that the line is in front of the robot. Stay stopped ends this Line following session.'
+        : ' After Continue, press the keys again (old key presses are not replayed).';
   return `<div class="recovery-approval" role="group" aria-label="${esc(recoveryModeLabel(state))}: continue after recovery?">
       <strong>Robot recovered. Continue operations?</strong>
       <div class="mode-button-row">
@@ -69,7 +75,11 @@ function stageText(stage, state) {
     case 'awaiting_approval': return '';
     default: return isMode2(state)
       ? 'Kick Ball is paused and no ball target is sent. Stop stays available.'
-      : 'Movement controls are paused. Stop stays available.';
+      : isMode3(state)
+        ? 'Gesture control is suspended: hand gestures are ignored and the unfinished trace was discarded. Stop stays available.'
+        : isMode4(state)
+          ? 'Line following is paused: the robot does not follow the line while it recovers. Stop stays available.'
+          : 'Movement controls are paused. Stop stays available.';
   }
 }
 
@@ -88,7 +98,8 @@ function popupMessage(stage, state) {
     case 'cancelled': return 'Recovery cancelled. Press Stop, then Start.';
     case 'held': return 'The robot holds its controls. Press Stop, then Start.';
     case 'resuming': return 'Resuming automatically (no approval on this robot).';
-    default: return isMode2(state) ? 'Kick Ball is paused.' : 'Controls are paused.';
+    default: return isMode2(state) ? 'Kick Ball is paused.' : isMode3(state) ? 'Gesture control is suspended.'
+      : isMode4(state) ? 'Line following is paused.' : 'Controls are paused.';
   }
 }
 
@@ -118,7 +129,11 @@ export function approvalDialogText(state) {
   const eyebrow = `MODE ${mode.id} · FALL RECOVERY`;
   const body = isMode2(state)
     ? 'The robot stood up and Kick Ball is paused. <strong>Continue</strong> lets Kick Ball run again after you select or find the ball and press <strong>Apply ball target</strong>; the old target is never reused. <strong>Stay stopped</strong> keeps the robot stopped and ends this Kick ball session.'
-    : 'The robot stood up and is paused. <strong>Continue</strong> lets you control it again with fresh key presses or gamepad input. <strong>Stay stopped</strong> keeps it stopped and ends this Control session.';
+    : isMode3(state)
+      ? 'The robot stood up and Gesture control is suspended. <strong>Continue</strong> resumes gesture monitoring with a fresh, empty trace: show one index finger to start a new trace. Nothing traced before the fall runs, and Continue itself does not move the robot. <strong>Stay stopped</strong> keeps the robot stopped and ends this Gesture control session.'
+      : isMode4(state)
+        ? `<strong>${esc(recoveryModeLabel(state))}</strong>: the robot stood up and Line following is paused; it does not resume by itself. <strong>Continue</strong> asks the robot once to follow the line again, starting from a fresh camera view: the line position seen before the fall is not reused. First check in the camera that the line is in front of the robot. <strong>Stay stopped</strong> keeps the robot stopped and ends this Line following session.`
+        : 'The robot stood up and is paused. <strong>Continue</strong> lets you control it again with fresh key presses or gamepad input. <strong>Stay stopped</strong> keeps it stopped and ends this Control session.';
   return { eyebrow, body };
 }
 
