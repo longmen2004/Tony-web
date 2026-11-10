@@ -1,6 +1,6 @@
 # RCSABOT backend
 
-A local Node.js backend for discovering TonyPi robots and forwarding all 79 registered
+A local Node.js backend for discovering TonyPi robots and forwarding all 89 registered
 robot API methods. It uses Node built-ins and has no npm dependencies.
 
 ## Start
@@ -65,7 +65,7 @@ backend/
     repositories/robotRepository.cjs  In-memory identity and presence registry
     clients/discovery.cjs      UDP network discovery
     clients/robotApi.cjs        JSON-RPC transport and deadlines
-    domain/commands/           All thirteen command catalogs; index exports all 79
+    domain/commands/           All fourteen command catalogs; index exports all 89
     domain/validateCommand.cjs  Parameter, range, and hardware validation
     domain/robotResult.cjs      Normalizes vendor arrays and raw results
     domain/errors.cjs           Shared application errors
@@ -87,7 +87,7 @@ frontend setup are documented in `../README.md`.
 | GET | /api/robots | All remembered robots and current scan state |
 | GET | /api/robots/:id | One remembered robot |
 | GET | /api/robots/:id/health | Check the robot using echo |
-| GET | /api/commands | Definitions of all 79 robot commands |
+| GET | /api/commands | Definitions of all 89 robot commands |
 | POST | /api/robots/:id/servo-status | `{ids}`: measured positions, batched, non-overlapping |
 | POST | /api/robots/:id/servo-setup | `{action:"diagnose"\|"set-id", confirmSingleServo:true, oldId, newId}`: USB-only isolated servo |
 | POST | /api/robots/:id/commands | Validate and execute a registered command |
@@ -232,7 +232,7 @@ npm test
 ```
 
 Automated tests use simulated robot replies and temporary localhost HTTP servers.
-They cover all 79 command routes, argument validation, discovery, duplicate identities,
+They cover all 89 command routes, argument validation, discovery, duplicate identities,
 stale presence, hardware restrictions, timeouts, error responses, and stop preflight.
 They never operate a physical robot or read real API keys.
 

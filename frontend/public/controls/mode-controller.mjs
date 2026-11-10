@@ -84,7 +84,16 @@ export function createModeController(ctx) {
 
   async function stop() {
     pause();
-    await runWrite('Stop mode', () => controlRequest('stop'), { stop: true, message: 'Stop requests accepted.' });
+    // The user-facing Stop Task button also settles the robot into stand_slow.
+    // Keep internal mode switching on the plain `stop` action below so selecting
+    // another mode does not introduce an unnecessary posture movement.
+    await runWrite('Stop mode', async () => {
+      const result = await controlRequest('reset');
+      // reset preserves AUTO stand up. null means the gateway could not read it,
+      // so retain the last value shown by the page.
+      if (typeof result.autoStandUp === 'boolean') state.recovery = { ...state.recovery, enabled: result.autoStandUp };
+      if (state.programStatus) state.programStatus = { ...state.programStatus, gamepadService: 'inactive' };
+    }, { stop: true, message: 'Task stopped; stand_slow requested.' });
   }
 
   // Sidebar click or Manual PC / Gamepad tab click. Changes the selection only.
@@ -129,7 +138,13 @@ export function createModeController(ctx) {
       warnings.forEach(text => toast(text, 'error'));
     }, { message: state.robotMode === 4
       ? 'Mode 4 started. It only opens camera processing and waits for line selection; the robot does not walk yet. Press Select line.'
-      : 'Mode started. The camera shows its output.' });
+      : state.robotMode === 6
+        ? 'Face detection started. Watch the camera and the robot; Mode 6 has no fall recovery.'
+        : state.robotMode === 7
+          ? 'AprilTag mode started. Show one tag (ID 1, 2 or 3) to the camera; Mode 7 has no fall recovery.'
+          : state.robotMode === 8
+            ? 'Transport started. The robot moves by itself and may repeat; supervise it. Mode 8 has no fall recovery.'
+            : 'Mode started. The camera shows its output.' });
   }
 
   // The AUTO stand up switch always asks before changing.

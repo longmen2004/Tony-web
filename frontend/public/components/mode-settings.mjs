@@ -1,6 +1,9 @@
 import { esc } from '../ui-core.mjs';
 import { gestureControlGuide } from './gesture-control.mjs';
 import { lineFollowingGuide } from './line-following.mjs';
+import { faceDetectionGuide } from './face-detection.mjs';
+import { aprilTagGuide } from './apriltag-detection.mjs';
+import { transportGuide } from './transport.mjs';
 import { BALL_COLORS, CANDIDATE_MAX_AGE_MS, applyBlocker, colorLabel, freshBallSelection, methodLocked, pickBlocker } from '../controls/ball-selection.mjs';
 
 // Settings shown under the camera for modes 2-18 (mode 1 uses the Manual PC / Gamepad tabs).
@@ -9,6 +12,11 @@ import { BALL_COLORS, CANDIDATE_MAX_AGE_MS, applyBlocker, colorLabel, freshBallS
 //                    mode 2 adds kick-ball instructions and Manual / Automatic ball
 //                    selection (kickBallSettings below, controls/ball-selection.mjs)
 //   mode 3        -> no settings; a beginner guide (components/gesture-control.mjs)
+//   mode 6        -> no settings; Start Face Detection / Stop and a guide (components/face-detection.mjs)
+//   mode 7        -> no settings; Start AprilTag Mode / Stop Task, tag ID 1/2/3 action cards
+//                    and a guide (components/apriltag-detection.mjs)
+//   mode 8        -> no settings; Start Transport / Stop Task, checklist, colour → tag cards
+//                    and the intended workflow (components/transport.mjs)
 //   mode 9        -> LAB colour profiles (GetLABValue / SetLABValue / SaveLABValue)
 //   mode 4        -> Start → Select line (one camera click) → Apply line: SetThreshold(4) once,
 //                    then SetPoint(4) once; success only from the GetRGBValue(4) colour readback
@@ -19,6 +27,9 @@ export function modeSettings(state) {
   const disabled = !state.controlRunning || state.busy ? 'disabled' : '';
   if (id === 2) return kickBallSettings(state);
   if (id === 3) return gestureControlGuide(state);
+  if (id === 6) return faceDetectionGuide(state);
+  if (id === 7) return aprilTagGuide(state);
+  if (id === 8) return transportGuide(state);
   if ([2,5].includes(id)) {
     const point = state.visionDraft || { x:.5, y:.5, threshold:.3 };
     return `<section class="mode-settings"><h3>Tracking target</h3>

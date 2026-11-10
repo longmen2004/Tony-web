@@ -3,6 +3,7 @@ const { AppError } = require("./errors.cjs");
 const { PC_MOVEMENT_RULES } = require("./commands/pcMovement.cjs");
 const { SERVO_STATUS_RULES } = require("./commands/servoStatus.cjs");
 const { ACTION_TIMING_RULES } = require("./commands/actionTiming.cjs");
+const { ACTION_DESIGNER_RULES } = require("./commands/actionDesigner.cjs");
 
 function check(condition, message) {
   if (!condition) throw new AppError("INVALID_PARAMS", message);
@@ -85,6 +86,30 @@ function actionSeconds(action, seconds) {
 function joystickAction(value) {
   const { joystickActions, aliases } = ACTION_TIMING_RULES;
   oneOf(value, [...joystickActions, ...Object.keys(aliases)], "action");
+}
+
+// Pose Designer: action names only (never paths) and canonical frames.
+function userActionName(value, name) {
+  check(typeof value === "string" && ACTION_DESIGNER_RULES.name.test(value),
+    name + " must be 1 to 64 letters, numbers, underscores or hyphens (an action name, not a path)");
+}
+function poseFrame(frame, name) {
+  object(frame, name);
+  check(Object.keys(frame).every(key => ["duration_ms", "servos"].includes(key)), name + " accepts only duration_ms and servos");
+  const { durationMs, pulse, busId: ids } = ACTION_DESIGNER_RULES;
+  integer(frame.duration_ms, name + ".duration_ms", durationMs.min, durationMs.max);
+  object(frame.servos, name + ".servos");
+  const entries = Object.entries(frame.servos);
+  check(entries.length >= 1 && entries.length <= ids.max, name + ".servos must contain at least one servo");
+  for (const [id, value] of entries) {
+    check(/^[1-9][0-9]{0,2}$/.test(id) && Number(id) <= ids.max, name + ".servos keys must be servo IDs " + ids.min + " to " + ids.max);
+    integer(value, name + ".servos[" + id + "]", pulse.min, pulse.max);
+  }
+}
+function poseFrames(frames) {
+  check(Array.isArray(frames) && frames.length >= 1 && frames.length <= ACTION_DESIGNER_RULES.maxFrames,
+    "frames must be a list of 1 to " + ACTION_DESIGNER_RULES.maxFrames + " frames");
+  frames.forEach((frame, index) => poseFrame(frame, "frames[" + index + "]"));
 }
 
 function validateCamera(settings) {
@@ -253,6 +278,23 @@ function validateCommand(method, input = [], hardware) {
       actionSeconds(first, second);
       break;
     case "SetCameraConfig": validateCamera(first); break;
+    case "PreviewPose": poseFrame(first, "frame"); break;
+    case "SaveUserAction":
+      userActionName(first, "name");
+      poseFrames(second);
+      check(typeof params[2] === "boolean", "overwrite must be true or false");
+      break;
+    case "GetUserAction":
+    case "DeleteUserAction": userActionName(first, "name"); break;
+    case "RenameUserAction":
+      userActionName(first, "old_name");
+      userActionName(second, "new_name");
+      check(first !== second, "new_name must differ from old_name");
+      break;
+    case "PlayUserAction":
+      userActionName(first, "name");
+      integer(second, "repeat", ACTION_DESIGNER_RULES.repeat.min, ACTION_DESIGNER_RULES.repeat.max);
+      break;
     case "StartIMUCalibration":
       oneOf(first, ["gyro", "accel6"], "kind");
       integer(second, "samples", 100, 1000);

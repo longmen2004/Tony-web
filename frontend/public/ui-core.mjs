@@ -45,6 +45,11 @@ export const statusTabs = [
   { id: 'set-id', path: '/status/set-id', title: 'Set servo ID', label: 'Set ID' },
   { id: 'servo-count', path: '/status/servo-count', title: 'Servo count', label: 'Servo count' }
 ];
+// Actions & dance has two tabs: the movement library and Pose Designer.
+export const actionsTabs = [
+  { id: 'library', path: '/actions', title: 'Actions & dance', label: 'Library' },
+  { id: 'pose-designer', path: '/actions/pose-designer', title: 'Pose Designer', label: 'Pose Designer' }
+];
 // Old addresses that still work. /sensors was the old Sensors page, now Settings → IMU Calibration.
 const legacyPaths = {
   '/index.html': { page: 'overview' }, '/robots.html': { page: 'overview' },
@@ -58,6 +63,7 @@ export function routeFromPath(pathname) {
   if (tab) return { page: 'settings', tab: tab.id };
   const statusTab = statusTabs.find(t => t.path === path);
   if (statusTab) return { page: 'status', tab: statusTab.id };
+  if (path === '/actions/pose-designer') return { page: 'actions', tab: 'pose-designer' };
   const page = pages.find(p => p.path === path);
   if (page) return { page: page.id, tab: page.id === 'settings' ? 'general' : null };
   const legacy = legacyPaths[path];
@@ -68,6 +74,7 @@ export function routeFromPath(pathname) {
 export function pathFor(page, tab) {
   if (page === 'settings') return (settingsTabs.find(t => t.id === tab) || settingsTabs[0]).path;
   if (page === 'status') return (statusTabs.find(t => t.id === tab) || statusTabs[0]).path;
+  if (page === 'actions') return (actionsTabs.find(t => t.id === tab) || actionsTabs[0]).path;
   return pages.find(p => p.id === page)?.path || '/';
 }
 export function pageFromPath(pathname) { return routeFromPath(pathname).page; }
@@ -83,7 +90,15 @@ export function validRecord(record) {
 }
 export function safeCameraUrl(value, robotIp) { try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && url.hostname === robotIp && !url.username && !url.password ? url.href : null; } catch { return null; } }
 export function imuAxes(imu) { return { accel: imu?.corrected_robot_accel_g || imu?.raw_sensor_accel_g || [], gyro: imu?.corrected_robot_gyro_dps || imu?.raw_sensor_gyro_dps || [] }; }
-export const servoNames = ['Right shoulder', 'Right upper arm', 'Right elbow', 'Left shoulder', 'Left upper arm', 'Left elbow', 'Right hip', 'Right upper leg', 'Right knee', 'Right ankle', 'Right foot', 'Left hip', 'Left upper leg', 'Left knee', 'Left ankle', 'Left foot'];
+// Verified from the physical robot viewed from behind: IDs 1-8 are its left
+// side and IDs 9-16 are its right side. Keep this bus-ID order in sync with
+// components/servo-diagram.mjs and the Pi Action Designer config.
+export const servoNames = [
+  'Left ankle roll', 'Left ankle pitch', 'Left knee', 'Left hip pitch', 'Left hip roll',
+  'Left elbow', 'Left shoulder outer', 'Left shoulder inner',
+  'Right ankle roll', 'Right ankle pitch', 'Right knee', 'Right hip pitch', 'Right hip roll',
+  'Right elbow', 'Right shoulder outer', 'Right shoulder inner'
+];
 export const actionPresets = [
   { id: 'stand', name: 'Stand at ease', action: 'stand_slow', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Settle into the standing pose.' },
   { id: 'step', name: 'A small step', action: 'go_forward_one_small_step', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'One short step forward, then stand.' },

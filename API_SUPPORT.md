@@ -1,6 +1,6 @@
 # Frontend and robot API support
 
-This mapping is based on the local gateway catalog and robot source snapshot. It describes implementation support, not a claim that every operation has been verified on live hardware. The gateway currently registers 79 methods.
+This mapping is based on the local gateway catalog and robot source snapshot. It describes implementation support, not a claim that every operation has been verified on live hardware. The gateway currently registers 89 methods.
 
 | UI feature | Existing methods | Status / limitation |
 | --- | --- | --- |
@@ -42,7 +42,8 @@ This mapping is based on the local gateway catalog and robot source snapshot. It
 | Servo temperature | `GetSingleBusServoStatus` (one isolated servo, USB) | Several servos: unsupported by the board; `GetBusServosTemperature` deliberately not registered |
 | Servo current / torque / internal voltage | No registered query | Unavailable |
 | Board supply voltage | No registered query | Unavailable in live mode; demo explicitly uses a sample value |
-| Installed action listing / upload / timeline creation | No registered endpoints | Shortcuts and single poses only; backend extension needed |
+| Pose Designer V1 (Actions & dance → Pose Designer) | `GetActionDesignerConfig`, `PreviewPose(frame)`, `SaveUserAction(name, frames, overwrite)`, `ListUserActions`, `GetUserAction(name)`, `RenameUserAction(old, new)`, `DeleteUserAction(name)`, `PlayUserAction(name, 1)`, `StopUserAction`, `StopUserActionAndStand`; existing `UnloadBusServoIDs`, `GetBusServosPulse`, `HoldBusServoIDs` | Web side and gateway catalog/validation implemented (`domain/commands/actionDesigner.cjs`). **The Pi methods are not in the inspected RPCServer yet**: until they are, the tab shows "unsupported" (`ROBOT_METHOD_MISSING`). Names only, never paths; play once only (repeat = 1); up to 64 frames per request (16 KiB body limit); duration_ms 100–30000; not verified on hardware |
+| Installed action listing (built-in ActionGroups) / upload | No registered endpoints | Shortcuts use known names; Pose Designer lists only its own user actions |
 | Live action completion / global running mode | No reliable completion signal; `GetRunningFunc` is a placeholder in current source | UI says last requested / accepted; does not report physical completion |
 | Multiple-robot synchronized dance | No scheduler/session protocol | Planned; current workspace operates one selected robot |
 

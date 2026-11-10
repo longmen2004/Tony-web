@@ -99,7 +99,7 @@ The robot illustration is a visual reference; it does not animate or represent t
 
 ## API support
 
-The gateway registers 79 methods. The interface uses the existing API and checks the catalog and selected hardware profile. Registration does not prove a method works on every physical configuration.
+The gateway registers 89 methods (including the 10 Pose Designer methods, which still need the matching Pi update). The interface uses the existing API and checks the catalog and selected hardware profile. Registration does not prove a method works on every physical configuration.
 
 See [API_SUPPORT.md](API_SUPPORT.md) for the exact mapping and gaps. Servo temperature and voltage are available only from the isolated single-servo diagnostic (Status → Set ID); several servos at once are not supported. Current, torque and torque-state readback are unavailable. Supply voltage also has no gateway method, so it appears as unavailable in live mode. Demo values are labeled as simulated.
 

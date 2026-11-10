@@ -2,15 +2,24 @@ import { connectionNotice } from '../shared/connection-notice.mjs';
 // Actions page layout.
 // state contains the current robot readings and UI selections from app.js.
 // These functions return HTML only. Button data-op values are handled in app.js.
-import { icon, esc, actionPresets } from '../ui-core.mjs';
+// Two tabs: Library (/actions) and Pose Designer (/actions/pose-designer).
+import { icon, esc, actionPresets, actionsTabs } from '../ui-core.mjs';
 import { ready, disabled, panelHead } from '../shared/view-helpers.mjs';
 import { activityList } from '../components/activity-list.mjs';
 import { recoveryPanel } from '../components/recovery-panel.mjs';
+import { poseDesignerPanel } from '../components/pose-designer.mjs';
 
 export function actions(state) {
+  const current = actionsTabs.some(t => t.id === state.actionsTab) ? state.actionsTab : 'library';
+  const tabs = `<nav class="settings-tabs" aria-label="Actions sections">${actionsTabs.map(tab =>
+    `<a href="${tab.path}" data-nav="actions" data-actions-tab="${tab.id}" class="${tab.id === current ? 'selected' : ''}" ${tab.id === current ? 'aria-current="page"' : ''}>${esc(tab.label)}</a>`).join('')}</nav>`;
+  return current === 'pose-designer' ? `${connectionNotice(state)}${tabs}${poseDesignerPanel(state)}` : library(state, tabs);
+}
+
+function library(state, tabs) {
   const records = [...actionPresets.map(r => ({ ...r, kind: 'action' })), ...state.records];
   const q = state.actionSearch.toLowerCase(), matches = records.filter(r => (state.actionFilter === 'All' || (r.type || (r.kind === 'pose' ? 'Pose' : 'Custom')) === state.actionFilter) && `${r.name} ${r.action || ''}`.toLowerCase().includes(q));
-  return `${connectionNotice(state)}<div class="actions-layout">
+  return `${connectionNotice(state)}${tabs}<div class="actions-layout">
         <section>
         <div class="library-banner">
         <div>

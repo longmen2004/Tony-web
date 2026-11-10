@@ -32,8 +32,8 @@ function post(body) {
 
 test("HTTP exposes discovery, robots, catalog, health and command workflow", async t => {
   const { base, calls } = await start(t);
-  assert.equal((await (await fetch(base + "/api/health")).json()).commands, 79);
-  assert.equal((await (await fetch(base + "/api/commands")).json()).commands.length, 79);
+  assert.equal((await (await fetch(base + "/api/health")).json()).commands, 89);
+  assert.equal((await (await fetch(base + "/api/commands")).json()).commands.length, 89);
   const discovery = await fetch(base + "/api/discover", { method: "POST" });
   assert.equal(discovery.status, 200);
   assert.equal((await discovery.json()).robots[0].id, robot.id);
@@ -44,7 +44,7 @@ test("HTTP exposes discovery, robots, catalog, health and command workflow", asy
   assert.ok(!calls.includes("Heartbeat"));
   const legacy = await fetch(base + "/discover");
   assert.deepEqual((await legacy.json()).ips, [robot.ip]);
-  for (const asset of ["/", "/index.html", "/robots.html", "/motion.html", "/controls.html", "/control", "/actions", "/vision", "/settings", "/settings/imu-calibration", "/status", "/status/set-id", "/status/servo-count", "/status.css", "/demo-timing.mjs", "/app.js", "/ui-core.mjs", "/views.mjs", "/demo.mjs", "/Style.css", "/tokens.css", "/pageStyle.css", "/robot.svg", "/robot-studio.svg", "/mark.svg"]) {
+  for (const asset of ["/", "/index.html", "/robots.html", "/motion.html", "/controls.html", "/control", "/actions", "/actions/pose-designer", "/pose-designer.css", "/vision", "/settings", "/settings/imu-calibration", "/status", "/status/set-id", "/status/servo-count", "/status.css", "/demo-timing.mjs", "/app.js", "/ui-core.mjs", "/views.mjs", "/demo.mjs", "/Style.css", "/tokens.css", "/pageStyle.css", "/robot.svg", "/robot-studio.svg", "/mark.svg"]) {
     const response = await fetch(base + asset);
     assert.equal(response.status, 200);
     assert.ok((await response.text()).length > 0);
@@ -100,6 +100,11 @@ test("the browser can load the entire frontend module graph", async t => {
   }
   assert.equal((await fetch(base + '/pages/sensors.mjs')).status, 404, 'old Sensors module is gone');
   assert.ok(visited.has(base + '/controls/ball-selection.mjs'), 'Mode 2 ball selection module');
+  assert.ok(visited.has(base + '/components/apriltag-detection.mjs'), 'Mode 7 AprilTag panel module');
+  assert.ok(visited.has(base + '/components/transport.mjs'), 'Mode 8 Transport panel module');
+  for (const part of ['/shared/servo-joints.mjs', '/controls/pose-designer.mjs', '/components/pose-designer.mjs']) {
+    assert.ok(visited.has(base + part), 'Pose Designer module ' + part);
+  }
   assert.deepEqual(calls, []);
 });
 

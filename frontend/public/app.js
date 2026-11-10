@@ -1,7 +1,7 @@
 // START HERE: index.html loads this file. It connects the page layouts to behavior.
 // Layouts are in pages/. Shared HTML is in components/ and shared/.
 // This first refactor keeps robot commands and event handlers together below.
-import { pages, icon, esc, format, routeFromPath, pathFor, settingsTabs, statusTabs, requestApi, readArray, moveParams, servoTargets, validRecord, actionPresets, safeCameraUrl, imuAxes, hasCommand } from './ui-core.mjs';
+import { pages, icon, esc, format, routeFromPath, pathFor, settingsTabs, statusTabs, actionsTabs, requestApi, readArray, moveParams, servoTargets, validRecord, actionPresets, safeCameraUrl, imuAxes, hasCommand } from './ui-core.mjs';
 import { createDemo } from './demo.mjs';
 import { sixPoseCheck, canSaveCalibration } from './components/imu-validation.mjs';
 import { liveCheck, dotPercent, calibrationAccel, recordCalibrationStillness, capturedPoses, isSampling, nextStep, currentStep, jobState, jobError, ACTIVE_STATES } from './components/imu-calibration.mjs';
@@ -20,6 +20,7 @@ import { walkingSpeedPanel } from './components/action-timing.mjs';
 import { createBallSelection, freshBallSelection, clearBallSelection, applyBlocker, clickToPoint, contentBox } from './controls/ball-selection.mjs';
 import { createLineSelection, freshLineSelection, lineApplyBlocker } from './controls/line-selection.mjs';
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale } from './controls/camera-settings.mjs';
+import { createPoseDesigner, freshDesigner } from './controls/pose-designer.mjs';
 
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const root = $('#page-content');
@@ -28,7 +29,8 @@ function savedRecords() { try { return JSON.parse(localStorage.getItem('rcsa.stu
 const state = {
   // Which page (and Settings tab) the address bar points to, e.g. /settings/imu-calibration.
   page: routeFromPath(location.pathname).page, settingsTab: routeFromPath(location.pathname).page === 'settings' ? routeFromPath(location.pathname).tab : 'general',
-  statusTab: routeFromPath(location.pathname).page === 'status' ? routeFromPath(location.pathname).tab : 'positions', catalog: [], robots: [], robot: null, hardware: null,
+  statusTab: routeFromPath(location.pathname).page === 'status' ? routeFromPath(location.pathname).tab : 'positions',
+  actionsTab: routeFromPath(location.pathname).tab === 'pose-designer' ? 'pose-designer' : 'library', catalog: [], robots: [], robot: null, hardware: null,
   positions: [], imu: null, recovery: null, demo: false, demoClient: null, gateway: false,
   busy: false, polling: false, epoch: 0, revision: 0, latency: null, syncedAt: null,
   selectedServo: 1, servoDraft: null, stepSize: 'small', modelView: 'front',
@@ -59,7 +61,9 @@ const state = {
   // Control → Mode 2: Manual / Automatic ball selection draft (controls/ball-selection.mjs).
   ballSelection: freshBallSelection(),
   // Control → Mode 4: line point draft and the colour the robot confirmed (controls/line-selection.mjs).
-  lineSelection: freshLineSelection()
+  lineSelection: freshLineSelection(),
+  // Actions & dance → Pose Designer (controls/pose-designer.mjs): config, frames, torque requests.
+  poseDesigner: freshDesigner()
 };
 let heldCode = null;     // keyboard code of the held W/A/S/D key
 let heldHeadKey = null;  // keyboard key of the held head arrow
@@ -247,6 +251,30 @@ const servoSetup = createServoSetup({
     : requestApi(robotPath('servo-setup'), { method: 'POST', timeout: 30000, body: JSON.stringify({ action, ...body }) }),
   changed: () => { if (state.page === 'status') render(); }
 });
+// ---- Actions & dance → Pose Designer (controls/pose-designer.mjs) ----
+// Dialogs resolve false when closed without confirming (×, Esc, Cancel). A close event left
+// over from the previous dialog is ignored while the next one is already open.
+function editorQuestion(title, html, answer) {
+  return new Promise(resolve => {
+    let answered = false;
+    const dialog = $('#editor-dialog');
+    const onClose = () => { if (dialog.open) return; dialog.removeEventListener('close', onClose); if (!answered) resolve(answer.cancelled); };
+    openEditor(title, html, form => { const value = answer.submit(form); answered = true; dialog.removeEventListener('close', onClose); dialog.close(); resolve(value); });
+    dialog.addEventListener('close', onClose);
+  });
+}
+const poseConfirm = ({ title, body, confirmLabel = 'Confirm', checkbox = null }) => editorQuestion(title,
+  `<p>${esc(body)}</p>${checkbox ? `<label class="check-field"><input type="checkbox" name="confirmed" required> <strong>${esc(checkbox)}</strong></label>` : ''}<div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">${esc(confirmLabel)}</button></div>`,
+  { cancelled: false, submit: form => { if (checkbox && form.elements.confirmed?.checked !== true) throw new Error('Tick the confirmation first.'); return true; } });
+const posePromptName = ({ title, value = '', hint = '' }) => editorQuestion(title,
+  `<label class="field">Action name<input name="name" required maxlength="64" pattern="[A-Za-z0-9_\\-]+" value="${esc(value)}" autocomplete="off" autofocus></label>${hint ? `<p class="muted">${esc(hint)}</p>` : ''}<div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Continue</button></div>`,
+  { cancelled: null, submit: form => form.elements.name.value.trim() });
+const poseDesigner = createPoseDesigner({
+  state, command, runWrite, toast, confirm: poseConfirm, promptName: posePromptName,
+  changed: () => { if (state.page === 'actions' && state.actionsTab === 'pose-designer' && !root.contains(document.activeElement?.closest?.('input:not([type=checkbox]),select,textarea'))) render(); }
+});
+const poseDesignerOpen = () => state.page === 'actions' && state.actionsTab === 'pose-designer';
+
 // Demo errors are certain refusals (the simulated robot said no).
 const demoRefusal = error => Object.assign(error, { code: error.code || 'ROBOT_REJECTED', details: { reason: error.message } });
 
@@ -280,7 +308,10 @@ function log(label, detail = 'Command accepted', error = false) {
   const list = $('#activity-list'); if (list) list.innerHTML = activityList(state);
 }
 function failure(error) {
-  const text = error.details?.outcomeUnknown ? 'No execution confirmation. Check the robot before retrying this command.' : error.name === 'TimeoutError' ? 'The gateway timed out. Check the connection before retrying.' : error.message || 'The request could not be completed.';
+  // A robot refusal is a confirmed reply and often contains the only useful fix
+  // (for example, a running joystick service). Show that reason even though the
+  // conservative gateway also marks failed writes as outcomeUnknown.
+  const text = error.details?.reason || (error.details?.outcomeUnknown ? 'No execution confirmation. Check the robot before retrying this command.' : error.name === 'TimeoutError' ? 'The gateway timed out. Check the connection before retrying.' : error.message || 'The request could not be completed.');
   toast(text, 'error'); return text;
 }
 // All robot requests go through this function. Demo requests stay inside the browser.
@@ -296,7 +327,8 @@ async function command(method, params = []) {
 // Recovery decisions must work even while another request (e.g. a step) is waiting.
 const alwaysAvailable = ['stop', 'mode-stop', 'movement-stop', 'head-center',
   'recovery-continue', 'recovery-stay', 'recovery-refresh', 'recovery-notice-close',
-  'recovery-popup-dismiss', 'demo-fall']; // demo-fall only talks to the in-browser demo robot
+  'recovery-popup-dismiss', 'demo-fall', // demo-fall only talks to the in-browser demo robot
+  'pose-stop', 'pose-stop-stand'];       // Pose Designer stops (a preview may still be running)
 function syncButtons() {
   root.querySelectorAll('button[data-op], button[type="submit"]').forEach(button => {
     const jobState = state.calibrationJob?.state || state.calibrationJob?.status;
@@ -314,11 +346,12 @@ function updateChrome() {
   const page = pages.find(p => p.id === state.page);
   // Settings → IMU Calibration has its own heading and browser-tab title.
   const tab = state.page === 'settings' && state.settingsTab === 'imu' ? settingsTabs.find(t => t.id === 'imu')
-    : state.page === 'status' && state.statusTab !== 'positions' ? statusTabs.find(t => t.id === state.statusTab) : null;
-  const section = state.page === 'status' ? 'Status' : 'Settings';
+    : state.page === 'status' && state.statusTab !== 'positions' ? statusTabs.find(t => t.id === state.statusTab)
+    : poseDesignerOpen() ? actionsTabs.find(t => t.id === 'pose-designer') : null;
+  const section = state.page === 'status' ? 'Status' : state.page === 'actions' ? 'Actions & dance' : 'Settings';
   document.title = tab ? `${tab.title} · ${section} · RCSA Bot Studio` : `${page.title} · RCSA Bot Studio`;
   $('#page-title').innerHTML = `${esc(tab ? tab.title : page.title)}<span>.</span>`;
-  $('#page-eyebrow').textContent = tab ? (state.page === 'status' ? 'STATUS · ONE SERVO AT A TIME' : 'SETTINGS · GET YOUR BEARINGS') : page.eyebrow;
+  $('#page-eyebrow').textContent = tab ? (state.page === 'status' ? 'STATUS · ONE SERVO AT A TIME' : state.page === 'actions' ? 'ACTIONS · POSE BY HAND, FRAME BY FRAME' : 'SETTINGS · GET YOUR BEARINGS') : page.eyebrow;
   $('#navigation').innerHTML = pages.map(p => `<a class="nav-link ${state.page === p.id ? 'active' : ''}" href="${p.path}" data-nav="${p.id}" ${state.page === p.id ? 'aria-current="page"' : ''}>${icon(p.icon)}<span>${p.id === 'control' ? 'Control' : p.id === 'actions' ? 'Actions & dance' : p.id === 'vision' ? 'Vision' : p.id === 'status' ? 'Status' : p.title}</span></a>`).join('');
   $('#connection-label').textContent = state.demo ? 'RCSA Bot · Demo' : state.robot ? `${state.robot.model} · ${state.robot.status === 'online' ? 'Online' : 'Offline'}` : 'Connect robot';
   $('#connection-dot').className = `status-dot ${state.demo ? 'demo' : active() ? 'online' : ''}`;
@@ -377,6 +410,8 @@ function render() {
     queueMicrotask(() => { if (state.page === 'control' && active()) perform('start-preview').catch(failure); });
   }
 }
+// The open tab of a page with tabs (Settings, Status, Actions & dance).
+function currentTab(page) { return page === 'status' ? state.statusTab : page === 'actions' ? state.actionsTab : state.settingsTab; }
 // Pick a page from views.mjs and update the browser URL.
 // Show a page. For Settings, `tab` is 'general' or 'imu' (IMU Calibration);
 // for Status it is 'positions', 'set-id' or 'servo-count'.
@@ -389,7 +424,8 @@ function navigate(id, push = true, tab = null) {
   state.page = id;
   if (id === 'settings') state.settingsTab = settingsTabs.some(t => t.id === tab) ? tab : 'general';
   if (id === 'status') state.statusTab = statusTabs.some(t => t.id === tab) ? tab : 'positions';
-  const path = pathFor(id, id === 'status' ? state.statusTab : state.settingsTab);
+  if (id === 'actions') state.actionsTab = actionsTabs.some(t => t.id === tab) ? tab : 'library';
+  const path = pathFor(id, currentTab(id));
   if (push && location.pathname !== path) history.pushState({}, '', path);
   render(); window.scrollTo({ top: 0, behavior: 'instant' });
 }
@@ -472,6 +508,8 @@ async function stopAction() {
     }
     const methods = [['StopActionGroup', ['stopActionGroup']], ['StopBusServo', ['stopAction']]];
     if (state.modeOwned) methods.push(['StopFunc', []]);
+    // A Pose Designer preview / Play once requested from this tab.
+    if (state.poseDesigner?.running && !state.demo && hasCommand(state.catalog, 'StopUserAction', state.hardware)) methods.push(['StopUserAction', []]);
     const results = await Promise.allSettled(methods.map(([method, params]) => command(method, params)));
     stopHeartbeat(); state.modeOwned = false;
     const failed = results.filter(r => r.status === 'rejected');
@@ -665,6 +703,10 @@ function loadPageData() {
   if (settingsOpen && state.camera.epoch !== state.epoch && !state.camera.loading && cameraReadable()) {
     loadCamera().finally(() => { if (state.page === 'settings' && !state.busy && !root.contains(document.activeElement)) render(); });
   }
+  // Pose Designer: read GetActionDesignerConfig once per connection (read-only).
+  if (poseDesignerOpen() && state.poseDesigner.configEpoch !== state.epoch && state.poseDesigner.phase !== 'loading') {
+    queueMicrotask(() => poseDesigner.loadConfig().catch(() => {}));
+  }
   if (state.page === 'status' && state.statusTab === 'servo-count' && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
     loadServoCount().catch(() => {}).finally(() => { if (state.page === 'status' && !state.busy) render(); });
   }
@@ -776,6 +818,7 @@ function resetRobotPages() {
   state.camera = freshCamera();
   state.ballSelection = clearBallSelection(state.ballSelection); // keeps method/color, drops points
   lineSelection.invalidate(); // Mode 4: no line point or colour carries over to another robot
+  poseDesigner.reset();       // config, torque and readings belong to the previous robot
 }
 function persistRecords() { localStorage.setItem('rcsa.studio.records', JSON.stringify(state.records)); }
 function openEditor(title, html, submit) { $('#editor-title').innerHTML = `${esc(title)}<span>.</span>`; $('#editor-form').innerHTML = html; editorSubmit = submit; $('#editor-dialog').showModal(); }
@@ -789,7 +832,7 @@ function savePose() {
   });
 }
 function addAction() {
-  openEditor('Add an action shortcut', `<p class="muted">Point to a .d6a action already installed on your robot.</p><label class="field">Display name<input name="name" required maxlength="60" placeholder="My first dance" autofocus></label><label class="field">Robot library folder<input name="library" required pattern="[A-Za-z0-9_-]+" value="RCSA_actionGroup"></label><label class="field">Action filename, without .d6a<input name="action" required pattern="[A-Za-z0-9_-]+" placeholder="my_action"></label><div class="dialog-footer"><span class="muted">The robot checks the file when you run it.</span><button class="button primary" type="submit">Save shortcut</button></div>`, form => {
+  openEditor('Add an action shortcut', `<p class="muted">Point to a .d6a action already installed on your robot.</p><label class="field">Display name<input name="name" required maxlength="60" placeholder="My first dance" autofocus></label><label class="field">Robot library folder<input name="library" required pattern="[A-Za-z0-9_-]+" value="UserActions"></label><label class="field">Action filename, without .d6a<input name="action" required pattern="[A-Za-z0-9_-]+" placeholder="my_action"></label><div class="dialog-footer"><span class="muted">Pose Designer saves new actions in UserActions. The robot checks the file when you run it.</span><button class="button primary" type="submit">Save shortcut</button></div>`, form => {
     const record = { id: crypto.randomUUID(), kind: 'action', name: form.elements.name.value.trim(), library: form.elements.library.value, action: form.elements.action.value };
     if (!validRecord(record)) throw new Error('Use letters, numbers, underscores or hyphens for the folder and action.');
     state.records.push(record); persistRecords(); $('#editor-dialog').close(); toast('Action shortcut saved.'); render();
@@ -1056,6 +1099,33 @@ async function perform(op, button) {
     // ---- Gamepad durations and Run one action ----
     case 'action-timing-load': state.joystickTiming.epoch = null; await loadJoystickTiming(); render(); return;
     case 'action-duration-save': return saveActionDuration(button.dataset.action);
+    // ---- Actions & dance → Pose Designer ----
+    case 'pose-config-retry': return poseDesigner.loadConfig({ force: true });
+    case 'pose-new': return poseDesigner.newProject();
+    case 'pose-load': return poseDesigner.toggleLibrary();
+    case 'pose-library-refresh': await poseDesigner.refreshList(); return;
+    case 'pose-open': return poseDesigner.open(button.dataset.name);
+    case 'pose-rename': return poseDesigner.rename(button.dataset.name);
+    case 'pose-delete': return poseDesigner.remove(button.dataset.name);
+    case 'pose-save': return poseDesigner.save();
+    case 'pose-save-as': return poseDesigner.save({ saveAs: true });
+    case 'pose-play': case 'pose-play-all': return poseDesigner.play();
+    case 'pose-stop': return poseDesigner.stop();
+    case 'pose-stop-stand': return poseDesigner.stop({ stand: true });
+    case 'pose-group': return poseDesigner.selectGroup(button.dataset.group);
+    case 'pose-release': return poseDesigner.release();
+    case 'pose-capture': return poseDesigner.capture();
+    case 'pose-capture-frame': return poseDesigner.capture({ asNewFrame: true });
+    case 'pose-hold': return poseDesigner.hold();
+    case 'pose-restore': return poseDesigner.restore(Number(button.dataset.id));
+    case 'pose-apply-frame': return poseDesigner.applyToFrame();
+    case 'pose-add-frame': return poseDesigner.addFrame();
+    case 'pose-frame-select': return poseDesigner.selectFrame(Number(button.dataset.index));
+    case 'pose-frame-duplicate': return poseDesigner.frameOp('duplicate');
+    case 'pose-frame-delete': return poseDesigner.frameOp('delete');
+    case 'pose-frame-up': return poseDesigner.frameOp('up');
+    case 'pose-frame-down': return poseDesigner.frameOp('down');
+    case 'pose-preview': return poseDesigner.preview();
     case 'export-workspace': {
       const blob = new Blob([JSON.stringify({ format: 'rcsa-studio-workspace', version: 1, records: state.records }, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob), anchor = document.createElement('a'); anchor.href = url; anchor.download = 'rcsa-studio-workspace.json'; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); toast('Workspace exported.'); return;
@@ -1070,7 +1140,7 @@ document.addEventListener('click', event => {
   const method = event.target.closest('[data-control-method]');
   if (method && !method.disabled && method.dataset.controlMethod!==state.controlMethod) { modeController.select(1,method.dataset.controlMethod).catch(failure); return; }
   const close = event.target.closest('[data-close-dialog]'); if (close) { close.closest('dialog').close(); return; }
-  const nav = event.target.closest('[data-nav]'); if (nav) { event.preventDefault(); navigate(nav.dataset.nav, true, nav.dataset.settingsTab || nav.dataset.statusTab); return; }
+  const nav = event.target.closest('[data-nav]'); if (nav) { event.preventDefault(); navigate(nav.dataset.nav, true, nav.dataset.settingsTab || nav.dataset.statusTab || nav.dataset.actionsTab); return; }
   const select = event.target.closest('[data-select-robot]'); if (select) { selectRobot(select.dataset.selectRobot).catch(failure); return; }
   const filter = event.target.closest('[data-filter]'); if (filter) { state.actionFilter = filter.dataset.filter; render(); return; }
   const op = event.target.closest('[data-op]'); if (op && !op.disabled) Promise.resolve(perform(op.dataset.op, op)).catch(failure);
@@ -1105,6 +1175,14 @@ document.addEventListener('input', event => {
   // Camera form: remember the choice so a re-render shows it, not the saved value.
   if (target.dataset?.cameraField) state.camera = updateDraft(state.camera, target.dataset.cameraField, target.value);
   if (target.dataset?.actionDuration) { state.joystickTiming.drafts = { ...state.joystickTiming.drafts, [target.dataset.actionDuration]: target.value === '' ? NaN : Number(target.value) }; }
+  // Pose Designer: editor values stay in state; the paired number/slider follows without a re-render.
+  if (target.dataset?.poseName !== undefined) poseDesigner.setName(target.value);
+  if (target.dataset?.posePulse || target.dataset?.poseSlider) {
+    const id = Number(target.dataset.posePulse || target.dataset.poseSlider);
+    poseDesigner.setDraft(id, target.value);
+    const pair = target.dataset.posePulse ? $(`[data-pose-slider="${id}"]`) : $(`#pose-pulse-${id}`);
+    if (pair && target.value !== '') pair.value = target.value;
+  }
   if (target.id === 'action-repeats') state.repeats = Math.max(1, Math.min(20, Number(target.value) || 1));
   if (target.id === 'component-search') $$('.component-card').forEach(card => { card.hidden = !card.textContent.toLowerCase().includes(target.value.toLowerCase()); });
   if (target.id === 'action-search' || target.id === 'catalog-search') {
@@ -1118,6 +1196,10 @@ document.addEventListener('change', event => {
   if (event.target.id === 'demo-tilt-capture' && state.demo) { state.calibrationDemoTilt = event.target.checked; state.demoClient.command('DemoTiltNextSet', [event.target.checked]).catch(failure); return; }
   if (event.target.id === 'servo-select') { state.selectedServo = Number(event.target.value); state.servoDraft = null; render(); }
   if (event.target.id === 'step-size') state.stepSize = event.target.value;
+  // Pose Designer: committed values re-render (validation marks, timeline checks, unsaved tag).
+  if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
+  if (event.target.dataset?.poseDuration) { poseDesigner.setDuration(Number(event.target.dataset.poseDuration), event.target.value); render(); }
+  if (event.target.dataset?.posePulse || event.target.dataset?.poseSlider || event.target.dataset?.poseName !== undefined) render();
   if (event.target.id === 'mode-lab-color') { state.labColor = event.target.value; render(); }
   if (event.target.name === 'board-channel') state.board.draft = event.target.value;
   // Mode 2 method / color: only while stopped (ballSelection refuses and re-renders otherwise).
@@ -1238,7 +1320,7 @@ window.addEventListener('pagehide', () => {
 // Application startup. Loading a page does not select or move a physical robot.
 async function init() {
   // Old addresses (for example /sensors) are replaced by their current address.
-  const current = pathFor(state.page, state.page === 'status' ? state.statusTab : state.settingsTab);
+  const current = pathFor(state.page, currentTab(state.page));
   if (location.pathname !== current && location.pathname !== '/index.html') history.replaceState({}, '', current);
   render();
   const results = await Promise.allSettled([requestApi('/api/health'), requestApi('/api/commands'), requestApi('/api/robots')]);

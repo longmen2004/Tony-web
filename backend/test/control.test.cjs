@@ -217,3 +217,41 @@ test('a gamepad stop that fails keeps joint reads paused', async () => {
   await assert.rejects(service.handle('r', { action: 'stop' }), { code: 'STOP_UNCONFIRMED' });
   assert.throws(() => movement.checkBusRead('r', 'GetBusServosPulse'), { code: 'MOTION_ACTIVE' });
 });
+
+test('Mode 7 AprilTag: start is LoadFunc(7) + StartFunc only, and Stop Task (reset) ends with stand_slow', async () => {
+  const params = [];
+  const { service, calls } = setup({ send: async (method, args) => { params.push([method, args]); } });
+  assert.deepEqual(await service.handle('r', { action: 'start', mode: 7, method: 'pc' }), { started: true, mode: 7, method: null });
+  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
+  assert.deepEqual(params.find(([m]) => m === 'LoadFunc')[1], [7]);
+  // No AprilTag-specific, LAB, target or recovery-approval RPC exists in the gateway contract.
+  for (const forbidden of ['SetPoint', 'SetThreshold', 'SetLABValue', 'ApproveRecovery', 'DeclineRecovery', 'SetAutoStandUp', 'RunActionFrom:bow', 'RunActionFrom:stepping', 'RunActionFrom:twist'])
+    assert.ok(!calls.includes(forbidden), forbidden);
+  calls.length = 0;
+  await service.handle('r', { action: 'reset' });
+  assert.ok(calls.includes('StopFunc') && calls.includes('UnloadFunc'));
+  assert.ok(calls.indexOf('UnloadFunc') < calls.indexOf('RunActionFrom:stand_slow'));
+  assert.ok(!calls.includes('LoadFunc') && !calls.includes('StartFunc'));
+});
+
+
+test('Mode 8 Transport: start is LoadFunc(8) + StartFunc only, and Stop Task (reset) ends with stand_slow', async () => {
+  const params = [];
+  const { service, calls } = setup({ send: async (method, args) => { params.push([method, args]); } });
+  assert.deepEqual(await service.handle('r', { action: 'start', mode: 8, method: 'pc' }), { started: true, mode: 8, method: null });
+  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
+  assert.deepEqual(params.find(([m]) => m === 'LoadFunc')[1], [8]);
+  // No colour, tag, LAB, target or recovery RPC exists for Mode 8 in the gateway contract.
+  for (const forbidden of ['SetPoint', 'SetThreshold', 'GetRGBValue', 'SetLABValue', 'SaveLABValue', 'ApproveRecovery', 'DeclineRecovery', 'GetRecoveryStatus', 'SetAutoStandUp'])
+    assert.ok(!calls.includes(forbidden), forbidden);
+  assert.ok(!calls.some(call => call.startsWith('RunActionFrom:')), 'the gateway runs no action group on start');
+  calls.length = 0;
+  await service.handle('r', { action: 'reset' });
+  assert.ok(calls.includes('StopFunc') && calls.includes('UnloadFunc'));
+  assert.ok(calls.indexOf('UnloadFunc') < calls.indexOf('RunActionFrom:stand_slow'));
+  assert.ok(!calls.includes('LoadFunc') && !calls.includes('StartFunc'));
+  // Mode switching uses plain stop: no stand_slow.
+  calls.length = 0;
+  await service.handle('r', { action: 'stop' });
+  assert.ok(calls.includes('StopFunc') && !calls.some(call => call.startsWith('RunActionFrom:')));
+});

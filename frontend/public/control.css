@@ -453,3 +453,66 @@
 .ball-overlay .ball-marker { position:absolute; width:16px; height:16px; margin:-8px 0 0 -8px; border:2px solid #fff; border-radius:50%; background:rgba(57,224,122,.55); box-shadow:0 0 0 1px rgba(0,0,0,.6); }
 .ball-overlay .ball-overlay-label { position:absolute; left:6px; top:6px; padding:2px 6px; border-radius:4px; background:rgba(0,0,0,.6); color:#fff; font-size:var(--t1); }
 .ball-overlay.armed { outline:2px dashed rgba(255,255,255,.7); outline-offset:-4px; }
+
+/* Mode 6 Face detection panel (components/face-detection.mjs). Scoped to .face-guide;
+   same tokens and colors as the Mode 3 / Mode 4 guides above. */
+.face-guide ul,.face-guide ol { margin:0; padding-left:var(--s5); font-size:var(--t2); line-height:1.6; color:#5d6457; }
+.face-guide li + li { margin-top:2px; }
+.face-guide h4 { font-size:var(--t2); font-weight:600; margin:0 0 var(--s1); color:var(--ink); }
+.face-guide .face-intro { margin:0 0 var(--s2); color:var(--ink); }
+.face-guide .face-recovery { margin:0 0 var(--s3); padding:var(--s3); border:1px solid #f0b9b0; border-left:4px solid #c8452f; border-radius:var(--radius); background:#fdecea; font-size:var(--t2); line-height:1.6; color:#7a2416; }
+.face-guide .face-status { display:block; margin:0 0 var(--s3); padding:var(--s2) var(--s3); border-radius:var(--radius); background:var(--canvas); font-size:var(--t2); line-height:1.6; color:var(--ink); }
+.face-guide .face-status.ok { background:#eaf6ec; color:#2c6b34; }
+.face-guide .face-status.warn { background:#fff3e0; color:#8a4b06; }
+.face-guide .face-actions { margin:0 0 var(--s3); }
+.face-guide .face-block { margin:var(--s3) 0; }
+.face-guide .face-warning { margin:0; padding:var(--s3); border:1px solid #efd9a2; border-left:4px solid #d39b22; border-radius:var(--radius); background:#fff8e6; font-size:var(--t2); line-height:1.6; color:#6b4b06; }
+.face-guide .face-limits { margin-top:var(--s3); padding-left:var(--s4); font-size:var(--t1); color:#72796b; }
+
+/* Mode 7 AprilTag detection panel (components/apriltag-detection.mjs). Scoped to .tag-guide;
+   same tokens and colors as the Mode 6 Face detection panel above. */
+.tag-guide ul,.tag-guide ol { margin:0; padding-left:var(--s5); font-size:var(--t2); line-height:1.6; color:#5d6457; }
+.tag-guide li + li { margin-top:2px; }
+.tag-guide h4 { font-size:var(--t2); font-weight:600; margin:0 0 var(--s1); color:var(--ink); }
+.tag-guide .tag-intro { margin:0 0 var(--s2); color:var(--ink); }
+.tag-guide .tag-recovery { margin:0 0 var(--s3); padding:var(--s3); border:1px solid #f0b9b0; border-left:4px solid #c8452f; border-radius:var(--radius); background:#fdecea; font-size:var(--t2); line-height:1.6; color:#7a2416; }
+.tag-guide .tag-status { display:block; margin:0 0 var(--s3); padding:var(--s2) var(--s3); border-radius:var(--radius); background:var(--canvas); font-size:var(--t2); line-height:1.6; color:var(--ink); }
+.tag-guide .tag-status.ok { background:#eaf6ec; color:#2c6b34; }
+.tag-guide .tag-status.warn { background:#fff3e0; color:#8a4b06; }
+.tag-guide .tag-actions { margin:0 0 var(--s3); }
+.tag-guide .tag-block { margin:var(--s3) 0; }
+.tag-guide .tag-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:var(--s2); margin:0; padding:0; list-style:none; }
+.tag-guide .tag-cards li + li { margin-top:0; }
+.tag-guide .tag-card { display:flex; flex-direction:column; gap:2px; padding:var(--s2) var(--s3); border:1px solid var(--line); border-radius:var(--radius); background:var(--canvas); color:var(--ink); }
+.tag-guide .tag-card-id { align-self:flex-start; padding:0 var(--s2); border-radius:var(--radius); background:var(--ink); color:#fff; font-size:var(--t1); font-weight:600; }
+.tag-guide .tag-card-text { font-size:var(--t1); color:#5d6457; }
+.tag-guide .tag-card-action { font-size:var(--t1); color:#72796b; }
+.tag-guide .tag-other { margin:var(--s2) 0 0; font-size:var(--t1); color:#72796b; }
+.tag-guide .tag-warning { margin:0; padding:var(--s3); border:1px solid #efd9a2; border-left:4px solid #d39b22; border-radius:var(--radius); background:#fff8e6; font-size:var(--t2); line-height:1.6; color:#6b4b06; }
+.tag-guide .tag-limits { margin-top:var(--s3); padding-left:var(--s4); font-size:var(--t1); color:#72796b; }
+
+
+/* Mode 8 Autonomous Transport panel (components/transport.mjs). Scoped to .transport-guide;
+   same tokens and colors as the Mode 6 / Mode 7 panels above. */
+.transport-guide ul,.transport-guide ol { margin:0; padding-left:var(--s5); font-size:var(--t2); line-height:1.6; color:#5d6457; }
+.transport-guide li + li { margin-top:2px; }
+.transport-guide h4 { font-size:var(--t2); font-weight:600; margin:0 0 var(--s1); color:var(--ink); }
+.transport-guide .transport-intro { margin:0 0 var(--s2); color:var(--ink); }
+.transport-guide .transport-warning { margin:0 0 var(--s3); padding:var(--s3); border:1px solid #efd9a2; border-left:4px solid #d39b22; border-radius:var(--radius); background:#fff8e6; font-size:var(--t2); line-height:1.6; color:#6b4b06; }
+.transport-guide .transport-recovery { margin:0 0 var(--s3); padding:var(--s3); border:1px solid #f0b9b0; border-left:4px solid #c8452f; border-radius:var(--radius); background:#fdecea; font-size:var(--t2); line-height:1.6; color:#7a2416; }
+.transport-guide .transport-limitation { margin:0 0 var(--s3); padding:var(--s2) var(--s3); border:1px solid var(--line); border-left:4px solid #72796b; border-radius:var(--radius); background:var(--canvas); font-size:var(--t2); line-height:1.6; color:var(--ink); }
+.transport-guide .transport-status { display:block; margin:0 0 var(--s3); padding:var(--s2) var(--s3); border-radius:var(--radius); background:var(--canvas); font-size:var(--t2); line-height:1.6; color:var(--ink); }
+.transport-guide .transport-status.ok { background:#eaf6ec; color:#2c6b34; }
+.transport-guide .transport-status.warn { background:#fff3e0; color:#8a4b06; }
+.transport-guide .transport-actions { margin:0 0 var(--s3); }
+.transport-guide .transport-block { margin:var(--s3) 0; }
+.transport-guide .transport-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:var(--s2); margin:0; padding:0; list-style:none; }
+.transport-guide .transport-cards li + li { margin-top:0; }
+.transport-guide .transport-card { display:flex; flex-direction:column; gap:2px; padding:var(--s2) var(--s3); border:1px solid var(--line); border-radius:var(--radius); background:var(--canvas); color:var(--ink); }
+.transport-guide .transport-swatch { width:14px; height:14px; border-radius:3px; border:1px solid rgba(0,0,0,.25); }
+.transport-guide .transport-swatch.red { background:#d64541; }
+.transport-guide .transport-swatch.green { background:#3a9a4a; }
+.transport-guide .transport-swatch.blue { background:#2f6fcf; }
+.transport-guide .transport-card-arrow { font-size:var(--t1); color:#5d6457; }
+.transport-guide .transport-other { margin:var(--s2) 0 0; font-size:var(--t1); color:#72796b; }
+.transport-guide .transport-limits { margin-top:var(--s3); padding-left:var(--s4); font-size:var(--t1); color:#72796b; }

@@ -4,27 +4,27 @@
 // Drawn as one SVG (positions are SVG attributes): the page's Content-Security-Policy
 // blocks inline style="" attributes, and SVG scales the photo, lines and cards together.
 //
-// IMPORTANT: which bus ID sits at which joint is NOT verified for this robot.
-// The placement reuses the website's existing illustrative order (ui-core servoNames:
-// IDs 1-6 arms, 7-16 legs, robot's right side first). The page says so, and the
-// list below the diagram (labelled only by bus ID) is the accurate view.
+// Verified physical mapping. The source photo faces the camera, so the robot's
+// RIGHT side appears on the LEFT of this front-view diagram. The user's mapping
+// reference was photographed from behind: IDs 1-8 are the robot's left side and
+// IDs 9-16 are its right side.
 import { esc, servoNames } from '../ui-core.mjs';
 import { ID_STATES, idView } from '../controls/servo-status.mjs';
 
-export const MAPPING_VERIFIED = false;
+export const MAPPING_VERIFIED = true;
 
 // Joint points on /imag/robot_front.jpg (832 x 1255 px, robot facing the camera,
 // so the robot's RIGHT side is on the LEFT of the photo). Pixel coordinates.
 const PHOTO = { width: 832, height: 1255 };
 export const JOINTS = {
-  1: [180, 350], 2: [176, 410], 3: [152, 520],     // right shoulder, upper arm, elbow
-  4: [653, 350], 5: [658, 412], 6: [676, 525],     // left shoulder, upper arm, elbow
-  7: [323, 563], 8: [335, 680], 9: [335, 840], 10: [335, 960], 11: [343, 1105],   // right leg
-  12: [506, 563], 13: [505, 680], 14: [510, 840], 15: [505, 960], 16: [515, 1105] // left leg
+  16: [180, 350], 15: [176, 410], 14: [152, 520],  // right shoulder inner/outer, elbow
+  8: [653, 350], 7: [658, 412], 6: [676, 525],     // left shoulder inner/outer, elbow
+  13: [323, 563], 12: [335, 680], 11: [335, 840], 10: [335, 960], 9: [343, 1105], // right leg
+  5: [506, 563], 4: [505, 680], 3: [510, 840], 2: [505, 960], 1: [515, 1105]      // left leg
 };
 // Cards top-to-bottom on each side (photo-left = robot's right).
-const LEFT_IDS = [1, 2, 3, 7, 8, 9, 10, 11];
-const RIGHT_IDS = [4, 5, 6, 12, 13, 14, 15, 16];
+const LEFT_IDS = [16, 15, 14, 13, 12, 11, 10, 9];
+const RIGHT_IDS = [8, 7, 6, 5, 4, 3, 2, 1];
 
 // Diagram coordinates: a 1000 x 760 box. The photo is centered, 720 units tall.
 const BOX = { width: 1000, height: 760 };
@@ -48,7 +48,7 @@ function card(state, id, side, index, configured) {
   const item = idView(state.servoStatus, id, configured.has(id));
   const x = side === 'left' ? 0 : BOX.width - CARD.width, y = cardY(index) - CARD.height / 2;
   const label = ID_STATES[item.state] || item.state;
-  const title = `ID ${id}: ${item.state === 'ok' ? `${item.position} (measured)` : label}${item.error && item.state !== 'ok' ? ` (${item.error})` : ''}. Illustrative joint: ${servoNames[id - 1] || 'unknown'} (unverified).`;
+  const title = `ID ${id}: ${item.state === 'ok' ? `${item.position} (measured)` : label}${item.error && item.state !== 'ok' ? ` (${item.error})` : ''}. Joint: ${servoNames[id - 1] || 'unknown'} (verified rear-view ID map).`;
   return `<g class="servo-card ${side} state-${esc(item.state)}" transform="translate(${n(x)} ${n(y)})"><title>${esc(title)}</title>
     <rect class="servo-card-bg" width="${CARD.width}" height="${CARD.height}" rx="10"/>
     <rect class="servo-card-chip" x="8" y="12" width="62" height="36" rx="6"/>
@@ -83,7 +83,7 @@ export function servoDiagram(state) {
   // Configured IDs 1..count. Without a robot the count is unknown: show all 16 joints.
   const count = state.servoStatus.ids.length || state.hardware?.servo_count || Object.keys(JOINTS).length;
   const configured = new Set(state.servoStatus.ids.length ? state.servoStatus.ids : Array.from({ length: count }, (_, i) => i + 1));
-  return `<svg class="servo-diagram" viewBox="0 0 ${BOX.width} ${BOX.height}" role="img" aria-label="Robot photo with servo position cards. Joint placement is illustrative and not verified.">
+  return `<svg class="servo-diagram" viewBox="0 0 ${BOX.width} ${BOX.height}" role="img" aria-label="Robot photo with servo position cards using the verified physical ID mapping.">
     <defs><linearGradient id="servo-card-fill" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fbc86a"/><stop offset="1" stop-color="#f29b48"/></linearGradient></defs>
     <image class="servo-diagram-photo" href="/imag/robot_front.jpg" x="${n(IMAGE_LEFT)}" y="${IMAGE_TOP}" width="${n(IMAGE_WIDTH)}" height="${IMAGE_HEIGHT}" preserveAspectRatio="xMidYMid meet"/>
     <g class="servo-diagram-lines">${lines(configured)}</g>

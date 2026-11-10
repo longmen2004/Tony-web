@@ -8,7 +8,7 @@ import { connectionNotice } from '../shared/connection-notice.mjs';
 import { panelHead, tag, ready } from '../shared/view-helpers.mjs';
 import { PAGE_STATES, summarize, freshServoStatus } from '../controls/servo-status.mjs';
 import { freshSetup } from '../controls/servo-setup.mjs';
-import { servoDiagram, servoList } from '../components/servo-diagram.mjs';
+import { MAPPING_VERIFIED, servoDiagram, servoList } from '../components/servo-diagram.mjs';
 import { servoSetupPanel, servoCountPanel } from '../components/servo-setup.mjs';
 
 const TONE = { ok: 'green', loading: 'neutral', idle: 'neutral', busy: 'neutral' };
@@ -32,7 +32,7 @@ function positions(state) {
       <span class="mode-hint">Last read ${esc(time)}${summarize(view) ? ` · ${esc(summarize(view))}` : ''}${view.retried ? ` · ${view.retried} skipped ID(s) re-read` : ''}</span>
     </div>
     ${message ? `<p class="status-message ${esc(phase)}" role="status">${esc(message)}</p>` : ''}
-    <p class="status-warning"><strong>Diagram mapping unverified.</strong> Which bus ID sits at which joint has not been confirmed on this robot; card placement follows the website's illustrative order. Use the ID list below for exact values.</p>
+    <p class="status-message ${MAPPING_VERIFIED ? 'ok' : 'rejected'}"><strong>${MAPPING_VERIFIED ? 'Physical ID mapping verified.' : 'Diagram mapping unverified.'}</strong> ${MAPPING_VERIFIED ? 'The diagram uses the confirmed rear-view layout: IDs 1–8 are the robot’s left side and IDs 9–16 are its right side.' : 'Use the ID list below for exact values.'}</p>
     ${servoDiagram(state)}
     <h3 class="status-subhead">All configured IDs <span class="mode-hint">(1 … ${esc(state.hardware?.servo_count ?? '—')}, labelled by bus ID)</span></h3>
     ${servoList(state)}

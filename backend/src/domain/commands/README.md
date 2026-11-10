@@ -1,6 +1,6 @@
 # Robot command catalog
 
-The thirteen CommonJS catalog files describe all 79 registered robot API methods.
+The fourteen CommonJS catalog files describe all 89 registered robot API methods.
 `index.cjs` combines them and adds a `readOnly` flag for routing and error handling.
 Loading a catalog only loads data; it never contacts a robot.
 
@@ -19,6 +19,10 @@ Loading a catalog only loads data; it never contacts a robot.
 | actionTiming.cjs | 3 |
 | ai.cjs | 4 |
 | system.cjs | 3 |
+| actionDesigner.cjs | 10 |
+
+`actionDesigner.cjs` is the Pose Designer V1 contract (web side only; the Pi methods are
+expected, not yet inspected). Action names only, frames `{duration_ms, servos}`, play once.
 
 `motion.cjs` includes the Mode 1 recovery approval requests `GetRecoveryStatus`,
 `ApproveRecovery` and `DeclineRecovery` (Pi contract: `pi_pc_movement/MODE1_RECOVERY_APPROVAL.md`).

@@ -108,19 +108,19 @@ test('a reset (new robot or new count) ignores a late answer and reads the new I
 
 // ---------- Diagram and list ----------
 
-test('the diagram has 16 read-only ID cards, says the mapping is unverified, and has no language buttons', () => {
-  assert.equal(MAPPING_VERIFIED, false);
+test('the diagram has 16 read-only ID cards, uses the verified mapping, and has no language buttons', () => {
+  assert.equal(MAPPING_VERIFIED, true);
   assert.equal(Object.keys(JOINTS).length, 16);
   const state = statusState({ servoStatus: { ...freshServoStatus(), phase: 'ok', ids: configuredIds(20), readAt: 1,
     byId: Object.fromEntries(configuredIds(20).map(id => [id, id === 7 ? { id, state: 'no_response', position: null, error: 'timeout' } : { id, state: 'ok', position: 400 + id }])) } });
   state.hardware = { ...state.hardware, servo_count: 20 };
   const html = renderers.status(state);
   assert.equal(html.match(/class="servo-card /g).length, 16);
-  assert.ok(html.includes('Diagram mapping unverified'));
+  assert.ok(html.includes('Physical ID mapping verified'));
   assert.ok(html.includes('/imag/robot_front.jpg'));
   assert.equal(html.match(/<li class="state-/g).length, 20, 'the ID list includes every configured ID, also beyond 16');
   assert.ok(html.includes('ID 20') && html.includes('>420<'));
-  assert.match(html, /servo-card left state-no_response/);
+  assert.match(html, /servo-card right state-no_response/);
   assert.ok(!/English|中文|Chinese|language/i.test(html), 'no language selection');
   assert.ok(!/data-op="(walk|apply-servo|hold-servo|release-servo)"/.test(html), 'no movement controls on Status');
   assert.ok(!/<input/.test(html), 'cards are read-only');

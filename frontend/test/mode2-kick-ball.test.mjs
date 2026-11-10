@@ -135,7 +135,7 @@ test('only Mode 2 gets the kick-ball rail; other modes keep their output', () =>
     assert.equal(html.includes('kick-ball'), id === 2, `mode ${id}`);
   }
   assert.match(modeSettings({ robotMode: 4 }), /class="mode-settings line-guide"/, 'Mode 4 has its own guide (mode4-line-following.test.mjs)');
-  assert.equal(modeSettings({ robotMode: 6 }), '<p class="mode-hint">Use Start to run this mode. Stop and Reset robot stay available above the camera.</p>');
+  assert.equal(modeSettings({ robotMode: 10 }), '<p class="mode-hint">Use Start to run this mode. Stop and Reset robot stay available above the camera.</p>');
   assert.equal(modeSettings({ robotMode: 15 }), '<p class="mode-hint">Use Start to run this mode. Stop and Reset robot stay available above the camera. AI credentials can be updated in Settings.</p>');
   assert.ok(modeSettings({ robotMode: 9 }).includes('data-op="mode-lab-save"'));
 });

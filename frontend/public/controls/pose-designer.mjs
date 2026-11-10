@@ -1,0 +1,686 @@
+// Actions & dance → Pose Designer V1: state, validation and the controller.
+// The page layout is components/pose-designer.mjs; clicks are wired in app.js.
+//
+// Workflow (all through the gateway's /commands route and its catalog):
+//   1. GetActionDesignerConfig()          servo IDs, names, groups and pulse limits from the Pi.
+//   2. Release selected joints            UnloadBusServoIDs(...ids)  (legs/all body: confirm support)
+//      Capture current pose               GetBusServosPulse('angularReadback'), all-or-nothing
+//      Hold selected joints               HoldBusServoIDs(...ids)
+//   3. Timeline of frames                 { duration_ms, servos: { id: pulse } }, edited in the browser
+//      Preview selected frame             PreviewPose(frame)
+//   4. Save to robot / Save as            SaveUserAction(name, frames, overwrite)
+//      Load / rename / delete             ListUserActions(), GetUserAction(name),
+//                                         RenameUserAction(old, new), DeleteUserAction(name)
+//      Play once / Stop / Stop & stand    PlayUserAction(name, 1), StopUserAction(),
+//                                         StopUserActionAndStand()
+// Nothing here releases torque by itself, and nothing loops: Play is always repeat = 1.
+// Only action NAMES are sent; the Pi chooses the file location (UserActions folder).
+import { readArray, hasCommand } from '../ui-core.mjs';
+import { ready } from '../shared/view-helpers.mjs';
+import { classifyError } from './servo-status.mjs';
+import { BODY_GROUPS, GROUP_IDS, statusJointName, statusJointGroup } from '../shared/servo-joints.mjs';
+
+export const SCHEMA_VERSION = 1;
+export const DURATION = { min: 100, max: 30000, default: 500 };
+// Same limit as the gateway (16 KiB request body).
+export const MAX_FRAMES = 64;
+export const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+export const PULSE = { min: 0, max: 1000 };
+export const PLAY_REPEAT = 1;
+
+export const DESIGNER_METHODS = ['GetActionDesignerConfig', 'PreviewPose', 'SaveUserAction', 'ListUserActions', 'GetUserAction',
+  'RenameUserAction', 'DeleteUserAction', 'PlayUserAction', 'StopUserAction', 'StopUserActionAndStand'];
+export const POSE_METHODS = ['UnloadBusServoIDs', 'GetBusServosPulse', 'HoldBusServoIDs'];
+
+export const DEMO_TEXT = 'The demo does not simulate Pose Designer. Connect a robot whose software provides GetActionDesignerConfig.';
+
+// ---------- State ----------
+
+export const emptyProject = (name = '') => ({ schema_version: SCHEMA_VERSION, name, frames: [] });
+
+export function freshDesigner() {
+  return {
+    phase: 'idle', configEpoch: null, config: null, error: '',
+    project: emptyProject(), savedName: null, dirty: false, rev: 0,
+    selectedFrame: -1, group: null, selected: [], draft: {},
+    measured: {}, measuredAt: null, torque: {},
+    activity: null, running: null, failedIds: [], failures: [], notice: null,
+    libraryOpen: false, actions: null, actionsError: '', actionsLoading: false
+  };
+}
+
+// ---------- Configuration from the Pi ----------
+
+const int = value => Number.isSafeInteger(value);
+
+// GetActionDesignerConfig -> { ok, config | error }. Lenient about the container shape
+// (servos as a list or an object keyed by ID; min/max or limit_min/limit_max) but strict
+// about values: a servo without valid limits is left out and listed in invalidIds.
+export function normalizeConfig(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, error: 'The robot returned an invalid Pose Designer configuration.' };
+  if (raw.schema_version !== undefined && raw.schema_version !== SCHEMA_VERSION) {
+    return { ok: false, error: `The robot uses Pose Designer schema ${raw.schema_version}; this website supports schema ${SCHEMA_VERSION}.` };
+  }
+  const list = Array.isArray(raw.servos) ? raw.servos
+    : raw.servos && typeof raw.servos === 'object' ? Object.entries(raw.servos).map(([id, value]) => ({ ...(value || {}), id: Number(id) })) : [];
+  const reportedGroups = raw.groups && typeof raw.groups === 'object' ? raw.groups : {};
+  const groupOf = {};
+  for (const group of GROUP_IDS) for (const id of Array.isArray(reportedGroups[group]) ? reportedGroups[group] : []) if (int(id)) groupOf[id] = group;
+  const servos = [], invalidIds = [], mismatchIds = [];
+  for (const item of list) {
+    const id = Number(item?.id);
+    const min = item?.min ?? item?.limit_min, max = item?.max ?? item?.limit_max;
+    if (!int(id) || id < 1 || id > 253 || !int(min) || !int(max) || min < PULSE.min || max > PULSE.max || min > max || servos.some(s => s.id === id)) {
+      invalidIds.push(item?.id ?? '?'); continue;
+    }
+    const statusName = statusJointName(id), statusGroup = statusJointGroup(id);
+    const reported = GROUP_IDS.includes(item.group) ? item.group : groupOf[id] || null;
+    if (reported && statusGroup && reported !== statusGroup) mismatchIds.push(id);
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 40) : statusName || `Servo ${id}`;
+    servos.push({ id, name, group: reported || statusGroup, min, max });
+  }
+  servos.sort((a, b) => a.id - b.id);
+  if (!servos.length) return { ok: false, error: 'The robot configuration lists no servo with valid pulse limits.' };
+  const d = raw.duration_ms && typeof raw.duration_ms === 'object' ? raw.duration_ms : {};
+  let min = int(d.min) ? Math.max(DURATION.min, d.min) : DURATION.min;
+  let max = int(d.max) ? Math.min(DURATION.max, d.max) : DURATION.max;
+  if (min > max) { min = DURATION.min; max = DURATION.max; }
+  const maxFrames = int(raw.max_frames) && raw.max_frames >= 1 ? Math.min(raw.max_frames, MAX_FRAMES) : MAX_FRAMES;
+  // Mapping trust flags: only an explicit `true` counts; anything else (absent, "true", 1) is false.
+  const mappingVerified = raw.mapping_verified === true;
+  const groupTorqueRelease = raw.group_torque_release_enabled === true;
+  const mappingNotice = typeof raw.mapping_notice === 'string' ? raw.mapping_notice.trim().slice(0, 500) : '';
+  return { ok: true, config: { schema_version: SCHEMA_VERSION, servos, duration: { min, max }, maxFrames, invalidIds, mismatchIds,
+    mappingVerified, mappingNotice, groupTorqueRelease } };
+}
+
+// While the robot has not enabled group torque release (its joint mapping is unverified),
+// only an exact individual-ID selection may be released. Returns the refusal text, or ''.
+export const GROUP_RELEASE_BLOCKED = 'Release is disabled for All body / body-group selections because the robot reports its joint mapping as unverified. Select the exact servo IDs individually (tick each joint in the table) to release them.';
+export function releaseBlocker(d) {
+  if (!d?.config) return '';
+  return d.group !== 'custom' && !d.config.groupTorqueRelease ? GROUP_RELEASE_BLOCKED : '';
+}
+
+export const servoById = (config, id) => config?.servos.find(s => s.id === id) || null;
+export const configIds = config => (config?.servos || []).map(s => s.id);
+
+// IDs for a selector group: 'all' or one of BODY_GROUPS.
+export function idsForGroup(config, group) {
+  if (group === 'all') return configIds(config);
+  return (config?.servos || []).filter(s => s.group === group).map(s => s.id);
+}
+
+// Releasing any leg joint (or a joint without a known group) can drop the robot.
+export function releaseNeedsSupport(ids, config) {
+  const legs = new Set(BODY_GROUPS.filter(g => g.leg).map(g => g.id));
+  return ids.some(id => { const servo = servoById(config, id); return !servo?.group || legs.has(servo.group); });
+}
+
+// ---------- Validation ----------
+
+export function nameError(name) {
+  if (typeof name !== 'string' || !name.trim()) return 'Enter an action name.';
+  if (!NAME_PATTERN.test(name)) return 'Action names use 1–64 letters, numbers, underscores or hyphens (no spaces, dots or slashes).';
+  return '';
+}
+export function durationError(value, config) {
+  const { min, max } = config?.duration || DURATION;
+  return int(value) && value >= min && value <= max ? '' : `Duration must be a whole number of milliseconds from ${min} to ${max}.`;
+}
+export function pulseError(servo, value) {
+  if (!servo) return 'This servo is not in the robot configuration.';
+  return int(value) && value >= servo.min && value <= servo.max ? '' : `pulse must be a whole number from ${servo.min} to ${servo.max}`;
+}
+// "123" -> 123; anything else (empty, 1.5, text) -> NaN so validation reports it.
+export function parseWhole(text) {
+  const value = typeof text === 'number' ? text : String(text ?? '').trim();
+  if (typeof value === 'number') return value;
+  return /^-?\d+$/.test(value) ? Number(value) : NaN;
+}
+
+// Every configured servo needs a valid pulse; unknown IDs are refused as well.
+export function servoProblems(servos, config) {
+  const failures = [];
+  for (const servo of config?.servos || []) {
+    const value = servos?.[servo.id];
+    if (value === undefined || value === null) failures.push({ id: servo.id, reason: 'no pulse' });
+    else { const error = pulseError(servo, value); if (error) failures.push({ id: servo.id, reason: error }); }
+  }
+  for (const key of Object.keys(servos || {})) {
+    const id = Number(key);
+    if (!servoById(config, id)) failures.push({ id, reason: 'not in the robot configuration' });
+  }
+  return failures;
+}
+export function frameProblems(frame, config) {
+  const errors = [];
+  const durationProblem = durationError(frame?.duration_ms, config);
+  if (durationProblem) errors.push(durationProblem);
+  const failures = servoProblems(frame?.servos, config);
+  if (failures.length) errors.push(`Invalid pulse for ${failureText(failures)}.`);
+  return { errors, failures, failedIds: failures.map(f => f.id) };
+}
+export function projectProblems(project, config) {
+  const errors = [], failedIds = new Set();
+  const named = nameError(project?.name);
+  if (named) errors.push(named);
+  const frames = project?.frames || [];
+  const maxFrames = config?.maxFrames || MAX_FRAMES;
+  if (!frames.length) errors.push('Add at least one frame.');
+  if (frames.length > maxFrames) errors.push(`An action can have at most ${maxFrames} frames.`);
+  frames.forEach((frame, index) => {
+    const problem = frameProblems(frame, config);
+    problem.errors.forEach(error => errors.push(`Frame ${index + 1}: ${error}`));
+    problem.failedIds.forEach(id => failedIds.add(id));
+  });
+  return { errors, failedIds: [...failedIds].sort((a, b) => a - b) };
+}
+export function failureText(failures) {
+  return failures.map(f => `ID ${f.id} (${f.reason})`).join(', ');
+}
+
+// GetBusServosPulse result -> pulses for every configured servo, or the failed IDs.
+// The website's position read is ordered by bus ID (index = ID - 1), as on Overview.
+export function pulsesFromReadback(result, config) {
+  const values = readArray(result);
+  const pulses = {}, measured = {}, failures = [];
+  for (const servo of config?.servos || []) {
+    const value = values[servo.id - 1];
+    if (!int(value) || value < PULSE.min || value > PULSE.max) { failures.push({ id: servo.id, reason: 'no valid reading' }); continue; }
+    measured[servo.id] = value;
+    if (value < servo.min || value > servo.max) failures.push({ id: servo.id, reason: `reading ${value} is outside ${servo.min}–${servo.max}` });
+    else pulses[servo.id] = value;
+  }
+  return { pulses, measured, failures, failedIds: failures.map(f => f.id) };
+}
+
+// ---------- Frames and the canonical payload ----------
+
+export function makeFrame(pulses, durationMs) {
+  return { duration_ms: durationMs, servos: Object.fromEntries(Object.keys(pulses).map(Number).sort((a, b) => a - b).map(id => [id, pulses[id]])) };
+}
+// The exact frame sent to PreviewPose / SaveUserAction: string servo keys in ID order.
+export function canonicalFrame(frame) {
+  const ids = Object.keys(frame.servos || {}).map(Number).sort((a, b) => a - b);
+  return { duration_ms: frame.duration_ms, servos: Object.fromEntries(ids.map(id => [String(id), frame.servos[id]])) };
+}
+export function projectPayload(project) {
+  return { schema_version: SCHEMA_VERSION, name: project.name, frames: project.frames.map(canonicalFrame) };
+}
+export const totalDuration = project => (project?.frames || []).reduce((sum, f) => sum + (int(f.duration_ms) ? f.duration_ms : 0), 0);
+
+const withFrames = (project, frames) => ({ ...project, frames });
+export function insertFrame(project, frame, at = project.frames.length) {
+  const index = Math.max(0, Math.min(at, project.frames.length));
+  return { project: withFrames(project, [...project.frames.slice(0, index), frame, ...project.frames.slice(index)]), index };
+}
+export function duplicateFrame(project, index) {
+  const frame = project.frames[index]; if (!frame) return { project, index };
+  return insertFrame(project, { duration_ms: frame.duration_ms, servos: { ...frame.servos } }, index + 1);
+}
+export function deleteFrame(project, index) {
+  if (!project.frames[index]) return { project, index };
+  const frames = project.frames.filter((_, i) => i !== index);
+  return { project: withFrames(project, frames), index: frames.length ? Math.min(index, frames.length - 1) : -1 };
+}
+export function moveFrame(project, index, delta) {
+  const target = index + delta;
+  if (!project.frames[index] || target < 0 || target >= project.frames.length) return { project, index };
+  const frames = [...project.frames];
+  [frames[index], frames[target]] = [frames[target], frames[index]];
+  return { project: withFrames(project, frames), index: target };
+}
+export function updateFrame(project, index, changes) {
+  if (!project.frames[index]) return project;
+  return withFrames(project, project.frames.map((frame, i) => i === index ? { ...frame, ...changes } : frame));
+}
+
+// ListUserActions -> [{ name, frames, modified }] (names only; anything else is ignored).
+export function normalizeActionList(result) {
+  const list = Array.isArray(result) ? result : Array.isArray(result?.actions) ? result.actions : [];
+  const seen = new Set();
+  return list.map(item => typeof item === 'string' ? { name: item } : item)
+    .filter(item => item && typeof item.name === 'string' && NAME_PATTERN.test(item.name) && !seen.has(item.name) && seen.add(item.name))
+    .map(item => ({ name: item.name, frames: int(item.frames) ? item.frames : int(item.frame_count) ? item.frame_count : null, modified: typeof item.modified === 'string' ? item.modified : null }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// GetUserAction -> { ok, project | error }. Values are kept as stored; validation shows problems.
+export function normalizeUserAction(result, expectedName) {
+  if (!result || typeof result !== 'object' || Array.isArray(result) || !Array.isArray(result.frames)) return { ok: false, error: 'The robot returned an invalid action.' };
+  if (result.schema_version !== undefined && result.schema_version !== SCHEMA_VERSION) return { ok: false, error: `This action uses schema ${result.schema_version}; this website supports schema ${SCHEMA_VERSION}.` };
+  const frames = [];
+  for (const frame of result.frames) {
+    if (!frame || typeof frame !== 'object' || !frame.servos || typeof frame.servos !== 'object' || Array.isArray(frame.servos)) return { ok: false, error: 'The robot returned an action frame without servos.' };
+    const servos = {};
+    for (const [key, value] of Object.entries(frame.servos)) {
+      const id = Number(key);
+      if (!int(id) || id < 1 || id > 253) return { ok: false, error: `The robot returned an invalid servo ID (${String(key).slice(0, 8)}).` };
+      servos[id] = typeof value === 'number' ? value : NaN;
+    }
+    frames.push({ duration_ms: typeof frame.duration_ms === 'number' ? frame.duration_ms : NaN, servos });
+  }
+  const name = typeof result.name === 'string' && NAME_PATTERN.test(result.name) ? result.name : expectedName;
+  return { ok: true, project: { schema_version: SCHEMA_VERSION, name, frames } };
+}
+
+// ---------- Status text ----------
+
+// A failed request -> a sentence for the page. ROBOT_METHOD_MISSING = Pi has no such method yet.
+export function describeError(error, method) {
+  const reason = error?.details?.reason || error?.message || 'The request failed.';
+  if (error?.code === 'ROBOT_METHOD_MISSING') return `The robot software does not provide ${method} yet. Pose Designer needs the matching Pi update.`;
+  if (error?.code === 'GATEWAY_UNSUPPORTED') return `This gateway does not provide ${method}.`;
+  const check = error?.details?.outcomeUnknown ? ' Check the robot before trying again.' : '';
+  // The gateway marks every failed write as outcomeUnknown; a refusal still has the robot's reason.
+  if (error?.code === 'ROBOT_REJECTED') return `The robot refused ${method}: ${reason}.${check}`;
+  if (check) return `${method} was sent but not confirmed (${reason}).${check}`;
+  const kind = classifyError(error);
+  if (kind === 'unsupported') return `${method} is not supported here: ${reason}`;
+  if (kind === 'disconnected') return 'The robot is offline. Reconnect it, then try again.';
+  if (kind === 'no_response') return `No response from the robot for ${method} (${reason}).`;
+  if (kind === 'busy') return 'Another request is still running for this robot. Try again in a moment.';
+  if (kind === 'rejected') return `The robot refused ${method}: ${reason}`;
+  return reason;
+}
+
+// Why designer controls cannot be used now ('' = usable).
+export function designerBlocker(state) {
+  const d = state.poseDesigner;
+  if (!ready(state)) return 'Connect a robot first.';
+  if (state.demo) return DEMO_TEXT;
+  if (!hasCommand(state.catalog, 'GetActionDesignerConfig', state.hardware)) return 'This gateway does not provide GetActionDesignerConfig.';
+  if (d?.phase === 'unsupported') return d.error || 'The robot does not support Pose Designer.';
+  if (d?.phase !== 'ready') return d?.phase === 'loading' ? 'Reading the Pose Designer configuration…' : d?.error || 'The Pose Designer configuration has not been read.';
+  return '';
+}
+
+// "3 released · 13 not changed" for the configured servos.
+export function torqueSummary(d) {
+  const counts = { released: 0, held: 0, unknown: 0, untouched: 0 };
+  for (const id of configIds(d.config)) counts[d.torque[id] || 'untouched']++;
+  return counts;
+}
+
+// ---------- Controller ----------
+
+const gatewayError = method => Object.assign(new Error(`This gateway does not provide ${method}.`), { code: 'GATEWAY_UNSUPPORTED' });
+
+// ctx: { state, command(method, params), runWrite(label, task, options), changed(), toast(text, tone),
+//        confirm({ title, body, confirmLabel, checkbox }) -> Promise<bool>,
+//        promptName({ title, value, hint }) -> Promise<string|null>, now?, schedule?, unschedule? }
+export function createPoseDesigner(ctx) {
+  const { state, command, runWrite, changed = () => {}, toast = () => {}, confirm = async () => false, promptName = async () => null,
+    now = Date.now, schedule = setTimeout, unschedule = clearTimeout } = ctx;
+  if (!state.poseDesigner) state.poseDesigner = freshDesigner();
+  const view = () => state.poseDesigner;
+  const set = changes => { state.poseDesigner = { ...view(), ...changes }; };
+  const notice = (tone, text, extra = {}) => { set({ notice: { tone, text }, ...extra }); changed(); };
+  const has = method => hasCommand(state.catalog, method, state.hardware);
+  const need = method => { if (!has(method)) throw gatewayError(method); };
+  let runningTimer = null;
+
+  // Project edits bump rev so a save that finishes later knows whether it saved the latest edit.
+  function mutate(project, extra = {}) { set({ project, dirty: true, rev: view().rev + 1, ...extra }); }
+  // Usable now? Shows the reason otherwise.
+  function usable() {
+    const reason = designerBlocker(state);
+    if (reason) { notice('error', reason); return false; }
+    return true;
+  }
+  function markRunning(kind, ms) {
+    if (runningTimer) unschedule(runningTimer);
+    const until = now() + Math.max(0, ms) + 500;
+    set({ running: { kind, until } });
+    runningTimer = schedule(() => { runningTimer = null; if (view().running?.until === until) { set({ running: null }); changed(); } }, Math.max(0, ms) + 500);
+  }
+  function setTorque(ids, value) { const torque = { ...view().torque }; ids.forEach(id => { torque[id] = value; }); set({ torque }); }
+  // Run one write through app.js's runWrite (one request at a time, Stop always allowed).
+  async function write(label, method, task, options = {}) {
+    let done = false;
+    set({ activity: options.activity || null }); changed();
+    try {
+      await runWrite(label, async guard => {
+        try { await task(guard); done = true; }
+        catch (error) {
+          if (error.code !== 'COMMAND_CANCELLED' && !error.notice) set({ notice: { tone: 'error', text: describeError(error, method) } });
+          if (error.notice) set({ notice: { tone: 'error', text: error.message } });
+          throw error;
+        }
+      }, options);
+    } finally { set({ activity: null }); changed(); }
+    return done;
+  }
+
+  async function loadConfig({ force = false } = {}) {
+    if (!ready(state)) return;
+    const epoch = state.epoch;
+    if (!force && view().configEpoch === epoch) return;
+    if (state.demo) { set({ phase: 'unsupported', configEpoch: epoch, error: DEMO_TEXT, config: null }); changed(); return; }
+    if (!has('GetActionDesignerConfig')) { set({ phase: 'unsupported', configEpoch: epoch, error: 'This gateway does not provide GetActionDesignerConfig.', config: null }); changed(); return; }
+    set({ phase: 'loading', configEpoch: epoch, error: '' }); changed();
+    try {
+      const raw = await command('GetActionDesignerConfig', []);
+      if (epoch !== state.epoch) return;
+      const result = normalizeConfig(raw);
+      if (result.ok) set({ phase: 'ready', config: result.config, error: '' });
+      else set({ phase: 'error', config: null, error: result.error });
+    } catch (error) {
+      if (epoch !== state.epoch) return;
+      const kind = classifyError(error);
+      set({ phase: kind === 'unsupported' ? 'unsupported' : kind === 'disconnected' ? 'offline' : 'error', config: null, error: describeError(error, 'GetActionDesignerConfig') });
+    }
+    changed();
+  }
+
+  // ---- Selection and the joint editor (browser only) ----
+  function selectGroup(group) {
+    const d = view(); if (!d.config || (group !== 'all' && !GROUP_IDS.includes(group))) return;
+    set({ group, selected: idsForGroup(d.config, group) }); changed();
+  }
+  function toggleServo(id, on) {
+    const d = view(); if (!servoById(d.config, id)) return;
+    const selected = new Set(d.selected); on ? selected.add(id) : selected.delete(id);
+    set({ group: 'custom', selected: [...selected].sort((a, b) => a - b) }); changed();
+  }
+  function setDraft(id, text) {
+    if (!servoById(view().config, id)) return;
+    set({ draft: { ...view().draft, [id]: parseWhole(text) } });
+  }
+  function restore(id) {
+    const d = view(), frame = d.project.frames[d.selectedFrame];
+    if (!frame || frame.servos[id] === undefined) { notice('error', `Select a frame that has ID ${id} first.`); return; }
+    set({ draft: { ...d.draft, [id]: frame.servos[id] } }); changed();
+  }
+  function setName(text) {
+    const name = String(text ?? '').trim();
+    if (name !== view().project.name) mutate({ ...view().project, name });
+  }
+  function setDuration(index, text) {
+    const d = view(); if (!d.project.frames[index]) return;
+    mutate(updateFrame(d.project, index, { duration_ms: parseWhole(text) }));
+  }
+  function selectFrame(index) {
+    const d = view(), frame = d.project.frames[index]; if (!frame) return;
+    set({ selectedFrame: index, draft: { ...frame.servos }, failedIds: [], failures: [] }); changed();
+  }
+  // The editor's values as a complete frame body, or the failures.
+  function draftServos() {
+    const d = view();
+    const servos = Object.fromEntries(configIds(d.config).filter(id => d.draft[id] !== undefined).map(id => [id, d.draft[id]]));
+    return { servos, failures: servoProblems(servos, d.config) };
+  }
+  function defaultDuration() {
+    const d = view(), selected = d.project.frames[d.selectedFrame];
+    const { min, max } = d.config?.duration || DURATION;
+    return int(selected?.duration_ms) && !durationError(selected.duration_ms, d.config) ? selected.duration_ms : Math.max(min, Math.min(max, DURATION.default));
+  }
+  function frameRoom() {
+    const d = view(), max = d.config?.maxFrames || MAX_FRAMES;
+    if (d.project.frames.length >= max) { notice('error', `An action can have at most ${max} frames.`); return false; }
+    return true;
+  }
+  function addFrame() {
+    if (!usable() || !frameRoom()) return;
+    const { servos, failures } = draftServos();
+    if (failures.length) { notice('error', `Not added: ${failureText(failures)}. Capture the current pose or fix the values first.`, { failedIds: failures.map(f => f.id), failures }); return; }
+    const d = view(), { project, index } = insertFrame(d.project, makeFrame(servos, defaultDuration()), d.selectedFrame + 1);
+    mutate(project, { selectedFrame: index, failedIds: [], failures: [], notice: { tone: 'ok', text: `Frame ${index + 1} added.` } }); changed();
+  }
+  function applyToFrame() {
+    if (!usable()) return;
+    const d = view(); if (!d.project.frames[d.selectedFrame]) { notice('error', 'Select a frame first.'); return; }
+    const { servos, failures } = draftServos();
+    if (failures.length) { notice('error', `Not applied: ${failureText(failures)}.`, { failedIds: failures.map(f => f.id), failures }); return; }
+    mutate(updateFrame(d.project, d.selectedFrame, { servos }), { failedIds: [], failures: [], notice: { tone: 'ok', text: `Frame ${d.selectedFrame + 1} updated from the editor.` } }); changed();
+  }
+  function frameOp(kind) {
+    const d = view(), index = d.selectedFrame;
+    if (!d.project.frames[index]) { notice('error', 'Select a frame first.'); return; }
+    if (kind === 'duplicate' && !frameRoom()) return;
+    const result = kind === 'duplicate' ? duplicateFrame(d.project, index) : kind === 'delete' ? deleteFrame(d.project, index)
+      : moveFrame(d.project, index, kind === 'up' ? -1 : 1);
+    if (result.project === d.project) return;
+    const frame = result.project.frames[result.index];
+    mutate(result.project, { selectedFrame: result.index, draft: frame ? { ...frame.servos } : d.draft, notice: null }); changed();
+  }
+
+  // ---- Manual pose: release / capture / hold ----
+  async function release() {
+    if (!usable()) return;
+    const d = view(), ids = [...d.selected];
+    if (!ids.length) { notice('error', 'Select the joints to release first.'); return; }
+    const blocked = releaseBlocker(d);
+    if (blocked) { notice('error', blocked); return; }
+    const support = releaseNeedsSupport(ids, d.config);
+    const all = ids.length === configIds(d.config).length;
+    const names = ids.map(id => `${servoById(d.config, id)?.name || 'Servo'} (ID ${id})`).join(', ');
+    const ok = await confirm({
+      title: all ? 'Release the whole body?' : support ? 'Release leg joints?' : 'Release the selected joints?',
+      body: `${names} will lose holding torque and go limp.${support ? ' The robot can fall: hold it or put it on a stand before releasing.' : ' Support the arms so they do not drop.'}`,
+      confirmLabel: 'Release joints',
+      checkbox: support ? 'I confirm the robot is physically supported (held or on a stand) and cannot fall.' : null
+    });
+    if (!ok) return;
+    try { need('UnloadBusServoIDs'); } catch (error) { notice('error', describeError(error, 'UnloadBusServoIDs')); return; }
+    await write(`Release ${ids.length} joint(s)`, 'UnloadBusServoIDs', async guard => {
+      try { await command('UnloadBusServoIDs', ids); }
+      catch (error) { if (error.details?.outcomeUnknown) setTorque(ids, 'unknown'); throw error; }
+      guard(); setTorque(ids, 'released');
+      set({ notice: { tone: 'ok', text: 'Released. Move the joints by hand, then press Capture current pose.' } });
+    }, { activity: 'releasing', message: 'Release requested for the selected joints.' });
+  }
+  async function hold() {
+    if (!usable()) return;
+    const ids = [...view().selected];
+    if (!ids.length) { notice('error', 'Select the joints to hold first.'); return; }
+    try { need('HoldBusServoIDs'); } catch (error) { notice('error', describeError(error, 'HoldBusServoIDs')); return; }
+    await write(`Hold ${ids.length} joint(s)`, 'HoldBusServoIDs', async guard => {
+      try { await command('HoldBusServoIDs', ids); }
+      catch (error) { if (error.details?.outcomeUnknown) setTorque(ids, 'unknown'); throw error; }
+      guard(); setTorque(ids, 'held');
+      set({ notice: { tone: 'ok', text: 'Hold requested. The robot does not report torque back, so check the joints by hand.' } });
+    }, { activity: 'holding', message: 'Hold requested for the selected joints.' });
+  }
+  // One position read for every configured servo. All or nothing: a missing or invalid
+  // reading changes neither the editor nor the timeline, and the failed IDs are listed.
+  async function capture({ asNewFrame = false } = {}) {
+    if (!usable() || (asNewFrame && !frameRoom())) return;
+    try { need('GetBusServosPulse'); } catch (error) { notice('error', describeError(error, 'GetBusServosPulse')); return; }
+    await write(asNewFrame ? 'Capture as new frame' : 'Capture current pose', 'GetBusServosPulse', async guard => {
+      const result = await command('GetBusServosPulse', ['angularReadback']);
+      guard();
+      const d = view(), read = pulsesFromReadback(result, d.config);
+      set({ measured: read.measured, measuredAt: now(), failedIds: read.failedIds, failures: read.failures });
+      if (read.failures.length) {
+        throw Object.assign(new Error(`Nothing captured: ${failureText(read.failures)}. Check those servos and capture again.`), { code: 'CAPTURE_INCOMPLETE', notice: true });
+      }
+      if (asNewFrame) {
+        const { project, index } = insertFrame(d.project, makeFrame(read.pulses, defaultDuration()), d.selectedFrame + 1);
+        mutate(project, { selectedFrame: index, draft: { ...read.pulses }, notice: { tone: 'ok', text: `Captured all ${configIds(d.config).length} joints as frame ${index + 1}.` } });
+      } else set({ draft: { ...read.pulses }, notice: { tone: 'ok', text: `Captured all ${configIds(d.config).length} joints into the editor. Add frame or Apply to selected frame keeps them.` } });
+    }, { activity: 'capturing', message: 'Pose captured.' });
+  }
+
+  // ---- Robot motion ----
+  async function preview() {
+    if (!usable()) return;
+    const d = view(), frame = d.project.frames[d.selectedFrame];
+    if (!frame) { notice('error', 'Select a frame to preview.'); return; }
+    const problem = frameProblems(frame, d.config);
+    if (problem.errors.length) { notice('error', `Not previewed. ${problem.errors.join(' ')}`, { failedIds: problem.failedIds, failures: problem.failures }); return; }
+    try { need('PreviewPose'); } catch (error) { notice('error', describeError(error, 'PreviewPose')); return; }
+    const index = d.selectedFrame;
+    await write(`Preview frame ${index + 1}`, 'PreviewPose', async guard => {
+      await command('PreviewPose', [canonicalFrame(frame)]);
+      guard(); markRunning('preview', frame.duration_ms); setTorque(Object.keys(frame.servos).map(Number), 'held');
+      set({ notice: { tone: 'ok', text: `Preview of frame ${index + 1} requested (${frame.duration_ms} ms).` } });
+    }, { activity: 'preview', message: 'Preview requested.' });
+  }
+  async function play() {
+    if (!usable()) return;
+    const d = view();
+    if (!d.savedName) { notice('error', 'Save the action to the robot first. Play once plays the copy saved on the robot.'); return; }
+    if (d.dirty) { notice('error', 'You have unsaved changes. Save to robot first: Play once plays the copy saved on the robot.'); return; }
+    try { need('PlayUserAction'); } catch (error) { notice('error', describeError(error, 'PlayUserAction')); return; }
+    const name = d.savedName, ms = totalDuration(d.project);
+    await write(`Play ${name} once`, 'PlayUserAction', async guard => {
+      await command('PlayUserAction', [name, PLAY_REPEAT]);
+      guard(); markRunning('action', ms); setTorque(configIds(d.config), 'held');
+      set({ notice: { tone: 'ok', text: `Playing ${name} once (about ${(ms / 1000).toFixed(1)} s). Acceptance is not completion feedback.` } });
+    }, { activity: 'playing', message: 'Play once requested.' });
+  }
+  async function stop({ stand = false } = {}) {
+    const method = stand ? 'StopUserActionAndStand' : 'StopUserAction';
+    if (!ready(state)) { notice('error', 'Connect a robot first.'); return; }
+    if (state.demo) { notice('error', DEMO_TEXT); return; }
+    try { need(method); } catch (error) { notice('error', describeError(error, method)); return; }
+    if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
+    await write(stand ? 'Stop & stand' : 'Stop user action', method, async () => {
+      await command(method, []);
+      set({ running: null, notice: { tone: 'ok', text: stand ? 'Stop requested; the robot was asked to stand.' : 'Stop requested; the robot keeps its current pose.' } });
+      if (stand && view().config) setTorque(configIds(view().config), 'held');
+    }, { stop: true, activity: 'stopping', message: stand ? 'Stop & stand requested.' : 'Stop requested.' });
+  }
+
+  // ---- Saved actions on the robot ----
+  async function refreshList() {
+    if (!ready(state) || state.demo) return null;
+    if (!has('ListUserActions')) { set({ actionsError: describeError(gatewayError('ListUserActions'), 'ListUserActions') }); changed(); return null; }
+    const epoch = state.epoch;
+    set({ actionsLoading: true }); changed();
+    try {
+      const actions = normalizeActionList(await command('ListUserActions', []));
+      if (epoch !== state.epoch) return null;
+      set({ actions, actionsError: '' });
+      return actions;
+    } catch (error) {
+      if (epoch === state.epoch) set({ actionsError: describeError(error, 'ListUserActions') });
+      return null;
+    } finally { if (epoch === state.epoch) { set({ actionsLoading: false }); changed(); } }
+  }
+  async function toggleLibrary() {
+    if (!usable()) return;
+    const open = !view().libraryOpen;
+    set({ libraryOpen: open }); changed();
+    if (open) await refreshList();
+  }
+  async function discardOk(action) {
+    if (!view().dirty) return true;
+    return confirm({ title: 'Discard unsaved changes?', body: `The current action has changes that are not saved on the robot. ${action} will discard them.`, confirmLabel: 'Discard changes' });
+  }
+  async function newProject() {
+    if (!await discardOk('Starting a new action')) return;
+    if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
+    set({ project: emptyProject(), savedName: null, dirty: false, rev: view().rev + 1, selectedFrame: -1, draft: {}, failedIds: [], failures: [], notice: { tone: 'info', text: 'New action. Capture a pose to add the first frame.' } });
+    changed();
+  }
+  async function open(name) {
+    if (!usable() || nameError(name)) return;
+    if (!await discardOk(`Loading ${name}`)) return;
+    try { need('GetUserAction'); } catch (error) { notice('error', describeError(error, 'GetUserAction')); return; }
+    const epoch = state.epoch;
+    set({ activity: 'loading' }); changed();
+    try {
+      const result = normalizeUserAction(await command('GetUserAction', [name]), name);
+      if (epoch !== state.epoch) return;
+      if (!result.ok) { set({ notice: { tone: 'error', text: `${name} was not loaded: ${result.error}` } }); return; }
+      const project = result.project, first = project.frames[0];
+      const problems = projectProblems(project, view().config);
+      set({ project, savedName: name, dirty: false, rev: view().rev + 1, selectedFrame: first ? 0 : -1, draft: first ? { ...first.servos } : {},
+        failedIds: problems.failedIds, failures: [], libraryOpen: false,
+        notice: problems.errors.length ? { tone: 'error', text: `Loaded ${name}, but it needs fixing before it can be saved: ${problems.errors.slice(0, 3).join(' ')}` }
+          : { tone: 'ok', text: `Loaded ${name} (${project.frames.length} frame${project.frames.length === 1 ? '' : 's'}).` } });
+    } catch (error) {
+      if (epoch === state.epoch) set({ notice: { tone: 'error', text: describeError(error, 'GetUserAction') } });
+    } finally { if (epoch === state.epoch) { set({ activity: null }); changed(); } }
+  }
+  // Save to robot (saveAs=false) keeps the current name; Save as asks for one.
+  async function save({ saveAs = false } = {}) {
+    if (!usable()) return;
+    let name = view().project.name;
+    if (saveAs || !name) {
+      name = await promptName({ title: saveAs ? 'Save as' : 'Name this action', value: name || '', hint: 'Letters, numbers, underscores or hyphens, for example my_first_action.' });
+      if (name === null || name === undefined) return;
+      name = String(name).trim();
+    }
+    const named = nameError(name);
+    if (named) { notice('error', named); return; }
+    const d = view(), project = { ...d.project, name };
+    const problems = projectProblems(project, d.config);
+    if (problems.errors.length) { notice('error', `Not saved. ${problems.errors.slice(0, 3).join(' ')}${problems.errors.length > 3 ? ` (+${problems.errors.length - 3} more)` : ''}`, { failedIds: problems.failedIds }); return; }
+    try { need('SaveUserAction'); } catch (error) { notice('error', describeError(error, 'SaveUserAction')); return; }
+    // The action this project was loaded from / saved as is replaced without asking.
+    let overwrite = name === d.savedName;
+    if (!overwrite) {
+      const list = await refreshList();
+      if (list?.some(action => action.name === name)) {
+        if (!await confirm({ title: `Replace ${name}?`, body: `An action named ${name} is already saved on the robot. Saving replaces it.`, confirmLabel: 'Replace it' })) return;
+        overwrite = true;
+      }
+    }
+    const payload = projectPayload(project), rev = d.rev;
+    const saved = await write(`Save ${name}`, 'SaveUserAction', async guard => {
+      try { await command('SaveUserAction', [name, payload.frames, overwrite]); }
+      catch (error) {
+        // The robot refused because the name exists (a certain refusal: nothing was written).
+        if (!overwrite && error.code === 'ROBOT_REJECTED' && error.details?.robot?.code === 'action_exists') {
+          if (!await confirm({ title: `Replace ${name}?`, body: `The robot already has an action named ${name}. Saving replaces it.`, confirmLabel: 'Replace it' })) {
+            throw Object.assign(new Error(`Not saved: ${name} already exists on the robot.`), { notice: true });
+          }
+          guard(); overwrite = true;
+          await command('SaveUserAction', [name, payload.frames, true]);
+        } else throw error;
+      }
+      guard();
+    }, { activity: 'saving', message: `Saved ${name} to the robot.` });
+    if (!saved) return;
+    const current = view();
+    set({ savedName: name, project: { ...current.project, name }, dirty: current.rev !== rev, failedIds: [], notice: { tone: 'ok', text: `Saved ${name} to the robot (${payload.frames.length} frame${payload.frames.length === 1 ? '' : 's'}).` } });
+    changed();
+    if (current.libraryOpen) await refreshList();
+  }
+  async function rename(oldName) {
+    if (!usable() || nameError(oldName)) return;
+    const next = await promptName({ title: `Rename ${oldName}`, value: oldName, hint: 'Letters, numbers, underscores or hyphens.' });
+    if (next === null || next === undefined) return;
+    const name = String(next).trim();
+    const named = nameError(name) || (name === oldName ? 'Enter a different name.' : '')
+      || (view().actions?.some(action => action.name === name) ? `An action named ${name} already exists. Choose another name.` : '');
+    if (named) { notice('error', named); return; }
+    try { need('RenameUserAction'); } catch (error) { notice('error', describeError(error, 'RenameUserAction')); return; }
+    const done = await write(`Rename ${oldName}`, 'RenameUserAction', async guard => { await command('RenameUserAction', [oldName, name]); guard(); },
+      { activity: 'saving', message: `Renamed ${oldName} to ${name}.` });
+    if (!done) return;
+    const d = view();
+    if (d.savedName === oldName) set({ savedName: name, project: d.project.name === oldName ? { ...d.project, name } : d.project });
+    set({ notice: { tone: 'ok', text: `Renamed ${oldName} to ${name}.` } }); changed();
+    await refreshList();
+  }
+  async function remove(name) {
+    if (!usable() || nameError(name)) return;
+    if (!await confirm({ title: `Delete ${name}?`, body: `${name} will be deleted from the robot. This cannot be undone from the website.`, confirmLabel: 'Delete action' })) return;
+    try { need('DeleteUserAction'); } catch (error) { notice('error', describeError(error, 'DeleteUserAction')); return; }
+    const done = await write(`Delete ${name}`, 'DeleteUserAction', async guard => { await command('DeleteUserAction', [name]); guard(); },
+      { activity: 'saving', message: `Deleted ${name} from the robot.` });
+    if (!done) return;
+    const d = view();
+    // The frames stay in this browser; they are no longer saved anywhere.
+    if (d.savedName === name) set({ savedName: null, dirty: d.project.frames.length > 0 });
+    set({ notice: { tone: 'ok', text: `Deleted ${name} from the robot.` } }); changed();
+    await refreshList();
+  }
+
+  // A different robot or demo on/off: the configuration, torque and readings belong to the
+  // old robot. The frames stay in the browser but are no longer "saved" anywhere known.
+  function reset() {
+    if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
+    const d = view();
+    state.poseDesigner = { ...freshDesigner(), project: d.project, dirty: d.project.frames.length > 0 || d.dirty, rev: d.rev + 1,
+      selectedFrame: d.project.frames.length ? Math.max(0, d.selectedFrame) : -1, draft: d.draft };
+  }
+
+  return { loadConfig, selectGroup, toggleServo, setDraft, restore, setName, setDuration, selectFrame, addFrame, applyToFrame, frameOp,
+    release, hold, capture, preview, play, stop, refreshList, toggleLibrary, newProject, open, save, rename, remove, reset };
+}

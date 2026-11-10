@@ -37,7 +37,13 @@ const validParams = {
   ActionForDuration: ["go_forward", 1.5], GetJoystickMovementTiming: [], SetJoystickActionDuration: ["go_forward", 1.5],
   SetAPIKey: ["test-placeholder"], SetLLMKey: ["test-placeholder"],
   SetVLLMKey: ["test-placeholder"], GetAPIKey: [],
-  NetWorkTest: [], echo: ["hello"], add: [10, 20]
+  NetWorkTest: [], echo: ["hello"], add: [10, 20],
+  // Pose Designer V1 (web-side contract; see domain/commands/actionDesigner.cjs).
+  GetActionDesignerConfig: [], PreviewPose: [{ duration_ms: 500, servos: { 1: 500, 2: 388 } }],
+  SaveUserAction: ["my_first_action", [{ duration_ms: 500, servos: { 1: 500, 2: 388 } }], false],
+  ListUserActions: [], GetUserAction: ["my_first_action"], RenameUserAction: ["my_first_action", "wave_v2"],
+  DeleteUserAction: ["my_first_action"], PlayUserAction: ["my_first_action", 1],
+  StopUserAction: [], StopUserActionAndStand: []
 };
 
 module.exports = { robot, hardware, validParams };

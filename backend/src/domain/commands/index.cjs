@@ -11,11 +11,12 @@ const commands = {
   ...require("./servoStatus.cjs"),
   ...require("./actionTiming.cjs"),
   ...require("./ai.cjs"),
-  ...require("./system.cjs")
+  ...require("./system.cjs"),
+  ...require("./actionDesigner.cjs")
 };
 
 for (const [method, definition] of Object.entries(commands)) {
-  definition.readOnly = /^(Get|Have)/.test(method) || ["echo", "add", "NetWorkTest"].includes(method);
+  definition.readOnly = /^(Get|Have)/.test(method) || ["echo", "add", "NetWorkTest", "ListUserActions"].includes(method);
 }
 
 module.exports = commands;

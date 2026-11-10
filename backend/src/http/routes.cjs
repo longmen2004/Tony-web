@@ -43,6 +43,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     "/controls.html": ["index.html", "text/html; charset=utf-8"],
     "/control": ["index.html", "text/html; charset=utf-8"],
     "/actions": ["index.html", "text/html; charset=utf-8"],
+    "/actions/pose-designer": ["index.html", "text/html; charset=utf-8"],
     "/vision": ["index.html", "text/html; charset=utf-8"],
     "/settings": ["index.html", "text/html; charset=utf-8"],
     "/settings/imu-calibration": ["index.html", "text/html; charset=utf-8"],
@@ -60,6 +61,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     "/tokens.css": ["tokens.css", "text/css; charset=utf-8"],
     "/control.css": ["control.css", "text/css; charset=utf-8"],
     "/status.css": ["status.css", "text/css; charset=utf-8"],
+    "/pose-designer.css": ["pose-designer.css", "text/css; charset=utf-8"],
     "/mark.svg": ["mark.svg", "image/svg+xml"],
     "/robot-studio.svg": ["robot-studio.svg", "image/svg+xml"],
     "/robot.svg": ["robot.svg", "image/svg+xml"],
@@ -90,7 +92,15 @@ function createRoutes({ config, repository, robotService, commandService, manual
     // Control → Mode 3 Gesture control guide.
     'components/gesture-control.mjs',
     // Control → Mode 4 Line following panel and line selection.
-    'components/line-following.mjs', 'controls/line-selection.mjs'
+    'components/line-following.mjs', 'controls/line-selection.mjs',
+    // Control → Mode 6 Face detection panel.
+    'components/face-detection.mjs',
+    // Control → Mode 7 AprilTag detection panel.
+    'components/apriltag-detection.mjs',
+    // Control → Mode 8 Autonomous Transport panel.
+    'components/transport.mjs',
+    // Actions & dance → Pose Designer (shared joint names come from the Status mapping).
+    'shared/servo-joints.mjs', 'controls/pose-designer.mjs', 'components/pose-designer.mjs'
   ];
   for (const file of frontendModules) {
     assets['/' + file] = [file, 'text/javascript; charset=utf-8'];
