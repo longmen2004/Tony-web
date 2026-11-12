@@ -8,7 +8,10 @@
 // stream) and reads capabilities once, and selectedRobot(), the frozen read-only
 // presence + capabilities model the page uses for the robot selector and
 // Overview (Phase 4 step 1), and readServoStatus(...), the read-only Status ->
-// Positions servo read (Phase 4 step 2, safe read; falls back to one V1 read).
+// Positions servo read (Phase 4 step 2, safe read; falls back to one V1 read),
+// and readBoard(...)/saveBoard(...), Settings -> Board connection (Phase 4
+// step 3: GET with one V1 fallback; PUT with If-Match, never followed by a V1
+// write once the PUT may have left the browser).
 // Everything else on the page stays on V1.
 //
 // Routing:
@@ -203,6 +206,26 @@ function servoReadError(error) {
   if (error?.code === 'timeout') return Object.assign(new Error(reason), { name: 'TimeoutError' });
   return Object.assign(new Error(reason), { code: SERVO_READ_ANSWERS[error?.code] || 'V2_READ_FAILED', details: { reason } });
 }
+
+// ---------- Settings -> Board connection (Phase 4 step 3) ----------
+// V2 names the Pi UART link `uart`; the Pi (V1) and the existing board panel
+// call it `gpio`. Both directions are mapped here and nowhere else.
+const V2_BOARD_CHANNEL = { usb: 'usb', gpio: 'uart' };
+const V1_BOARD_CHANNEL = { usb: 'usb', uart: 'gpio' };
+export const v2BoardChannelFromV1 = channel => Object.hasOwn(V2_BOARD_CHANNEL, channel) ? V2_BOARD_CHANNEL[channel] : null;
+export const v1BoardChannelFromV2 = channel => Object.hasOwn(V1_BOARD_CHANNEL, channel) ? V1_BOARD_CHANNEL[channel] : null;
+
+// V2 `{ saved, active, restart_required }` -> the V1 GetBoardCommunication
+// shape the board panel renders. V2 reports only the channels, so port, baud
+// rate, device node and board check are null ("not reported"), never guessed.
+export function v1BoardFromV2(data) {
+  const active = v1BoardChannelFromV2(data?.active), configured = v1BoardChannelFromV2(data?.saved);
+  if (!active || !configured || typeof data.restart_required !== 'boolean') return null;
+  const link = channel => ({ channel, port: null, baudrate: null, device_present: null, connection_verified: null });
+  return { active: link(active), configured: link(configured), restart_required: data.restart_required };
+}
+
+const boardError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
 
 export function createV2Bridge({
   host,
@@ -403,6 +426,77 @@ export function createV2Bridge({
     return v1ServoStatusFromV2(entries, ids);
   }
 
+  // Settings -> Board connection read. Safe, so one call = at most one V2 GET
+  // and, only if that failed, one V1 read (never retried):
+  // - not in mode 'v2' or an unaddressable robot ID: one v1Read(), no V2 request.
+  // - V2 answered: { data (V1 panel shape), source: 'v2', etag }.
+  // - V2 failed (any reason; 401/403 also blocks V2): one v1Read() answers with
+  //   source 'v1' and etag null, so a later save goes through V1 as before.
+  async function readBoard({ robotId, v1Read } = {}) {
+    if (typeof v1Read !== 'function') throw new TypeError('v1Read must be a function');
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) {
+      return { data: await v1Read(), source: 'v1', etag: null };
+    }
+    let board;
+    try {
+      board = await client.getBoardChannel(robotId);
+    } catch (error) {
+      if (noteAuthFailure(error)) emit();
+      return { data: await v1Read(), source: 'v1', etag: null, fallback: safeCode(error?.code) };
+    }
+    const data = v1BoardFromV2(board.data);
+    if (!data) return { data: await v1Read(), source: 'v1', etag: null, fallback: 'invalid_response' };
+    return { data, source: 'v2', etag: board.etag };
+  }
+
+  // Settings -> Board connection save. `channel` is the panel's V1 name
+  // (usb|gpio); `source`/`etag` are what the page recorded for the read it is
+  // showing. Exactly one write per call, never retried:
+  // - V1 (one v1Write(channel)) only when the route is not 'v2', the shown data
+  //   came from V1, the robot ID is not addressable, or no V2 request could be
+  //   built (no CSRF token / session).
+  // - Shown data from V2 but no ETag: nothing is sent (`V2_BOARD_REFRESH`).
+  // - Once the PUT may have left the browser the save belongs to V2 and no V1
+  //   write follows:
+  //   412           -> `V2_BOARD_STALE`, certainly not saved; read again.
+  //   timeout, network error, 5xx, unreadable 200, partial/unknown
+  //                 -> `V2_BOARD_OUTCOME_UNKNOWN`; it may have been saved.
+  //   other refusal -> `V2_BOARD_FAILED` with the gateway's reason (401/403
+  //                    also switch the page to V1 for later requests).
+  async function saveBoard({ robotId, channel, source, etag, v1Write } = {}) {
+    if (typeof v1Write !== 'function') throw new TypeError('v1Write must be a function');
+    const target = v2BoardChannelFromV1(channel);
+    if (!target) throw boardError('INVALID_REQUEST', 'Choose USB or UART / GPIO.');
+    const v1 = async () => ({ data: await v1Write(channel), source: 'v1', etag: null });
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || source !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return v1();
+    if (typeof etag !== 'string' || !etag) {
+      throw boardError('V2_BOARD_REFRESH', 'Press Refresh to read the board connection again before saving. Nothing was saved.');
+    }
+    let board;
+    try {
+      board = await client.setBoardChannel(robotId, target, { ifMatch: etag });
+    } catch (error) {
+      // Thrown before the PUT was built: nothing left the browser.
+      if (error?.status === 0 && error?.code === 'credential_unavailable') return v1();
+      if (error?.status === 0 && error?.code === 'invalid_request') {
+        throw boardError('V2_BOARD_REFRESH', 'Press Refresh to read the board connection again before saving. Nothing was saved.');
+      }
+      if (noteAuthFailure(error)) emit();
+      if (error?.status === 412) {
+        throw boardError('V2_BOARD_STALE', 'The board connection changed since it was read. Nothing was saved. Press Refresh and choose again.');
+      }
+      if (error?.status === 0 || error?.status >= 500 || error?.outcome === 'unknown' || error?.outcome === 'partial') {
+        throw boardError('V2_BOARD_OUTCOME_UNKNOWN', 'API V2 did not confirm the save. The connection may have been saved. Press Refresh to see the saved connection; it was not sent again.', true);
+      }
+      throw boardError('V2_BOARD_FAILED', `The board connection was not saved: ${safeText(error?.message) || safeCode(error?.code)}`);
+    }
+    const data = v1BoardFromV2(board.data);
+    if (!data) throw boardError('V2_BOARD_OUTCOME_UNKNOWN', 'API V2 did not confirm the save. Press Refresh to see the saved connection; it was not sent again.', true);
+    return { data, source: 'v2', etag: board.etag };
+  }
+
   function teardownSelection() {
     if (!selected) return;
     selected.unsubscribe();
@@ -581,6 +675,8 @@ export function createV2Bridge({
     selectRobot,
     selectedRobot,
     readServoStatus,
+    readBoard,
+    saveBoard,
     stop,
     dispose() {
       disposed = true;

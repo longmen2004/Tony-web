@@ -131,6 +131,70 @@ test('V2 servo status validation refuses unsafe IDs and wrong methods before the
   assert.equal(robotCalls, 0);
 });
 
+test('V2 board channel reads and conditionally saves through the existing Pi RPC', async t => {
+  const calls = [];
+  let configured = 'usb';
+  const board = () => ({
+    active: { channel: 'usb', transport: 'usb_hid', port: '/dev/hiwonder-bus' },
+    configured: { channel: configured, transport: configured === 'usb' ? 'usb_hid' : 'uart' },
+    restart_required: configured !== 'usb'
+  });
+  const { base } = await start(t, true, {
+    callRobot: async (_ip, method, params) => {
+      calls.push([method, params]);
+      if (method === 'GetBoardCommunication') return [true, board(), method];
+      if (method === 'SetBoardCommunication') { configured = params[0]; return [true, board(), method]; }
+      return [true, {}, method];
+    }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/hardware/board-channel`;
+  const read = await fetch(url, { headers: auth });
+  assert.equal(read.status, 200);
+  assert.deepEqual(await read.json(), { data: { saved: 'usb', active: 'usb', restart_required: false } });
+  const etag = read.headers.get('etag');
+  assert.match(etag, /^"board-[A-Za-z0-9_-]+"$/);
+
+  const saved = await fetch(url, {
+    method: 'PUT', headers: { ...auth, 'Content-Type': 'application/json', 'If-Match': etag },
+    body: JSON.stringify({ channel: 'uart' })
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { data: { saved: 'uart', active: 'usb', restart_required: true } });
+  assert.notEqual(saved.headers.get('etag'), etag);
+  assert.deepEqual(calls, [
+    ['GetBoardCommunication', []],
+    ['GetBoardCommunication', []],
+    ['SetBoardCommunication', ['gpio']]
+  ]);
+});
+
+test('V2 board channel requires a current ETag and validates before writing', async t => {
+  const calls = [];
+  const value = { active: { channel: 'gpio' }, configured: { channel: 'gpio' }, restart_required: false };
+  const { base } = await start(t, true, {
+    callRobot: async (_ip, method, params) => { calls.push([method, params]); return [true, value, method]; }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/hardware/board-channel`;
+  const headers = { ...auth, 'Content-Type': 'application/json' };
+  for (const [body, ifMatch, status, code] of [
+    [{ channel: 'gpio' }, '"x"', 400, 'invalid_request'],
+    [{ channel: 'usb', extra: true }, '"x"', 400, 'invalid_request'],
+    [{ channel: 'usb' }, undefined, 400, 'invalid_request']
+  ]) {
+    const response = await fetch(url, { method: 'PUT', headers: { ...headers, ...(ifMatch ? { 'If-Match': ifMatch } : {}) }, body: JSON.stringify(body) });
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).code, code);
+  }
+  assert.equal(calls.length, 0, 'invalid bodies and a missing precondition never reach the robot');
+
+  const stale = await fetch(url, { method: 'PUT', headers: { ...headers, 'If-Match': '"stale"' }, body: JSON.stringify({ channel: 'usb' }) });
+  assert.equal(stale.status, 412);
+  assert.equal((await stale.json()).code, 'precondition_failed');
+  assert.deepEqual(calls, [['GetBoardCommunication', []]], 'a stale ETag reads but never writes');
+});
+
 async function waitForCommand(url, headers) {
   for (let attempt = 0; attempt < 30; attempt++) {
     const response = await fetch(url, { headers });

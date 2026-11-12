@@ -1,7 +1,8 @@
 // V2 HTTP client (Phase 2, step 1). Contract: contracts/openapi-v0.1.yaml.
 //
 // Used only through bridge.mjs (robot list, state, capabilities, command status,
-// the global Stop and the read-only Status -> Positions servo read), and only
+// the global Stop, the read-only Status -> Positions servo read and the
+// Settings -> Board connection GET/PUT with ETag/If-Match), and only
 // when the host enables V2 (host.mjs). All other
 // V1 calls (ui-core.mjs requestApi) are unchanged.
 //
@@ -21,8 +22,8 @@
 //   browser (`credentials: 'include'`) to the one configured origin only.
 // - `referrerPolicy: 'same-origin'`, because 'no-referrer' makes browsers send
 //   `Origin: null` on a POST and the gateway requires the exact Origin.
-// - Every POST (Stop, and the read-only servo status read) carries
-//   X-CSRF-Token. The token comes from GET /auth/session,
+// - Every POST/PUT (Stop, the read-only servo status read, the board channel
+//   save) carries X-CSRF-Token. The token comes from GET /auth/session,
 //   is kept only in this closure and is forgotten after any 401/403. If it
 //   cannot be obtained, Stop fails with `credential_unavailable` *before* the
 //   POST is built (status 0), so the caller may still send its V1 Stop.
@@ -52,6 +53,10 @@ export const LOGIN_PASSWORD_MAX = 1024;
 // Bus servo IDs a status read may name (254 is broadcast) and the position range.
 export const SERVO_ID_MAX = 253;
 const SERVO_TICKS_MAX = 1000;
+// V2 board channel names (the Pi/V1 name for `uart` is `gpio`; bridge.mjs maps).
+export const BOARD_CHANNELS = Object.freeze(['usb', 'uart']);
+// An entity tag as sent in ETag / If-Match: quoted visible ASCII (no `"` inside).
+const ETAG_PATTERN = /^(W\/)?"[\x21\x23-\x7e]{1,254}"$/;
 
 export class V2Problem extends Error {
   constructor({ status = 0, code = 'internal_error', title, type, outcome = 'unknown', retryable = false, detail } = {}) {
@@ -144,7 +149,7 @@ export function createV2Client({
     return value;
   }
 
-  async function request(method, path, { body, idempotencyKey, signal, mutation = false, csrf, allowEmpty = false, timeoutMs: requestTimeoutMs = timeoutMs } = {}) {
+  async function request(method, path, { body, idempotencyKey, ifMatch, signal, mutation = false, csrf, allowEmpty = false, timeoutMs: requestTimeoutMs = timeoutMs } = {}) {
     const url = new URL(V2_BASE_PATH + path, expectedOrigin);
     if (url.origin !== expectedOrigin || !url.pathname.startsWith(V2_BASE_PATH + '/')) {
       throw new V2Problem({ code: 'invalid_request', title: 'Refusing to send the credential outside the V2 API.', outcome: 'not_executed' });
@@ -154,6 +159,7 @@ export function createV2Client({
     else headers.Authorization = 'Bearer ' + await credential();
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (idempotencyKey !== undefined) headers['Idempotency-Key'] = idempotencyKey;
+    if (ifMatch !== undefined) headers['If-Match'] = ifMatch;
 
     const controller = new AbortController();
     let timedOut = false;
@@ -197,6 +203,25 @@ export function createV2Client({
       throw new V2Problem({ status: response.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: mutation ? 'unknown' : 'not_executed' });
     }
     return { data: parsed.data, status: response.status, headers: response.headers };
+  }
+
+  function boardUnreadable(status, outcome) {
+    return new V2Problem({ status, code: 'invalid_response', title: 'The gateway sent an unreadable board connection status.', outcome });
+  }
+
+  // { data: { saved, active, restart_required } } + ETag header -> frozen copy.
+  // Unknown fields are dropped. A missing/invalid ETag becomes null here.
+  function boardChannelFrom(result, outcome) {
+    const data = result.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)
+      || !BOARD_CHANNELS.includes(data.saved) || !BOARD_CHANNELS.includes(data.active) || typeof data.restart_required !== 'boolean') {
+      throw boardUnreadable(result.status, outcome);
+    }
+    const etag = result.headers?.get?.('etag');
+    return Object.freeze({
+      data: Object.freeze({ saved: data.saved, active: data.active, restart_required: data.restart_required }),
+      etag: typeof etag === 'string' && ETAG_PATTERN.test(etag) ? etag : null
+    });
   }
 
   function objectData(result) {
@@ -311,6 +336,34 @@ export function createV2Client({
         if (entry.error !== null && entry.error !== undefined && typeof entry.error !== 'string') throw unreadable();
         return Object.freeze({ id: entry.id, responding: false, position_ticks: null, error: text(entry.error, 200) ?? null });
       });
+    },
+    // Settings -> Board connection (Phase 4 step 3). Safe read. Returns a frozen
+    // { data: { saved, active, restart_required }, etag }; both channels must be
+    // usb|uart and the ETag must be present, otherwise `invalid_response`.
+    async getBoardChannel(robotId, { signal } = {}) {
+      const result = await request('GET', robotPath(robotId) + '/hardware/board-channel', { signal });
+      const board = boardChannelFrom(result, 'not_executed');
+      if (!board.etag) throw boardUnreadable(result.status, 'not_executed');
+      return board;
+    },
+    // Conditional save of the board channel. `ifMatch` must be the ETag of the
+    // read the user is looking at; it is sent as If-Match. Session mode also
+    // sends X-CSRF-Token. Anything that fails before the PUT is built (bad
+    // channel/ETag, no CSRF token) has status 0. After that: 412 is certain
+    // `not_executed` (the board changed; read again); a lost response, timeout
+    // or 5xx is outcome `unknown`. Never retried.
+    async setBoardChannel(robotId, channel, { ifMatch, signal } = {}) {
+      const path = robotPath(robotId) + '/hardware/board-channel';
+      if (!BOARD_CHANNELS.includes(channel)) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'channel must be usb or uart.', outcome: 'not_executed' });
+      }
+      if (typeof ifMatch !== 'string' || !ETAG_PATTERN.test(ifMatch)) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'The current board connection ETag is required. Read it again first.', outcome: 'not_executed' });
+      }
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('PUT', path, { body: { channel }, signal, mutation: true, csrf, ifMatch });
+      // 200 means saved; a body we cannot read means we do not know what was saved.
+      return boardChannelFrom(result, 'unknown');
     },
     // Admits a Stop; does not wait for it to finish. The returned key is what a
     // caller must reuse if it decides to repeat the request after an unknown

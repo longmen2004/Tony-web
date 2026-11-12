@@ -1,3 +1,6 @@
+const crypto = require('node:crypto');
+const { AppError } = require('../domain/errors.cjs');
+
 const modeNames = [
   'RemoteControl', 'KickBall', 'GestureControl', 'VisualPatrol',
   'ColorTrack', 'FaceDetect', 'ApriltagDetect', 'Transport',
@@ -67,7 +70,34 @@ function createV2CompatibilityService({ repository, commandService, now = Date.n
     };
   }
 
-  return { listRobots, getState, getCapabilities };
+  function boardView(value) {
+    const savedRaw = value?.configured?.channel;
+    const activeRaw = value?.active?.channel;
+    const map = channel => channel === 'gpio' ? 'uart' : channel === 'usb' ? 'usb' : null;
+    const saved = map(savedRaw), active = map(activeRaw);
+    if (!saved || !active || typeof value?.restart_required !== 'boolean') {
+      throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot returned an invalid board connection status', 502);
+    }
+    const data = { saved, active, restart_required: value.restart_required };
+    const digest = crypto.createHash('sha256').update(JSON.stringify(data)).digest('base64url');
+    return { data, etag: `"board-${digest}"`, raw: value };
+  }
+
+  async function getBoardChannel(robotId) {
+    repository.requireRobot(robotId);
+    return boardView(await commandService.sendCommand(robotId, 'GetBoardCommunication', []));
+  }
+
+  async function setBoardChannel(robotId, channel, ifMatch) {
+    if (!['usb', 'uart'].includes(channel)) throw new AppError('INVALID_REQUEST', 'channel must be usb or uart');
+    if (typeof ifMatch !== 'string' || !ifMatch) throw new AppError('INVALID_REQUEST', 'If-Match is required');
+    const current = await getBoardChannel(robotId);
+    if (ifMatch !== current.etag) throw new AppError('PRECONDITION_FAILED', 'Board channel changed; refresh and try again', 412);
+    const rpcChannel = channel === 'uart' ? 'gpio' : 'usb';
+    return boardView(await commandService.sendCommand(robotId, 'SetBoardCommunication', [rpcChannel]));
+  }
+
+  return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel };
 }
 
 module.exports = { createV2CompatibilityService };

@@ -9,7 +9,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Status positions | `GetBusServosStatus` | `POST /servos/status-reads` (Phase 4 step 2, read behind the flag), `servo.status` event not used |
 | Set servo ID | board communication, single status, `SetBusServoID` | `POST /servos/status-reads`, `POST /servos/id-changes` |
 | Servo count | `Get/SetServoCount` | **Deferred:** `/hardware/servo-configuration` is not in V0.1 |
-| Board transport | `Get/SetBoardCommunication` | `GET/PUT /hardware/board-channel` |
+| Board transport | `Get/SetBoardCommunication` | `GET/PUT /hardware/board-channel` (Phase 4 step 3, behind the flag; PUT with `If-Match`) |
 | Camera settings | camera config/status/preview RPC | `GET/PUT /camera/config`, camera events; **preview deferred** |
 | IMU calibration | IMU calibration RPC family | `POST /imu/calibration-jobs` and progress events; job query/capture/save **deferred** |
 | Action library | `RunAction*`, stop methods | `POST /actions/{actionName}/playbacks`, command events |
@@ -131,6 +131,76 @@ Hardware validation (2026-11-12): a temporary gateway discovered the real
 `RCSABOTPRO` at `192.168.0.205`; one V2 read of IDs 1-16 returned 16/16
 responding servos with measured position ticks and no timeout. The check was
 read-only: it did not move a servo, change an ID or alter torque.
+
+## Phase 4 step 3 status: Settings -> Board connection (frontend half)
+
+Still behind the same flag; **the default stays V1**. In mode `v1`, in any
+fallback, in demo mode, or for a robot ID V2 cannot address, the page sends the
+unchanged V1 `GetBoardCommunication` / `SetBoardCommunication` and no V2
+request. The backend half (`GET/PUT /robots/{robotId}/hardware/board-channel`,
+ETag over `{ saved, active, restart_required }`, 412 on a stale `If-Match`) is
+the existing V2 route; the Pi is unchanged.
+
+Migrated (only `app.js` `loadBoard` / `saveBoard`):
+
+- Client: `getBoardChannel(robotId)` returns a frozen
+  `{ data: { saved, active, restart_required }, etag }`; both channels must be
+  `usb|uart`, `restart_required` boolean and the `ETag` header a quoted entity
+  tag, otherwise `invalid_response`. `setBoardChannel(robotId, channel, { ifMatch })`
+  sends `PUT` with `{ "channel": "usb"|"uart" }` and `If-Match`; a bad channel
+  or ETag is refused before sending (status 0). Bearer mode: `Authorization`
+  only. Session mode: cookie plus `X-CSRF-Token` (one `GET /auth/session` first
+  when the client has no token; without one nothing is sent). The PUT is a
+  mutation: no automatic retry, a lost reply is outcome `unknown`.
+- Bridge: V2 `uart` is the Pi/panel `gpio`; `v2BoardChannelFromV1` /
+  `v1BoardChannelFromV2` map both directions and `v1BoardFromV2` builds the
+  existing panel data (`active` / `configured` / `restart_required`). V2 does
+  not report port, baud rate, device node or board check, so these are `null`
+  and the panel shows "Device node not reported" (layout unchanged; V1 data
+  renders exactly as before).
+- Page state: `state.board` keeps `source` (`v1`|`v2`), `etag` and `robotId`
+  of the read beside the displayed `data`; they are cleared with it (robot
+  change, program restart, a failed read, a stale or unconfirmed save).
+- Read (`readBoard`): one V2 GET; any failure (network, 5xx, missing route,
+  robot answer, unreadable body or missing ETag) is answered by exactly one V1
+  read, shown with `source: 'v1'` and no ETag. 401/403 also block V2 for later
+  requests, as for the other reads.
+- Save (`saveBoard`), still only after the existing confirmation popup, one
+  write per confirmation:
+  - V1 `SetBoardCommunication` only when the route is not `v2`, the shown data
+    came from V1, the robot ID is not addressable, or no V2 request could be
+    built (no CSRF token/session).
+  - Data from V2 but no ETag: nothing is sent; the user is asked to Refresh.
+  - Otherwise one V2 PUT with `If-Match` = the ETag of the shown read. After
+    it may have left the browser no V1 write follows, ever:
+    - 412 `precondition_failed`: certainly not saved; the panel drops the stale
+      data and asks the user to press Refresh.
+    - Timeout, network error, any 5xx, an unreadable 200, or outcome
+      `unknown`/`partial`: outcome unknown; the panel drops the data and tells
+      the user it may have been saved and was not sent again.
+    - Any other refusal (for example `motion_active`, 401/403): reported as not
+      saved with the gateway's reason.
+  - Success: the panel shows the mapped reply (restart notice and Restart
+    program button as before) and keeps the new ETag for the next save.
+- Set ID is unchanged: it still reads the board through V1
+  `GetBoardCommunication`, and is invalidated only after a confirmed save (V1
+  or V2), exactly as before.
+
+Not migrated (still V1): Set ID, servo count, servo setup, program restart and
+every other write.
+
+Tests: `frontend/test/v2-board-channel.test.mjs` (channel mapping both ways,
+panel rendering, V1 default, bearer vs. session CSRF, ETag/If-Match, stale
+412, uncertain writes including timeout, certain refusals, 401/403, safe read
+fallback, no duplicate or V1 writes after a PUT, page wiring and Set ID).
+
+Hardware validation (2026-11-12): a temporary V2 gateway discovered the real
+`RCSABOTPRO` at `192.168.0.205`. `GET /hardware/board-channel` reported
+`saved=uart`, `active=uart`, and `restart_required=false` with a quoted ETag.
+A conditional PUT wrote the same `uart` value back and returned 200 with the
+same state, so the robot's configured transport was not changed. A second PUT
+with a deliberately stale ETag returned 412 and did not write. No movement,
+program restart, or Pi reboot was requested.
 
 ## Per-page exit criteria
 

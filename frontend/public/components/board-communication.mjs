@@ -20,7 +20,7 @@ export function describeLink(link) {
 
 function linkRows(title, link) {
   return `<div class="board-link"><span class="eyebrow">${title}</span><strong>${esc(describeLink(link))}</strong>
-    <small>Device node ${link ? link.device_present ? 'present' : '<b>missing</b>' : '—'} · ${link?.connection_verified ? 'board answered' : 'not a board response check'}</small></div>`;
+    <small>Device node ${link ? link.device_present === null ? 'not reported' : link.device_present ? 'present' : '<b>missing</b>' : '—'} · ${link?.connection_verified ? 'board answered' : 'not a board response check'}</small></div>`;
 }
 
 export function boardPanel(state) {

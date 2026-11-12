@@ -84,7 +84,8 @@ const state = {
   // configured servo count read with GetServoCount.
   servoStatus: freshServoStatus(), servoSetup: freshSetup(), servoCount: null, servoCountEpoch: null,
   // Settings → Board connection (GetBoardCommunication) and Gamepad durations.
-  board: { data: null, error: '', draft: null, epoch: null }, joystickTiming: { data: null, error: '', drafts: {}, epoch: null, open: true },
+  // source ('v1'|'v2'), etag and robotId describe the read behind `data` (the V1 panel shape).
+  board: { data: null, source: null, etag: null, robotId: null, error: '', draft: null, epoch: null }, joystickTiming: { data: null, error: '', drafts: {}, epoch: null, open: true },
   // Settings → Camera (controls/camera-settings.mjs): saved config, live status, unsaved draft.
   camera: freshCamera(),
   // Control → Mode 2: Manual / Automatic ball selection draft (controls/ball-selection.mjs).
@@ -217,7 +218,7 @@ const modeController = createModeController({
   invalidateRecovery: () => recoveryMonitor.invalidate(),
   restarted: () => {
     if (state.demo) state.demoClient.restartProgram();
-    state.board = { ...state.board, data: null, epoch: null, error: 'The robot program is restarting. Press Refresh when it is ready.' };
+    state.board = { ...state.board, data: null, source: null, etag: null, robotId: null, epoch: null, error: 'The robot program is restarting. Press Refresh when it is ready.' };
     state.joystickTiming = { ...state.joystickTiming, data: null, epoch: null };
     servoSetup.invalidate('The robot program restarted. Press Get Status again.');
   }
@@ -558,8 +559,9 @@ const apiSession = createSessionController({
 });
 state.apiSession = apiSession.view();
 // Robot list (registry), the selected robot's presence (selector/Overview), the
-// Status → Positions servo read and the global Stop may use API V2; nothing else
-// does (Set ID, servo count, setup and every write stay V1).
+// Status → Positions servo read, Settings → Board connection and the global Stop
+// may use API V2; nothing else does (Set ID, servo count, setup and every other
+// write stay V1).
 const v2 = createV2Bridge({
   host: v2Host,
   v1ListRobots: async () => (await requestApi('/api/robots')).robots || [],
@@ -656,9 +658,29 @@ function saveBoard() {
     async () => {
       $('#editor-dialog').close();
       await runWrite('Save board connection', async () => {
-        const data = await command('SetBoardCommunication', [channel]);
+        // Phase 4 step 3: one write per confirmation. V2 PUT (If-Match = the ETag of
+        // the read on screen) only when that read came from V2; otherwise the
+        // unchanged V1 SetBoardCommunication. No V1 write after a V2 PUT was sent.
+        const board = state.board, robotId = state.robot?.id;
+        let saved;
+        try {
+          saved = state.demo ? { data: await command('SetBoardCommunication', [channel]), source: 'v1', etag: null }
+            : await v2.saveBoard({
+              robotId, channel, source: board.source,
+              etag: board.robotId === robotId ? board.etag : null,
+              v1Write: value => command('SetBoardCommunication', [value])
+            });
+        } catch (error) {
+          // Stale (412, certainly not saved) or unconfirmed: what is shown may no longer
+          // be the saved choice, so drop it; Refresh reads it again.
+          if (['V2_BOARD_STALE', 'V2_BOARD_OUTCOME_UNKNOWN', 'V2_BOARD_REFRESH'].includes(error.code)) {
+            state.board = { ...state.board, data: null, source: null, etag: null, robotId: null, draft: null, error: error.details.reason };
+          }
+          throw error;
+        }
+        const data = saved.data;
         if (!data?.active || !data?.configured) throw new Error('The robot did not confirm the saved connection. Press Refresh.');
-        state.board = { ...state.board, data, error: '', draft: null };
+        state.board = { ...state.board, data, source: saved.source, etag: saved.etag, robotId, error: '', draft: null };
         servoSetup.invalidate('The board connection setting changed. Press Get Status again.');
       }, { message: 'Board connection saved. Restart the robot program to use it.' });
     });
@@ -714,12 +736,17 @@ async function loadBoard() {
   const epoch = state.epoch;
   state.board = { ...state.board, epoch, loading: true };
   try {
-    const data = await command('GetBoardCommunication');
+    // Phase 4 step 3: V2 GET in mode 'v2' (one V1 fallback read), else V1. The
+    // source and ETag are kept beside the displayed data for the next save.
+    const robotId = state.robot?.id;
+    const read = state.demo ? { data: await command('GetBoardCommunication'), source: 'v1', etag: null }
+      : await v2.readBoard({ robotId, v1Read: () => command('GetBoardCommunication') });
     if (epoch !== state.epoch) return;
+    const data = read.data;
     if (!data?.active || !data?.configured) throw new Error('The robot returned an invalid board connection status.');
-    state.board = { ...state.board, data, error: '', draft: null };
+    state.board = { ...state.board, data, source: read.source, etag: read.etag, robotId, error: '', draft: null };
   } catch (error) {
-    if (epoch === state.epoch) state.board = { ...state.board, data: null, error: `Board connection could not be read: ${error.details?.reason || error.message}` };
+    if (epoch === state.epoch) state.board = { ...state.board, data: null, source: null, etag: null, robotId: null, error: `Board connection could not be read: ${error.details?.reason || error.message}` };
   } finally { if (epoch === state.epoch) state.board.loading = false; }
 }
 async function loadServoCount() {
@@ -925,7 +952,7 @@ async function toggleDemo() {
 function resetRobotPages() {
   servoPoller.reset(); servoSetup.reset();
   state.servoCount = null; state.servoCountEpoch = null;
-  state.board = { data: null, error: '', draft: null, epoch: null };
+  state.board = { data: null, source: null, etag: null, robotId: null, error: '', draft: null, epoch: null };
   state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
   state.camera = freshCamera();
   state.ballSelection = clearBallSelection(state.ballSelection); // keeps method/color, drops points

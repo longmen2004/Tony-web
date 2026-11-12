@@ -178,6 +178,28 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
         json(200, compatibility.listRobots());
         return true;
       }
+      const boardMatch = /^\/api\/v2\/robots\/([^/]+)\/hardware\/board-channel$/.exec(url.pathname);
+      if (boardMatch) {
+        let robotId;
+        try { robotId = decodeURIComponent(boardMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          const result = await compatibility.getBoardChannel(robotId);
+          json(200, { data: result.data }, { ETag: result.etag });
+          return true;
+        }
+        if (request.method !== 'PUT') {
+          response.setHeader('Allow', 'GET, HEAD, PUT');
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        const body = await readJson(request, config.maxBodyBytes);
+        if (Object.keys(body).length !== 1 || !Object.hasOwn(body, 'channel') || !['usb', 'uart'].includes(body.channel)) {
+          throw new AppError('INVALID_REQUEST', 'Body must be {"channel":"usb"} or {"channel":"uart"}');
+        }
+        const result = await compatibility.setBoardChannel(robotId, body.channel, request.headers['if-match']);
+        json(200, { data: result.data }, { ETag: result.etag });
+        return true;
+      }
       const servoStatusMatch = /^\/api\/v2\/robots\/([^/]+)\/servos\/status-reads$/.exec(url.pathname);
       if (servoStatusMatch) {
         if (request.method !== 'POST') {
