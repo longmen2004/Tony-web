@@ -168,13 +168,17 @@ rendered.
 - Native browser automation was unavailable in the validation environment.
   The UI/controller rendering and security properties are covered by the
   focused frontend tests.
-- Limited hardware validation was attempted, but `192.168.0.205` answered
-  neither the robot API on port 9030 nor SSH on port 22, and targeted discovery
-  returned no robot. No robot command was sent. This is recorded as an offline
-  hardware-validation condition, not an open Phase 3 implementation item.
+- The first LAN checks were blocked by the execution network sandbox (they had
+  no source address or interface); they did not show that the robot was offline.
+  Repeating the checks outside that sandbox confirmed SSH port 22 and robot API
+  port 9030 from the Wi-Fi interface.
+- Targeted discovery found the real `RCSABOTPRO` at `192.168.0.205`. The
+  reusable `backend/scripts/phase3-session-smoke.cjs` then validated a browser
+  session against the running gateway and robot: initial WebSocket snapshot,
+  reconnect snapshot, one idempotent global Stop with `finish_behavior=hold`
+  (`succeeded`), logout 204, socket close 1008, revoked-session 401, and V1
+  health 200.
 
-## Deferred hardware check
-
-When a robot is online, repeat discovery and verify the event snapshot/reconnect
-and one supervised global Stop. Login, reload recovery, logout and V1 fallback
-have already been validated against the running local gateway.
+Phase 3 therefore meets both its software and limited real-hardware acceptance
+checks. The temporary gateway used an in-memory database and localhost-only
+development cookie; its test credentials were not written to repository files.
