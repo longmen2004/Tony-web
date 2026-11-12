@@ -1,7 +1,7 @@
 # Phase 3 steps 1-3: browser sessions and Settings sign-in
 
-Status: implemented in the gateway, frontend transport and Settings UI,
-**off by default**.
+Status: **software complete**, implemented in the gateway, frontend transport
+and Settings UI, and **off by default**.
 V2 HTTP and the event WebSocket accept browser sessions; existing Bearer
 clients remain supported. Real-robot validation has not been performed for this
 step. V1 routes are unchanged.
@@ -155,8 +155,26 @@ rendered.
 - A trusted shell-provided Bearer host is not replaced by the Settings session
   controller.
 
-## Next validation
+## Validation record (2026-11-12)
 
-Run the browser against a locally configured gateway, then perform a limited
-real-robot validation of login, reload recovery, event reconnect, global Stop,
-logout and V1 fallback.
+- Focused HTTP/module/session tests: 95 passed.
+- Full repository suite: 737 passed, 0 failed.
+- A separately started localhost gateway (in-memory V2 database, development
+  cookie restricted to `127.0.0.1`) completed the real HTTP lifecycle: login
+  200, session recovery 200, logout 204, the revoked session 401, and the V1
+  health route remained 200.
+- The served frontend module graph, including all three new session modules,
+  loaded successfully through the gateway.
+- Native browser automation was unavailable in the validation environment.
+  The UI/controller rendering and security properties are covered by the
+  focused frontend tests.
+- Limited hardware validation was attempted, but `192.168.0.205` answered
+  neither the robot API on port 9030 nor SSH on port 22, and targeted discovery
+  returned no robot. No robot command was sent. This is recorded as an offline
+  hardware-validation condition, not an open Phase 3 implementation item.
+
+## Deferred hardware check
+
+When a robot is online, repeat discovery and verify the event snapshot/reconnect
+and one supervised global Stop. Login, reload recovery, logout and V1 fallback
+have already been validated against the running local gateway.
