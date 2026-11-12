@@ -1,0 +1,142 @@
+asyncapi: 3.0.0
+info:
+  title: RCSA Robot Event API
+  version: 0.1.0-draft
+  description: >-
+    Phase 0 draft. Events report authoritative Pi state after gateway fan-out.
+    A reconnect begins with a snapshot; clients apply only increasing per-robot
+    sequence numbers.
+servers:
+  gateway:
+    host: localhost
+    pathname: /api/v2/robots/{robotId}/events
+    protocol: wss
+    variables:
+      robotId: {description: Selected robot identity}
+    description: >-
+      Authenticate during the WebSocket handshake with either the Bearer header
+      (native clients) or one browser session cookie plus an exact allowed
+      Origin. The two mechanisms cannot be combined. Credentials and
+      subprotocols are never accepted in the URL. A client may send `since` as
+      a non-negative query parameter to request bounded replay.
+channels:
+  robotEvents:
+    address: /api/v2/robots/{robotId}/events
+    parameters:
+      robotId: {$ref: '#/components/parameters/robotId'}
+      since: {$ref: '#/components/parameters/since'}
+    messages:
+      snapshot: {$ref: '#/components/messages/Snapshot'}
+      commandChanged: {$ref: '#/components/messages/CommandChanged'}
+      motionChanged: {$ref: '#/components/messages/MotionChanged'}
+      modeChanged: {$ref: '#/components/messages/ModeChanged'}
+      recoveryChanged: {$ref: '#/components/messages/RecoveryChanged'}
+      servoStatus: {$ref: '#/components/messages/ServoStatus'}
+      imuCalibration: {$ref: '#/components/messages/ImuCalibration'}
+      cameraChanged: {$ref: '#/components/messages/CameraChanged'}
+      presenceChanged: {$ref: '#/components/messages/PresenceChanged'}
+operations:
+  receiveRobotEvents:
+    action: receive
+    channel: {$ref: '#/channels/robotEvents'}
+    messages:
+      - {$ref: '#/channels/robotEvents/messages/snapshot'}
+      - {$ref: '#/channels/robotEvents/messages/commandChanged'}
+      - {$ref: '#/channels/robotEvents/messages/motionChanged'}
+      - {$ref: '#/channels/robotEvents/messages/modeChanged'}
+      - {$ref: '#/channels/robotEvents/messages/recoveryChanged'}
+      - {$ref: '#/channels/robotEvents/messages/servoStatus'}
+      - {$ref: '#/channels/robotEvents/messages/imuCalibration'}
+      - {$ref: '#/channels/robotEvents/messages/cameraChanged'}
+      - {$ref: '#/channels/robotEvents/messages/presenceChanged'}
+    security:
+      - {$ref: '#/components/securitySchemes/bearerAuth'}
+      - {$ref: '#/components/securitySchemes/browserSession'}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Bearer authentication for native and automation clients.
+    browserSession:
+      type: httpApiKey
+      name: __Host-rcsa_v2_sid
+      in: cookie
+      description: >-
+        HttpOnly SameSite=Strict browser session cookie. Requires an exact
+        allowed Origin. Revocation or expiry closes the stream with code 1008.
+  parameters:
+    robotId: {description: Stable gateway robot identity}
+    since: {description: Last per-robot sequence fully applied by the client}
+  messages:
+    Snapshot:
+      name: robot.state.snapshot
+      payload: {$ref: '#/components/schemas/SnapshotEvent'}
+    CommandChanged:
+      name: command.status.changed
+      payload: {$ref: '#/components/schemas/Event'}
+    MotionChanged:
+      name: motion.phase.changed
+      payload: {$ref: '#/components/schemas/Event'}
+    ModeChanged:
+      name: mode.changed
+      payload: {$ref: '#/components/schemas/Event'}
+    RecoveryChanged:
+      name: recovery.phase.changed
+      payload: {$ref: '#/components/schemas/Event'}
+    ServoStatus:
+      name: servo.status
+      payload: {$ref: '#/components/schemas/Event'}
+    ImuCalibration:
+      name: imu.calibration.progress
+      payload: {$ref: '#/components/schemas/Event'}
+    CameraChanged:
+      name: camera.status.changed
+      payload: {$ref: '#/components/schemas/Event'}
+    PresenceChanged:
+      name: robot.presence.changed
+      summary: >-
+        Gateway discovery presence (online, offline, conflict) changed. Source is
+        the gateway's confirmed discovery repository, not Pi mode state.
+      payload: {$ref: '#/components/schemas/Event'}
+  schemas:
+    Event:
+      type: object
+      required: [specversion, id, type, source, time, robot_id, sequence, data]
+      properties:
+        specversion: {const: '1.0'}
+        id: {type: string, format: uuid}
+        type: {type: string}
+        source: {type: string, format: uri-reference}
+        time: {type: string, format: date-time}
+        robot_id: {type: string}
+        sequence: {type: integer, minimum: 1}
+        data: {type: object, additionalProperties: true}
+        replayed:
+          type: boolean
+          description: >-
+            Extension attribute. Present and true only on events re-delivered
+            from the bounded replay log after a resume snapshot.
+    SnapshotEvent:
+      allOf:
+        - {$ref: '#/components/schemas/Event'}
+        - type: object
+          properties:
+            type: {const: robot.state.snapshot}
+            data:
+              type: object
+              required: [latest_sequence, state]
+              properties:
+                latest_sequence: {type: integer, minimum: 0}
+                state: {type: object, additionalProperties: true}
+                resume:
+                  type: object
+                  properties:
+                    requested_after: {type: integer, minimum: 0}
+                    replay_available: {type: boolean}
+                    replay_from: {type: [integer, 'null'], minimum: 1}
+          description: >-
+            The snapshot event's sequence is the next envelope sequence and is
+            always greater than latest_sequence. If replay is unavailable, the
+            snapshot state is authoritative and the client discards older state.
+

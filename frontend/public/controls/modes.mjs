@@ -20,6 +20,18 @@ export const robotModes = [
   [18, 'AI weather', 'Run the robot weather function.']
 ].map(([id, name, description]) => ({ id, name, description }));
 
+// Modes the website offers. Mode 8 remains experimental because its Pi workflow
+// may not finish delivery and it has no fall recovery.
+export const ACTIVE_MODE_IDS = [1, 2, 3, 4, 5, 6, 7, 8];
+export const modeGroups = [
+  { label: 'Manual', ids: [1] },
+  { label: 'Pick target', ids: [2, 4, 5] },
+  { label: 'Camera guide', ids: [3, 6, 7] },
+  { label: 'Experimental', ids: [8] }
+];
+export const modeIcons = { 1: 'gamepad', 2: 'ball', 3: 'hand', 4: 'route', 5: 'palette', 6: 'face', 7: 'qr', 8: 'servo' };
+export const activeModes = robotModes.filter(mode => ACTIVE_MODE_IDS.includes(mode.id));
+
 export function selectedMode(state) { return robotModes.find(mode => mode.id === state.robotMode) || robotModes[0]; }
 // Manual PC inputs are live: Control page, mode 1, PC tab, started, and NOT paused by
 // a fall recovery (controls/recovery-monitor.mjs sets state.recoveryLock).

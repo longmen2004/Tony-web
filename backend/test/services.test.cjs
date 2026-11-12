@@ -55,6 +55,30 @@ test("overlapping discovery calls share one scan and failures can recover", asyn
   assert.equal(recovering.getState().lastError, null);
 });
 
+test("broadcast and targeted discovery never share results; identical targets still deduplicate", async () => {
+  const repository = createRobotRepository();
+  const finishes = new Map();
+  const scans = [];
+  const service = createRobotService({ repository, discover: scan => {
+    const key = scan.address || 'broadcast';
+    scans.push(key);
+    return new Promise(resolve => finishes.set(key, resolve));
+  } });
+  const broadcast = service.discoverAndSaveRobots();
+  const target = service.discoverAndSaveRobots({ address: '192.168.0.205' });
+  const duplicateTarget = service.discoverAndSaveRobots({ address: '192.168.0.205' });
+  await Promise.resolve();
+  assert.notEqual(broadcast, target);
+  assert.equal(target, duplicateTarget);
+  assert.deepEqual(scans.sort(), ['192.168.0.205', 'broadcast']);
+  assert.deepEqual(service.getState().activeScans.sort(), ['address:192.168.0.205', 'broadcast']);
+  finishes.get('broadcast')([]);
+  finishes.get('192.168.0.205')([robot]);
+  await Promise.all([broadcast, target]);
+  assert.equal(service.getState().scanning, false);
+  assert.deepEqual(service.getState().activeScans, []);
+});
+
 test("validation, stale identities and unsupported hardware prevent command forwarding", async () => {
   let time = 0;
   const repository = createRobotRepository({ now: () => time, ttlMs: 1000 });

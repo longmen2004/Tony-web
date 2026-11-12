@@ -1,0 +1,396 @@
+// V1/V2 bridge for the page (Phase 2, steps 4-6). Contract:
+// contracts/phase2-frontend.md.
+//
+// The page asks this bridge for exactly two things that may use V2:
+//   listRobots()  - robot list and presence (safe read; falls back to V1)
+//   stop(...)     - the global safety Stop as V2 `hold` (never falls back once sent)
+// plus selectRobot(id), which polls GET /state and reads capabilities once for
+// the status line. Everything else on the page stays on V1 and never sees V2.
+//
+// Routing:
+// - flag 'v1' (default): every call goes straight to V1, no V2 request is sent,
+//   status().visible is false (the feature is dark).
+// - flag 'v2' without a host credential provider, after a 401/403, or when the
+//   client cannot be built: "v1_fallback" with a clear reason. Reads and Stop
+//   keep working through V1.
+// - flag 'v2' with a provider (bearer mode, tests / non-browser hosts): V2.
+//   The browser event stream is unavailable in this mode (event-transport.mjs),
+//   so state and command status are polled.
+// - flag 'v2' with auth 'session' (Phase 3 step 2): V2 over the gateway's
+//   HttpOnly session cookie, never a Bearer header. The selected robot's state
+//   comes from the same-origin WebSocket event stream when available, with
+//   HTTP polling as the fallback. The session's CSRF token is fetched for Stop.
+//   A refused session (401/403, or the stream closed 1008) switches to V1.
+//
+// Stop is still reconciled by GET /commands/{id} polling in both modes; the
+// event stream only feeds the status store and never triggers a write.
+//
+// Stop rules (contracts/safety-invariants.md, problem-types.md):
+// - One fresh Idempotency-Key per user action (per stop() call). Never reused
+//   across presses, never retried automatically.
+// - finish_behavior is always `hold`. stand_slow/Reset is not migrated.
+// - Before anything is sent (no credential, robot ID V2 cannot address) the
+//   bridge answers { handled: false } and the caller sends the ordinary V1
+//   Stop - that is the first and only Stop of the action.
+// - Once the POST may have left the browser the action belongs to V2: a
+//   failure is reported (failed / outcome_unknown) and nothing else is sent,
+//   neither a V2 repeat nor a V1 "second" Stop. The user decides.
+// - After 202 the command is reconciled by GET /commands/{id} polling until it
+//   is terminal. If confirmation cannot be obtained in time the attempt is
+//   shown as outcome_unknown; still nothing is resent.
+//
+// The credential is requested from the host provider for each request by the
+// HTTP client and never passes through, or is kept by, this module.
+import { createV2Client, ROBOT_ID_PATTERN, OUTCOMES } from './http-client.mjs';
+import { browserEventStreamSupport, createPollingTransport, createSessionEventTransport, connectTransportToStore } from './event-transport.mjs';
+import { createRobotStore } from './robot-store.mjs';
+
+export const STOP_PHASES = Object.freeze(['sending', 'accepted', 'running', 'succeeded', 'failed', 'cancelled', 'rejected', 'outcome_unknown']);
+const TERMINAL = ['succeeded', 'failed', 'cancelled', 'rejected', 'outcome_unknown'];
+const RANK = { sending: 0, accepted: 1, queued: 1, running: 2 };
+const V1_STATUS = { online: 'online', offline: 'stale', stale: 'stale', conflict: 'conflict' };
+
+const safeCode = value => typeof value === 'string' && /^[a-z0-9_]{1,64}$/.test(value) ? value : 'error';
+const safeText = (value, max = 200) => typeof value === 'string' ? value.slice(0, max) : null;
+
+// V2 robot summary -> the V1 shape the page already renders. Unknown fields
+// are dropped; nothing from the V2 response is copied wholesale.
+export function v1RobotFromV2(robot) {
+  if (!robot || typeof robot !== 'object' || typeof robot.id !== 'string' || !ROBOT_ID_PATTERN.test(robot.id)) return null;
+  const status = V1_STATUS[robot.status] || 'stale';
+  const ip = typeof robot.ip === 'string' && robot.ip.length <= 64 ? robot.ip : null;
+  return {
+    id: robot.id,
+    model: safeText(robot.model) || 'Robot',
+    version: safeText(robot.version) || '',
+    ip: status === 'conflict' ? null : ip,
+    ips: ip && status === 'online' ? [ip] : [],
+    online: status === 'online',
+    status,
+    conflictIds: [],
+    lastSeen: safeText(robot.last_seen, 64),
+    apiHealth: null
+  };
+}
+
+export function createV2Bridge({
+  host,
+  v1ListRobots,
+  fetch,
+  origin,
+  randomUUID = () => globalThis.crypto.randomUUID(),
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+  now = Date.now,
+  eventSupport = browserEventStreamSupport,
+  createClient = createV2Client,
+  // Session-mode event stream; undefined values use the browser defaults.
+  WebSocketImpl,
+  pageOrigin,
+  random,
+  reconnectBaseMs,
+  reconnectMaxMs,
+  statePollMs = 10000,
+  commandPollMs = 1000,
+  commandPollBudgetMs = 150000,
+  onChange = () => {}
+} = {}) {
+  if (!host || typeof host.get !== 'function') throw new TypeError('A V2 host is required');
+  if (typeof v1ListRobots !== 'function') throw new TypeError('v1ListRobots must be a function');
+
+  let client = null;
+  let clientFailed = false;
+  let blocked = null;          // 'unauthorized' until the host configuration changes
+  let readSource = null;       // 'v1' | 'v2' for the last robot-list read
+  let readFallback = null;     // code of the last V2 read failure that fell back to V1
+  let selected = null;         // { robotId, store, transport, unsubscribe }
+  let selectedId = null;
+  let lastStop = null;         // internal attempt record (includes the key; never exposed)
+  let stopSeq = 0;
+  let disposed = false;
+
+  const sessionMode = () => host.get().auth === 'session';
+
+  function getClient() {
+    if (client || clientFailed) return client;
+    try {
+      // Exactly one credential mechanism per client: the session cookie or the
+      // bearer provider, never both.
+      client = createClient({
+        ...(sessionMode()
+          ? { session: true }
+          // Read the provider at request time, so reset/reconfigure applies at once.
+          : { getCredential: () => { const provider = host.get().credentialProvider; return typeof provider === 'function' ? provider() : null; } }),
+        ...(fetch ? { fetch } : {}),
+        ...(origin ? { origin } : {}),
+        randomUUID
+      });
+    } catch { clientFailed = true; client = null; }
+    return client;
+  }
+
+  function streamSupport() {
+    return eventSupport({ auth: host.get().auth, origin, pageOrigin, WebSocketImpl });
+  }
+
+  function route() {
+    const config = host.get();
+    if (config.flag !== 'v2') return { mode: 'v1', reason: 'flag_off' };
+    if (config.auth !== 'session' && typeof config.credentialProvider !== 'function') return { mode: 'v1_fallback', reason: 'credential_unavailable' };
+    if (blocked) return { mode: 'v1_fallback', reason: blocked };
+    if (!getClient()) return { mode: 'v1_fallback', reason: 'client_unavailable' };
+    return { mode: 'v2', reason: null };
+  }
+
+  function stopView() {
+    if (!lastStop) return null;
+    const { phase, commandId, outcome, reason, title, robotId } = lastStop;
+    return Object.freeze({ phase, commandId, outcome, reason, title, robotId });
+  }
+
+  function status() {
+    const config = host.get();
+    const { mode, reason } = route();
+    const support = streamSupport();
+    const robotState = selected?.store.getState() || null;
+    return Object.freeze({
+      flag: config.flag,
+      visible: config.flag === 'v2',
+      auth: config.flag === 'v2' ? config.auth : null,
+      mode,
+      reason,
+      realtime: mode === 'v2' && selected?.transport?.realtime === true,
+      // An available stream has no reason (safeCode(null) would report 'error').
+      eventStream: Object.freeze({ available: support?.available === true, reason: support?.available === true ? null : safeCode(support?.reason) }),
+      reads: Object.freeze({ source: readSource, fallback: readFallback }),
+      connection: robotState && mode === 'v2' ? robotState.connection.status : null,
+      apiVersion: robotState?.capabilities ? safeText(robotState.capabilities.api_version, 40) : null,
+      stop: stopView()
+    });
+  }
+
+  function emit() {
+    if (disposed) return;
+    try { onChange(status()); } catch (error) { queueMicrotask(() => { throw error; }); }
+  }
+
+  function noteAuthFailure(error) {
+    if (error?.status === 401 || error?.status === 403) {
+      blocked = 'unauthorized';
+      teardownSelection();
+      return true;
+    }
+    return false;
+  }
+
+  // ---------- Reads ----------
+
+  async function listRobots() {
+    const { mode } = route();
+    if (mode !== 'v2') {
+      const robots = await v1ListRobots();
+      readSource = 'v1';
+      if (mode === 'v1') readFallback = null;
+      return { robots, source: 'v1' };
+    }
+    try {
+      const list = await client.listRobots();
+      readSource = 'v2'; readFallback = null;
+      emit();
+      return { robots: list.map(v1RobotFromV2).filter(Boolean), source: 'v2' };
+    } catch (error) {
+      // A read has no side effect, so V1 may answer instead.
+      noteAuthFailure(error);
+      readFallback = safeCode(error?.code);
+      const robots = await v1ListRobots();
+      readSource = 'v1';
+      emit();
+      return { robots, source: 'v1', fallback: readFallback };
+    }
+  }
+
+  function teardownSelection() {
+    if (!selected) return;
+    selected.unsubscribe();
+    selected.transport?.stop();
+    selected = null;
+  }
+
+  function startSelection() {
+    teardownSelection();
+    if (disposed || !selectedId || route().mode !== 'v2') return;
+    const robotId = selectedId;
+    if (!ROBOT_ID_PATTERN.test(robotId)) return;
+    const store = createRobotStore({ robotId });
+    // The WebSocket is used only in session mode on the page's own origin.
+    const transport = streamSupport().available
+      ? createSessionEventTransport({
+        client, robotId, intervalMs: statePollMs, setTimer, clearTimer,
+        ...(origin ? { origin } : {}),
+        ...(WebSocketImpl ? { WebSocketImpl } : {}),
+        ...(random ? { random } : {}),
+        ...(reconnectBaseMs ? { reconnectBaseMs } : {}),
+        ...(reconnectMaxMs ? { reconnectMaxMs } : {})
+      })
+      : createPollingTransport({ client, robotId, intervalMs: statePollMs, setTimer, clearTimer });
+    const offStore = store.subscribe(() => emit());
+    const offFeed = connectTransportToStore(transport, store, robotId);
+    const offStatus = transport.subscribe(message => {
+      if (message.type === 'status' && message.status === 'unauthorized') {
+        blocked = 'unauthorized';
+        queueMicrotask(() => { teardownSelection(); emit(); });
+      }
+    });
+    selected = { robotId, store, transport, unsubscribe: () => { offStore(); offFeed(); offStatus(); } };
+    transport.start();
+    const current = selected;
+    // Session mode: learn the CSRF token now so a later Stop needs no extra
+    // round trip. A read only; a refused session switches the page to V1.
+    if (typeof client.loadSession === 'function') {
+      client.loadSession().catch(error => { if (selected === current && noteAuthFailure(error)) emit(); });
+    }
+    client.getCapabilities(robotId).then(capabilities => {
+      if (selected === current) store.dispatch({ type: 'capabilities/received', robotId, capabilities });
+    }, error => { if (noteAuthFailure(error)) emit(); });
+  }
+
+  // Polls GET /state for the robot shown by the page (null: nothing selected or
+  // demo). Mode state from V2 is stored as reported ("unknown") and is never
+  // copied into the page's own mode/ownership fields.
+  function selectRobot(robotId) {
+    selectedId = typeof robotId === 'string' ? robotId : null;
+    startSelection();
+    emit();
+  }
+
+  // ---------- Stop ----------
+
+  function applyCommand(attempt, command) {
+    if (!command || command.id !== attempt.commandId) return;
+    const next = command.state === 'queued' ? 'accepted' : command.state;
+    if (!STOP_PHASES.includes(next) || TERMINAL.includes(attempt.phase)) return;
+    if (!TERMINAL.includes(next) && RANK[next] <= RANK[attempt.phase]) return;
+    attempt.phase = next;
+    attempt.outcome = OUTCOMES.includes(command.outcome) ? command.outcome : null;
+    if (command.problem && typeof command.problem === 'object') {
+      attempt.reason = safeCode(command.problem.code);
+      attempt.title = safeText(command.problem.title);
+    }
+    if (selected && selected.robotId === attempt.robotId) {
+      selected.store.dispatch({ type: 'command/received', robotId: attempt.robotId, command });
+    }
+  }
+
+  function unconfirmed(attempt, reason) {
+    attempt.phase = 'outcome_unknown';
+    attempt.outcome = 'unknown';
+    attempt.reason = reason;
+    attempt.title = 'The Stop was accepted but its result could not be confirmed. Check the robot; it was not sent again.';
+  }
+
+  function reconcile(attempt) {
+    const deadline = now() + commandPollBudgetMs;
+    let failures = 0;
+    const controller = new AbortController();
+    attempt.cancel = () => { controller.abort(); if (attempt.timer !== null) { clearTimer(attempt.timer); attempt.timer = null; } };
+    const schedule = delay => { attempt.timer = setTimer(() => { attempt.timer = null; tick(); }, delay); };
+    async function tick() {
+      if (disposed || attempt !== lastStop || controller.signal.aborted || TERMINAL.includes(attempt.phase)) return;
+      if (now() >= deadline) { unconfirmed(attempt, 'reconcile_timeout'); emit(); return; }
+      // A host change to V1 (or a refused credential) ends reconciliation.
+      const current = route().mode === 'v2' ? getClient() : null;
+      if (!current) { unconfirmed(attempt, 'v2_unavailable'); emit(); return; }
+      try {
+        const command = await current.getCommand(attempt.robotId, attempt.commandId, { signal: controller.signal });
+        if (attempt !== lastStop || controller.signal.aborted) return;
+        failures = 0;
+        applyCommand(attempt, command);
+      } catch (error) {
+        if (attempt !== lastStop || controller.signal.aborted) return;
+        if (noteAuthFailure(error)) { unconfirmed(attempt, 'unauthorized'); emit(); return; }
+        if (error?.status === 404) { unconfirmed(attempt, 'command_not_found'); emit(); return; }
+        // Reading the status again is safe; the Stop itself is never resent.
+        failures++;
+      }
+      emit();
+      if (TERMINAL.includes(attempt.phase)) return;
+      schedule(failures ? Math.min(10000, commandPollMs * 2 ** Math.min(failures, 4)) : commandPollMs);
+    }
+    schedule(commandPollMs);
+  }
+
+  function stopFailure(attempt, message) {
+    return Object.assign(new Error(message), {
+      code: attempt.phase === 'outcome_unknown' ? 'V2_STOP_OUTCOME_UNKNOWN' : 'V2_STOP_FAILED',
+      details: { reason: message, outcomeUnknown: attempt.phase === 'outcome_unknown' }
+    });
+  }
+
+  // Returns { handled: false, reason } when V2 is not used for this press (the
+  // caller then sends the V1 Stop). Otherwise resolves once V2 admitted the
+  // Stop (202), or throws after a failure. A thrown error means: do not send
+  // anything else for this press.
+  async function stop({ robotId, eligible = true, ineligibleReason = null } = {}) {
+    const { mode, reason } = route();
+    if (disposed || mode !== 'v2') return { handled: false, reason: disposed ? 'disposed' : reason };
+    if (!eligible) return { handled: false, reason: safeCode(ineligibleReason || 'not_eligible') };
+    if (typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return { handled: false, reason: 'robot_id_not_addressable' };
+
+    lastStop?.cancel?.();
+    const attempt = {
+      id: ++stopSeq, robotId, idempotencyKey: randomUUID(), phase: 'sending',
+      commandId: null, outcome: null, reason: null, title: null, timer: null, cancel: null
+    };
+    lastStop = attempt;
+    emit();
+    let admitted;
+    try {
+      admitted = await client.stop(robotId, { finishBehavior: 'hold', idempotencyKey: attempt.idempotencyKey });
+    } catch (error) {
+      // Thrown before the request was built: nothing left the browser.
+      if (error?.status === 0 && error?.code === 'credential_unavailable') {
+        if (lastStop === attempt) lastStop = null;
+        emit();
+        return { handled: false, reason: 'credential_unavailable' };
+      }
+      noteAuthFailure(error);
+      const unknown = error?.outcome === 'unknown' || error?.outcome === 'partial';
+      attempt.phase = unknown ? 'outcome_unknown' : 'failed';
+      attempt.outcome = unknown ? 'unknown' : (error?.outcome === 'rejected' ? 'rejected' : 'not_executed');
+      attempt.reason = safeCode(error?.code);
+      attempt.title = safeText(error?.message);
+      emit();
+      throw stopFailure(attempt, unknown
+        ? 'API V2 did not confirm the Stop. It may have reached the robot. Check the robot; the Stop was not sent again.'
+        : `API V2 did not execute the Stop (${attempt.reason}). Press Stop again.`);
+    }
+    attempt.commandId = admitted.commandId;
+    applyCommand(attempt, admitted.command);
+    if (attempt.phase === 'sending') attempt.phase = 'accepted';
+    emit();
+    if (!TERMINAL.includes(attempt.phase)) reconcile(attempt);
+    return { handled: true, phase: attempt.phase, commandId: attempt.commandId };
+  }
+
+  const offHost = host.subscribe?.(() => {
+    // New host configuration: forget earlier refusals and reconnect.
+    blocked = null; client = null; clientFailed = false;
+    readFallback = null;
+    if (host.get().flag !== 'v2') { lastStop?.cancel?.(); lastStop = null; readSource = null; }
+    startSelection();
+    emit();
+  });
+
+  return Object.freeze({
+    status,
+    listRobots,
+    selectRobot,
+    stop,
+    dispose() {
+      disposed = true;
+      lastStop?.cancel?.();
+      teardownSelection();
+      offHost?.();
+    }
+  });
+}

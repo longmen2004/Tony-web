@@ -512,11 +512,11 @@ test('Actions & dance has a Library tab and an addressable Pose Designer tab', (
   const base = { demo: false, robot: null, hardware: null, catalog, positions: [], records: [], logs: [], actionFilter: 'All', actionSearch: '', repeats: 1 };
   const library = renderers.actions(base);
   assert.match(library, /data-actions-tab="library" class="selected"/);
-  assert.match(library, /Every move/);
+  assert.match(library, /Run a move with one click/);
   const designer = renderers.actions({ ...base, actionsTab: 'pose-designer' });
   assert.match(designer, /data-actions-tab="pose-designer" class="selected"/);
   assert.match(text(designer), /Pose Designer is not available Connect a robot first/);
-  assert.doesNotMatch(designer, /Every move/);
+  assert.doesNotMatch(designer, /Run a move with one click/);
 });
 
 test('ready page: toolbar, joint selector, joint table and timeline; names are escaped', async () => {
@@ -536,4 +536,15 @@ test('ready page: toolbar, joint selector, joint table and timeline; names are e
   assert.doesNotMatch(html, /data-op="pose-stop"[^>]*disabled/, 'Stop available');
   assert.doesNotMatch(html, /style="/, 'no inline styles (CSP)');
   assert.match(html, /duration_ms is the transition time into each frame/);
+});
+
+test('timeline strip: one block per frame, width class from duration, selection marked', async () => {
+  const h = await readyHarness();
+  h.state.poseDesigner.project.frames = [{ duration_ms: 500, servos: { 1: 500 } }, { duration_ms: 3000, servos: { 1: 600 } }, { duration_ms: 100, servos: { 1: 400 } }];
+  h.state.poseDesigner.selectedFrame = 1;
+  const html = poseDesignerPanel(h.state);
+  assert.match(html, /class="pose-strip-frame span-2" data-op="pose-frame-select" data-index="0"/);
+  assert.match(html, /class="pose-strip-frame span-12 selected" data-op="pose-frame-select" data-index="1" aria-pressed="true"/);
+  assert.match(html, /class="pose-strip-frame span-1" data-op="pose-frame-select" data-index="2"/);
+  assert.match(html, /3 frame\(s\) · 3\.6 s/);
 });

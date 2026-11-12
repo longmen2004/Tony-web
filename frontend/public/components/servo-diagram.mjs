@@ -43,6 +43,11 @@ export function jointPoint(id) {
 const pad = id => String(id).padStart(2, '0');
 const n = value => value.toFixed(1);
 const valueText = item => (item.state === 'ok' ? String(item.position) : '—');
+// A thin 0–1000 position bar for the ID list (SVG, because the page's CSP blocks inline styles).
+const positionBar = item => {
+  const width = item.state === 'ok' && Number.isFinite(item.position) ? Math.max(0, Math.min(100, item.position / 10)) : 0;
+  return `<svg class="servo-list-bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="4" rx="2"/><rect class="fill" width="${width.toFixed(1)}" height="4" rx="2"/></svg>`;
+};
 
 function card(state, id, side, index, configured) {
   const item = idView(state.servoStatus, id, configured.has(id));
@@ -100,6 +105,6 @@ export function servoList(state) {
   if (!ids.length) return '<p class="mode-hint">No configured servo IDs yet.</p>';
   return `<ol class="servo-list">${ids.map(id => {
     const item = idView(view, id, true);
-    return `<li class="state-${esc(item.state)}"><span class="servo-list-id">ID ${pad(id)}</span><strong>${esc(valueText(item))}</strong><small>${esc(ID_STATES[item.state] || item.state)}${item.error && item.state !== 'ok' ? `: ${esc(item.error)}` : ''}</small></li>`;
+    return `<li class="state-${esc(item.state)}"><span class="servo-list-id">ID ${pad(id)}</span><strong>${esc(valueText(item))}</strong>${positionBar(item)}<small>${esc(ID_STATES[item.state] || item.state)}${item.error && item.state !== 'ok' ? `: ${esc(item.error)}` : ''}</small></li>`;
   }).join('')}</ol>`;
 }

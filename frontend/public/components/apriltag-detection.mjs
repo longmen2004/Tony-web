@@ -62,28 +62,41 @@ function actionCards() {
 export function aprilTagGuide(state) {
   const running = !!state.controlRunning, busy = !!state.busy, connected = ready(state);
   const status = tagStatus(state);
-  return `<section class="mode-settings tag-guide" aria-labelledby="tag-title"><h3 id="tag-title">AprilTag detection</h3>
-    <p class="tag-intro"><strong>Camera-driven mode.</strong> The robot looks for AprilTag markers. On the live camera it outlines each tag and writes its ID and family. Tags with ID 1, 2 or 3 make the robot do an action.</p>
-    ${recoveryNotice(state)}
-    <p id="tag-status" class="tag-status ${status.tone}" role="status" aria-live="polite">${esc(status.text)}</p>
-    <div class="mode-button-row tag-actions">
-      <button class="button primary" data-op="mode-start" ${!connected || busy || running ? 'disabled' : ''}>${icon('play')} ${running ? 'AprilTag mode started' : 'Start AprilTag Mode'}</button>
-      <button class="mode-stop" data-op="mode-stop" ${!connected ? 'disabled' : ''}>■ Stop Task</button>
+  // Redesign 2026-11 (slide M7): D1 how to use it · D2 tag → action · D3 safety, then the guide.
+  return `<section class="mode-settings tag-guide" aria-labelledby="tag-title"><h3 id="tag-title" class="sr-only">AprilTag detection</h3>
+    <div class="m2-cards">
+      <section class="m2-card" aria-label="How to use it"><h4 class="m2-card-title"><span class="m2-code">D1</span>How to use it</h4>
+        ${recoveryNotice(state)}
+        <p id="tag-status" class="tag-status ${status.tone}" role="status" aria-live="polite">${esc(status.text)}</p>
+        <div class="mode-button-row tag-actions">
+          <button class="button primary" data-op="mode-start" ${!connected || busy || running ? 'disabled' : ''}>${icon('play')} ${running ? 'AprilTag mode started' : 'Start AprilTag Mode'}</button>
+          <button class="mode-stop" data-op="mode-stop" ${!connected ? 'disabled' : ''}>■ Stop Task</button>
+        </div>
+        <div class="tag-block"><h4 class="sr-only">How to use it</h4><ol class="tag-steps m-steps">
+          <li>Stand the robot on a flat floor with clear space around it.</li>
+          <li>Press <strong>Start AprilTag Mode</strong>. The robot centres its head.</li>
+          <li>Hold <strong>one</strong> printed tag flat and still in front of the camera, in even light. Keep the whole tag, including its white border, inside the picture.</li>
+          <li>Check the live camera: a box with the tag ID appears when the robot sees the tag.</li>
+          <li>After the robot moves, take the tag away. Show it again only if you want the action again.</li>
+          <li>Press <strong>■ Stop Task</strong> to end Mode 7. The robot stops and stands (stand_slow).</li>
+        </ol></div>
+      </section>
+      <section class="m2-card" aria-label="Tag to action"><h4 class="m2-card-title"><span class="m2-code">D2</span>Tag → action</h4>
+        <div class="tag-block"><h4 class="sr-only">What each tag does</h4>${actionCards()}</div>
+        <p class="mode-hint">Fixed by the robot program · read-only.</p>
+      </section>
+      <section class="m2-card m2-safety" aria-label="Safety and tips"><h4 class="m2-card-title"><span class="m2-code">D3</span>Safety &amp; tips</h4>
+        <p class="tag-warning" role="note"><strong>The robot moves by itself in this mode.</strong> A supported tag starts an action without asking, and a tag left in view can make the robot <strong>repeat</strong> the action. Show only one tag at a time: only the first tag found is used. Keep hands and objects clear and keep <strong>■ Stop Task</strong> within reach; Stop Task is a software stop, not an instant emergency stop.</p>
+        <p class="m2-fall">The robot does not send tag results to this page. The box and labels on the camera come from the robot program.</p>
+      </section>
     </div>
-    <div class="tag-block"><h4>What each tag does</h4>${actionCards()}</div>
-    <div class="tag-block"><h4>How to use it</h4><ol class="tag-steps">
-      <li>Stand the robot on a flat floor with clear space around it.</li>
-      <li>Press <strong>Start AprilTag Mode</strong>. The robot centres its head.</li>
-      <li>Hold <strong>one</strong> printed tag flat and still in front of the camera, in even light. Keep the whole tag, including its white border, inside the picture.</li>
-      <li>Check the live camera: a box with the tag ID appears when the robot sees the tag.</li>
-      <li>After the robot moves, take the tag away. Show it again only if you want the action again.</li>
-      <li>Press <strong>■ Stop Task</strong> to end Mode 7. The robot stops and stands (stand_slow).</li>
-    </ol></div>
-    <p class="tag-warning" role="note"><strong>The robot moves by itself in this mode.</strong> A supported tag starts an action without asking, and a tag left in view can make the robot <strong>repeat</strong> the action. Show only one tag at a time: only the first tag found is used. Keep hands and objects clear and keep <strong>■ Stop Task</strong> within reach; Stop Task is a software stop, not an instant emergency stop.</p>
-    <ul class="tag-limits">
-      <li>The robot does not send tag results (ID, family, position, angle or whether a tag is seen) to this page. The box and labels on the camera picture come from the robot program.</li>
-      <li>Mode 7 has no settings on this page: the robot offers no AprilTag setting through its API, and the tag actions cannot be changed here.</li>
-      <li>Selecting another mode, Stop Task, Reboot system or a disconnect ends Mode 7. Press Start again to run it.</li>
-    </ul>
+    <div class="m2-guide">
+      <p class="tag-intro"><strong>Camera-driven mode.</strong> The robot looks for AprilTag markers. On the live camera it outlines each tag and writes its ID and family. Tags with ID 1, 2 or 3 make the robot do an action.</p>
+      <ul class="tag-limits">
+        <li>The robot does not send tag results (ID, family, position, angle or whether a tag is seen) to this page. The box and labels on the camera picture come from the robot program.</li>
+        <li>Mode 7 has no settings on this page: the robot offers no AprilTag setting through its API, and the tag actions cannot be changed here.</li>
+        <li>Selecting another mode, Stop Task, Reboot system or a disconnect ends Mode 7. Press Start again to run it.</li>
+      </ul>
+    </div>
   </section>`;
 }

@@ -2,6 +2,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const commands = require("../domain/commands/index.cjs");
 const { AppError } = require("../domain/errors.cjs");
+const { createV2Routes } = require('./v2Routes.cjs');
 
 function readJson(request, limit, optional = false) {
   return new Promise((resolve, reject) => {
@@ -33,8 +34,9 @@ function readJson(request, limit, optional = false) {
   });
 }
 
-function createRoutes({ config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, ballCandidates, publicDirectory }) {
+function createRoutes({ config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, ballCandidates, v2Compatibility, v2CommandStore, v2BrowserSessions = null, publicDirectory }) {
   const startedAt = Date.now();
+  const handleV2 = createV2Routes({ config, repository, compatibility: v2Compatibility, commandStore: v2CommandStore, controlService, readJson, browserSessions: v2BrowserSessions });
   const assets = {
     "/": ["index.html", "text/html; charset=utf-8"],
     "/index.html": ["index.html", "text/html; charset=utf-8"],
@@ -47,6 +49,8 @@ function createRoutes({ config, repository, robotService, commandService, manual
     "/vision": ["index.html", "text/html; charset=utf-8"],
     "/settings": ["index.html", "text/html; charset=utf-8"],
     "/settings/imu-calibration": ["index.html", "text/html; charset=utf-8"],
+    "/settings/board-connection": ["index.html", "text/html; charset=utf-8"],
+    "/settings/camera": ["index.html", "text/html; charset=utf-8"],
     "/status": ["index.html", "text/html; charset=utf-8"],
     "/status/set-id": ["index.html", "text/html; charset=utf-8"],
     "/status/servo-count": ["index.html", "text/html; charset=utf-8"],
@@ -62,6 +66,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     "/control.css": ["control.css", "text/css; charset=utf-8"],
     "/status.css": ["status.css", "text/css; charset=utf-8"],
     "/pose-designer.css": ["pose-designer.css", "text/css; charset=utf-8"],
+    "/studio.css": ["studio.css", "text/css; charset=utf-8"],
     "/mark.svg": ["mark.svg", "image/svg+xml"],
     "/robot-studio.svg": ["robot-studio.svg", "image/svg+xml"],
     "/robot.svg": ["robot.svg", "image/svg+xml"],
@@ -87,6 +92,8 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs',
     // Settings → Camera source (USB / CSI) and preview close.
     'components/camera-settings.mjs', 'controls/camera-settings.mjs',
+    // Actions → Sequence (redesign 2026-11).
+    'controls/sequence.mjs', 'components/sequence-panel.mjs',
     // Control → Mode 2 Manual / Automatic ball selection.
     'controls/ball-selection.mjs',
     // Control → Mode 3 Gesture control guide.
@@ -100,7 +107,10 @@ function createRoutes({ config, repository, robotService, commandService, manual
     // Control → Mode 8 Autonomous Transport panel.
     'components/transport.mjs',
     // Actions & dance → Pose Designer (shared joint names come from the Status mapping).
-    'shared/servo-joints.mjs', 'controls/pose-designer.mjs', 'components/pose-designer.mjs'
+    'shared/servo-joints.mjs', 'controls/pose-designer.mjs', 'components/pose-designer.mjs',
+    // API V2 browser client (robot list, Stop (hold)) and its sidebar status line.
+    'v2/bridge.mjs', 'v2/host.mjs', 'v2/http-client.mjs', 'v2/event-transport.mjs', 'v2/robot-store.mjs',
+    'controls/global-stop.mjs', 'components/v2-status.mjs'
   ];
   for (const file of frontendModules) {
     assets['/' + file] = [file, 'text/javascript; charset=utf-8'];
@@ -124,7 +134,12 @@ function createRoutes({ config, repository, robotService, commandService, manual
     try {
       const origin = request.headers.origin;
       const ownOrigin = "http://" + request.headers.host;
-      if (origin && origin !== ownOrigin && origin !== config.frontendOrigin) {
+      // A configured V2 browser origin (e.g. the https origin of a TLS proxy) is
+      // let through for /api/v2 only; V2 then checks it exactly itself. V1
+      // origin handling is unchanged.
+      const v2BrowserOrigin = v2BrowserSessions !== null && v2BrowserSessions.originAllowed(origin) &&
+        /^\/api\/v2(?:[/?]|$)/.test(request.url || '');
+      if (origin && origin !== ownOrigin && origin !== config.frontendOrigin && !v2BrowserOrigin) {
         throw new AppError("ORIGIN_NOT_ALLOWED", "Origin is not allowed", 403);
       }
       if (origin && origin === config.frontendOrigin) {
@@ -133,13 +148,14 @@ function createRoutes({ config, repository, robotService, commandService, manual
       }
       if (request.method === "OPTIONS") {
         response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, If-Match");
         response.writeHead(204);
         response.end();
         return;
       }
       const url = new URL(request.url, "http://localhost");
       const pathname = url.pathname;
+      if (await handleV2(request, response, url)) return;
       // The old Sensors page moved to Settings → IMU Calibration.
       if (pathname === "/sensors" || pathname === "/sensors/") {
         allow(["GET"]);
@@ -173,11 +189,17 @@ function createRoutes({ config, repository, robotService, commandService, manual
       }
       if (pathname === "/api/discover" || pathname === "/discover") {
         allow(pathname === "/discover" ? ["GET"] : ["POST"]);
+        let scan = {};
         if (request.method === "POST") {
           const body = await readJson(request, config.maxBodyBytes, true);
-          if (Object.keys(body).length) throw new AppError("INVALID_PARAMS", "Discovery does not accept parameters");
+          const keys = Object.keys(body);
+          if (keys.length && !(keys.length === 1 && keys[0] === "address")) throw new AppError("INVALID_PARAMS", "Discovery accepts only an optional address");
+          if (keys.length) {
+            if (!privateIPv4(body.address)) throw new AppError("INVALID_PARAMS", "Address must be a private IPv4 address (10.x, 172.16–31.x or 192.168.x)");
+            scan = { address: body.address };
+          }
         }
-        const robots = await robotService.discoverAndSaveRobots();
+        const robots = await robotService.discoverAndSaveRobots(scan);
         const value = { robots, discovery: robotService.getState() };
         if (pathname === "/discover") value.ips = robots.filter(robot => robot.online && robot.status !== "conflict").map(robot => robot.ip);
         json(200, value);
@@ -261,4 +283,12 @@ function createRoutes({ config, repository, robotService, commandService, manual
   };
 }
 
+// Private LAN addresses only (RFC 1918): the gateway never probes public hosts.
+function privateIPv4(value) {
+  if (typeof value !== "string" || !/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) return false;
+  const p = value.split(".").map(Number);
+  if (p.some(n => n > 255)) return false;
+  if (p[3] === 0 || p[3] === 255) return false;
+  return p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168);
+}
 module.exports = { createRoutes, readJson };

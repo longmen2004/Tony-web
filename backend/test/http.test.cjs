@@ -44,7 +44,7 @@ test("HTTP exposes discovery, robots, catalog, health and command workflow", asy
   assert.ok(!calls.includes("Heartbeat"));
   const legacy = await fetch(base + "/discover");
   assert.deepEqual((await legacy.json()).ips, [robot.ip]);
-  for (const asset of ["/", "/index.html", "/robots.html", "/motion.html", "/controls.html", "/control", "/actions", "/actions/pose-designer", "/pose-designer.css", "/vision", "/settings", "/settings/imu-calibration", "/status", "/status/set-id", "/status/servo-count", "/status.css", "/demo-timing.mjs", "/app.js", "/ui-core.mjs", "/views.mjs", "/demo.mjs", "/Style.css", "/tokens.css", "/pageStyle.css", "/robot.svg", "/robot-studio.svg", "/mark.svg"]) {
+  for (const asset of ["/", "/index.html", "/robots.html", "/motion.html", "/controls.html", "/control", "/actions", "/actions/pose-designer", "/pose-designer.css", "/studio.css", "/controls/sequence.mjs", "/components/sequence-panel.mjs", "/vision", "/settings", "/settings/imu-calibration", "/settings/board-connection", "/settings/camera", "/status", "/status/set-id", "/status/servo-count", "/status.css", "/demo-timing.mjs", "/app.js", "/ui-core.mjs", "/views.mjs", "/demo.mjs", "/Style.css", "/tokens.css", "/pageStyle.css", "/robot.svg", "/robot-studio.svg", "/mark.svg"]) {
     const response = await fetch(base + asset);
     assert.equal(response.status, 200);
     assert.ok((await response.text()).length > 0);
@@ -105,6 +105,10 @@ test("the browser can load the entire frontend module graph", async t => {
   for (const part of ['/shared/servo-joints.mjs', '/controls/pose-designer.mjs', '/components/pose-designer.mjs']) {
     assert.ok(visited.has(base + part), 'Pose Designer module ' + part);
   }
+  for (const part of ['/v2/host.mjs', '/v2/bridge.mjs', '/v2/http-client.mjs', '/v2/event-transport.mjs', '/v2/robot-store.mjs', '/controls/global-stop.mjs', '/components/v2-status.mjs']) {
+    assert.ok(visited.has(base + part), 'API V2 module ' + part);
+  }
+  assert.equal((await fetch(base + '/v2/not-a-module.mjs')).status, 404, 'only listed V2 modules are served');
   assert.deepEqual(calls, []);
 });
 
@@ -171,4 +175,26 @@ test("HTTP rejects malformed, oversized, wrong-method and cross-origin requests"
     assert.equal(typeof (await response.json()).error.code, "string");
   }
   assert.deepEqual(calls, []);
+});
+
+test("discovery by address: one private IPv4 only, passed to the scan; anything else is refused", async t => {
+  const scans = [];
+  const app = createApplication({
+    config: loadConfig({ PORT: "0", SCAN_INTERVAL_MS: "0" }),
+    discover: async scan => { scans.push(scan); return [robot]; },
+    callRobot: async () => [true, {}, "x"]
+  });
+  const address = await app.start();
+  t.after(() => app.close());
+  const base = "http://127.0.0.1:" + address.port;
+  const ok = await fetch(base + "/api/discover", post({ address: "192.168.0.205" }));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(scans.at(-1), { address: "192.168.0.205" });
+  for (const bad of [{ address: "8.8.8.8" }, { address: "192.168.0.255" }, { address: "192.168.0" }, { address: 5 }, { address: "10.0.0.2", extra: 1 }, { host: "10.0.0.2" }]) {
+    const response = await fetch(base + "/api/discover", post(bad));
+    assert.equal(response.status, 400, JSON.stringify(bad));
+  }
+  assert.equal(scans.length, 1, "refused requests never scan");
+  await fetch(base + "/api/discover", { method: "POST" });
+  assert.deepEqual(scans.at(-1), {}, "plain discovery is the LAN broadcast");
 });

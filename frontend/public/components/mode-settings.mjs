@@ -75,12 +75,24 @@ export function modeSettings(state) {
 //     ball target is never reused.
 const fixed = value => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(2) : '';
 
+// ---- Mode 2 layout (redesign 2026-11, slide M2) ----
+// Under the camera: D1 How to pick the ball · D2 Target · D3 Apply & safety, then the
+// preparation guide, run steps, limits and "What to check" below the cards.
+const cardTag = (code, title) => `<h4 class="m2-card-title"><span class="m2-code">${code}</span>${title}</h4>`;
+
+function colorSwatches(state, selection) {
+  const locked = methodLocked(state);
+  const swatches = BALL_COLORS.map(color => `<label class="ball-color ${selection.color === color.id ? 'selected' : ''}"><input type="radio" name="ball-color" value="${color.id}" ${selection.color === color.id ? 'checked' : ''} ${locked ? 'disabled' : ''}><span class="ball-swatch" style="background:${color.swatch}" aria-hidden="true"></span>${color.label}</label>`).join('');
+  return `<fieldset class="ball-colors"><legend>Ball color</legend><div class="ball-color-options">${swatches}</div></fieldset>`;
+}
+
 function methodPicker(state, selection) {
   const locked = methodLocked(state);
   const option = (id, label, hint) => `<label class="ball-method-option ${selection.method === id ? 'selected' : ''}"><input type="radio" name="ball-method" value="${id}" ${selection.method === id ? 'checked' : ''} ${locked ? 'disabled' : ''}><span><strong>${label}</strong><small>${hint}</small></span></label>`;
   return `<fieldset class="ball-method" aria-describedby="ball-method-help"><legend>How to pick the ball</legend>
       <div class="ball-method-options">${option('manual', 'Manual', 'You click the ball')}${option('auto', 'Automatic', 'Find a ball by color')}</div>
-      <span id="ball-method-help" class="mode-hint">${locked ? 'Stop Mode 2 to change the method or color.' : 'Choose before Start. Select or find the ball after Start.'}</span>
+      ${selection.method === 'auto' ? colorSwatches(state, selection) : ''}
+      <span id="ball-method-help" class="mode-hint m2-lock ${locked ? 'locked' : ''}">${locked ? 'Stop Mode 2 to change the method or color.' : 'Choose before Start. Select or find the ball after Start.'}</span>
     </fieldset>`;
 }
 
@@ -111,11 +123,9 @@ function manualPanel(state, selection) {
 }
 
 function autoPanel(state, selection) {
-  const locked = methodLocked(state);
   const auto = selection.auto, candidate = auto.status === 'found' ? auto.candidate : null;
   const blocked = pickBlocker(state) || state.busy || auto.status === 'finding';
   const name = colorLabel(selection.color).toLowerCase();
-  const swatches = BALL_COLORS.map(color => `<label class="ball-color ${selection.color === color.id ? 'selected' : ''}"><input type="radio" name="ball-color" value="${color.id}" ${selection.color === color.id ? 'checked' : ''} ${locked ? 'disabled' : ''}><span class="ball-swatch" style="background:${color.swatch}" aria-hidden="true"></span>${color.label}</label>`).join('');
   const status = auto.status === 'finding' ? 'Looking at one camera picture…'
     : candidate ? `Candidate found${auto.demo ? ' (demo: simulated, no real picture)' : ''}: X ${fixed(candidate.x)} · Y ${fixed(candidate.y)}. Check the box on the camera, then Apply.`
     : ['none', 'error', 'expired'].includes(auto.status) ? auto.message
@@ -123,7 +133,6 @@ function autoPanel(state, selection) {
     : `Press Find ball to look for a ${name} ball.`;
   const tone = candidate ? 'ok' : ['none', 'error', 'expired'].includes(auto.status) ? 'warn' : '';
   return `<div class="ball-panel" data-ball-panel="auto">
-      <fieldset class="ball-colors"><legend>Ball color</legend><div class="ball-color-options">${swatches}</div></fieldset>
       <div class="mode-button-row"><button class="button primary" data-op="ball-find" ${blocked ? 'disabled' : ''}>${auto.status === 'finding' ? 'Finding…' : candidate ? 'Find again' : 'Find ball'}</button>
       <button class="button" data-op="ball-clear" ${!candidate && auto.status === 'idle' ? 'disabled' : ''}>Clear</button></div>
       <p id="ball-status" class="ball-status ${tone}" role="status" aria-live="polite">${esc(status)}</p>
@@ -140,46 +149,59 @@ export function kickBallSettings(state) {
   const selection = state.ballSelection || freshBallSelection();
   const blocker = applyBlocker(state);
   const picked = Array.isArray(state.pickedColor) && state.pickedColor.length ? `Picked color (RGB): ${state.pickedColor.join(', ')}` : '';
-  return `<section class="mode-settings kick-ball" aria-labelledby="kick-ball-title"><h3 id="kick-ball-title">Kick ball setup</h3>
-    <p class="kick-ball-intro"><strong>Autonomous mode.</strong> Using the camera, the robot finds the ball you pick, walks up to it, lines up and kicks by itself.</p>
-    <div class="kick-ball-block kick-ball-prep"><h4>Before you press Start</h4><ul>
-      <li>Flat, non-slip floor.</li>
-      <li>Clear space around the robot and in the kicking direction.</li>
-      <li>Even lighting, without strong glare or shadows.</li>
-      <li>A small, lightweight, solid-color ball on a contrasting background. Red works well, but it is only a suggestion: the robot learns the color at the point you pick.</li>
-      <li>The ball is visible in the camera view. About 40–60 cm in front of the robot is a rough starting point; seeing the ball matters more than the distance.</li>
-      <li>For first tests, keep the camera at 640 × 480 (Settings → Camera).</li>
-      <li>Keep <strong>■ Stop</strong> (top of the page) within reach.</li>
-    </ul></div>
-    <div class="kick-ball-block"><h4>How to run it</h4><ol class="kick-ball-steps">
-      <li>Prepare the area as above.</li>
-      <li>Choose Manual or Automatic (and the ball color), then press <strong>Start</strong>. The robot may move its head or body as soon as the mode starts.</li>
-      <li>Manual: press <strong>Select ball</strong> and click the center of the ball in the live camera view. Automatic: press <strong>Find ball</strong> and check the box on the camera. This only picks a point; nothing is sent yet.</li>
-      <li>Leave Color threshold at 0.3 for the first try.</li>
-      <li>Press <strong>Apply ball target</strong>.</li>
-      <li>Watch the robot and press <strong>■ Stop</strong> if anything looks wrong.</li>
-    </ol></div>
-    ${methodPicker(state, selection)}
-    ${selection.method === 'auto' ? autoPanel(state, selection) : manualPanel(state, selection)}
-    <span id="kick-ball-threshold-help" class="mode-hint">Color threshold sets how wide a range of colors around the picked one counts as the ball. Start at 0.3. If the ball is not picked up, raise it in small steps; too high can include the background. It is not a speed or confidence setting.</span>
-    <div class="kick-ball-apply">
-      <p id="kick-ball-apply-warning" class="kick-ball-warning" role="note"><strong>The robot may move right away.</strong> Applying the target can immediately start the approach, turning, side-stepping and kick. Keep the path clear and Stop within reach. Select ball and Find ball only read the camera, but Mode 2 keeps running on the robot until you press Stop.</p>
-      <button class="button" data-op="mode-target" aria-describedby="kick-ball-apply-warning" ${blocker ? 'disabled' : ''}>Apply ball target</button>
-      <span id="ball-apply-hint" class="mode-hint">${esc(blocker)}</span>
+  return `<section class="mode-settings kick-ball" aria-labelledby="kick-ball-title"><h3 id="kick-ball-title" class="sr-only">Kick ball setup</h3>
+    <div class="m2-cards">
+      <section class="m2-card" aria-label="How to pick the ball">${cardTag('D1', 'How to pick the ball')}
+        ${methodPicker(state, selection)}
+      </section>
+      <section class="m2-card" aria-label="Target">${cardTag('D2', 'Target')}
+        ${selection.method === 'auto' ? autoPanel(state, selection) : manualPanel(state, selection)}
+        <span id="kick-ball-threshold-help" class="mode-hint">Color threshold sets how wide a range of colors around the picked one counts as the ball. Start at 0.3. If the ball is not picked up, raise it in small steps; too high can include the background. It is not a speed or confidence setting.</span>
+        <span id="mode-rgb" class="mode-hint">${esc(picked)}</span>
+      </section>
+      <section class="m2-card m2-safety" aria-label="Apply and safety">${cardTag('D3', 'Apply &amp; safety')}
+        <div class="kick-ball-apply">
+          <p id="kick-ball-apply-warning" class="kick-ball-warning" role="note"><strong>The robot may move right away.</strong> Applying the target can immediately start the approach, turning, side-stepping and kick. Keep the path clear and Stop within reach. Select ball and Find ball only read the camera, but Mode 2 keeps running on the robot until you press Stop.</p>
+          <button class="button" data-op="mode-target" aria-describedby="kick-ball-apply-warning" ${blocker ? 'disabled' : ''}>Apply ball target</button>
+          <span id="ball-apply-hint" class="mode-hint">${esc(blocker)}</span>
+        </div>
+        <p class="m2-fall">After a fall: press Continue, then pick the ball again and Apply. The old target is never reused.</p>
+      </section>
     </div>
-    <span id="mode-rgb" class="mode-hint">${esc(picked)}</span>
-    <ul class="kick-ball-limits">
-      <li>Mode 2 uses its own action timing. Walking speed (Mode 1) does not change it.</li>
-      <li>AUTO stand up covers Mode 2 when the robot reports Mode 2 support. After a fall it stands up, then waits: press Continue, then select or find the ball again and press Apply ball target. The old target is never reused.</li>
-      <li>Stop sends a software stop request. It is not a guaranteed instant emergency stop.</li>
-    </ul>
-    <details class="kick-ball-check"><summary>What to check</summary><ul>
-      <li>The yellow circle and crosshair sit on the ball, not on the background.</li>
-      <li>The head follows the ball.</li>
-      <li>The robot approaches in a controlled way.</li>
-      <li>It turns and side-steps to line up, then kicks.</li>
-      <li>If not, press Stop.</li>
-    </ul><span class="mode-hint">These are things to watch. The robot does not report detection or kick progress to this page.</span></details>
+    <div class="m2-guide">
+      <p class="kick-ball-intro"><strong>Autonomous mode.</strong> Using the camera, the robot finds the ball you pick, walks up to it, lines up and kicks by itself.</p>
+      <div class="m2-guide-cols">
+        <div class="kick-ball-block kick-ball-prep"><h4>Before you press Start</h4><ul>
+          <li>Flat, non-slip floor.</li>
+          <li>Clear space around the robot and in the kicking direction.</li>
+          <li>Even lighting, without strong glare or shadows.</li>
+          <li>A small, lightweight, solid-color ball on a contrasting background. Red works well, but it is only a suggestion: the robot learns the color at the point you pick.</li>
+          <li>The ball is visible in the camera view. About 40–60 cm in front of the robot is a rough starting point; seeing the ball matters more than the distance.</li>
+          <li>For first tests, keep the camera at 640 × 480 (Settings → Camera).</li>
+          <li>Keep <strong>■ Stop</strong> (top of the page) within reach.</li>
+        </ul></div>
+        <div class="kick-ball-block"><h4>How to run it</h4><ol class="kick-ball-steps">
+          <li>Prepare the area as above.</li>
+          <li>Choose Manual or Automatic (and the ball color), then press <strong>Start</strong>. The robot may move its head or body as soon as the mode starts.</li>
+          <li>Manual: press <strong>Select ball</strong> and click the center of the ball in the live camera view. Automatic: press <strong>Find ball</strong> and check the box on the camera. This only picks a point; nothing is sent yet.</li>
+          <li>Leave Color threshold at 0.3 for the first try.</li>
+          <li>Press <strong>Apply ball target</strong>.</li>
+          <li>Watch the robot and press <strong>■ Stop</strong> if anything looks wrong.</li>
+        </ol></div>
+      </div>
+      <ul class="kick-ball-limits">
+        <li>Mode 2 uses its own action timing. Walking speed (Mode 1) does not change it.</li>
+        <li>AUTO stand up covers Mode 2 when the robot reports Mode 2 support. After a fall it stands up, then waits: press Continue, then select or find the ball again and press Apply ball target. The old target is never reused.</li>
+        <li>Stop sends a software stop request. It is not a guaranteed instant emergency stop.</li>
+      </ul>
+      <details class="kick-ball-check"><summary>What to check</summary><ul>
+        <li>The yellow circle and crosshair sit on the ball, not on the background.</li>
+        <li>The head follows the ball.</li>
+        <li>The robot approaches in a controlled way.</li>
+        <li>It turns and side-steps to line up, then kicks.</li>
+        <li>If not, press Stop.</li>
+      </ul><span class="mode-hint">These are things to watch. The robot does not report detection or kick progress to this page.</span></details>
+    </div>
   </section>`;
 }
 

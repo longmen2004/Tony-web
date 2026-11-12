@@ -1,11 +1,39 @@
 export const pages = [
-  { id: 'overview', path: '/', title: 'Overview', eyebrow: 'YOUR ROBOT WORKSPACE', icon: 'grid' },
-  { id: 'control', path: '/control', title: 'Robot control', eyebrow: 'MAKE YOUR NEXT MOVE', icon: 'move' },
-  { id: 'actions', path: '/actions', title: 'Actions & dance', eyebrow: 'A LITTLE MOVEMENT. A LOT OF POSSIBILITY.', icon: 'play' },
-  { id: 'vision', path: '/vision', title: 'Camera & vision', eyebrow: 'SEE FROM A DIFFERENT PERSPECTIVE', icon: 'camera' },
-  { id: 'status', path: '/status', title: 'Servo status', eyebrow: 'EVERY JOINT, ACCOUNTED FOR', icon: 'servo' },
-  { id: 'settings', path: '/settings', title: 'Settings', eyebrow: 'MAKE IT YOUR OWN', icon: 'sliders' }
+  { id: 'overview', path: '/', title: 'Overview', eyebrow: 'MONITOR', icon: 'grid' },
+  { id: 'control', path: '/control', title: 'Control', eyebrow: 'OPERATE', icon: 'gamepad' },
+  { id: 'actions', path: '/actions', title: 'Actions', eyebrow: 'OPERATE', icon: 'play' },
+  { id: 'vision', path: '/vision', title: 'Vision', eyebrow: 'OPERATE', icon: 'eye' },
+  { id: 'status', path: '/status', title: 'Diagnostics', eyebrow: 'MAINTAIN', icon: 'activity' },
+  { id: 'settings', path: '/settings', title: 'Settings', eyebrow: 'MAINTAIN', icon: 'sliders' }
 ];
+// Sidebar navigation (redesign 2026-11): six main items in two groups. A main item is
+// active on every tab of its page; a sub item (indented) points at one page tab, using the
+// same addresses as the in-page tabs so bookmarks and the back button keep working.
+export const navGroups = [
+  { label: 'Operate', items: [
+    { page: 'overview', label: 'Overview', icon: 'grid' },
+    { page: 'control', label: 'Control', icon: 'gamepad', meta: '1–8' },
+    { page: 'actions', label: 'Actions', icon: 'play' },
+    { page: 'actions', tab: 'pose-designer', label: 'Pose designer', sub: true },
+    { page: 'vision', label: 'Vision', icon: 'eye' }
+  ] },
+  { label: 'Maintain', items: [
+    { page: 'status', label: 'Diagnostics', icon: 'activity' },
+    { page: 'settings', label: 'Settings', icon: 'sliders' },
+    { page: 'settings', tab: 'imu', label: 'IMU calibration', sub: true }
+  ] }
+];
+const tabAttribute = { settings: 'data-settings-tab', status: 'data-status-tab', actions: 'data-actions-tab' };
+// Sidebar HTML for the current { page, settingsTab, statusTab, actionsTab }.
+export function navHtml(state) {
+  const tabOf = page => page === 'settings' ? state.settingsTab || 'general' : page === 'status' ? state.statusTab || 'positions' : page === 'actions' ? state.actionsTab || 'library' : null;
+  return navGroups.map(group => `<div class="nav-group"><span class="nav-group-label">${esc(group.label)}</span>${group.items.map(item => {
+    const active = state.page === item.page && (!item.tab || item.tab === tabOf(item.page));
+    const tab = item.tab ? ` ${tabAttribute[item.page]}="${item.tab}"` : '';
+    const current = item.sub ? active : active && !(navGroups.some(g => g.items.some(i => i.sub && i.page === item.page && i.tab === tabOf(item.page))));
+    return `<a class="nav-link${item.sub ? ' sub' : ''}${current ? ' active' : active ? ' within' : ''}" href="${pathFor(item.page, item.tab)}" data-nav="${item.page}"${tab} ${current ? 'aria-current="page"' : ''}>${item.sub ? '<span class="nav-sub-mark" aria-hidden="true"></span>' : icon(item.icon)}<span>${esc(item.label)}</span>${item.meta ? `<span class="nav-meta">${esc(item.meta)}</span>` : ''}</a>`;
+  }).join('')}</div>`).join('');
+}
 const paths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   move: '<path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3"/>',
@@ -29,14 +57,28 @@ const paths = {
   eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/>',
   pause: '<path d="M8 5v14M16 5v14"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/>',
+  hand: '<path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12m0-7.5a1.5 1.5 0 0 1 3 0V12m0-6a1.5 1.5 0 0 1 3 0v7m-9 0a1.5 1.5 0 0 0-3 0v1a8 8 0 0 0 8 8h1a6 6 0 0 0 6-6v-3"/>',
+  ball: '<circle cx="12" cy="12" r="9"/><path d="m12 7 4 3-1.5 5h-5L8 10Z"/><path d="M12 3v4m4 3 4.5-1.5M14.5 15l2.5 4M9.5 15 7 19M8 10 3.5 8.5"/>',
+  route: '<circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M8 19h8a3 3 0 0 0 0-6H8a3 3 0 0 1 0-6h8"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18c1 0 1.5-.8 1.5-1.5 0-1.2-1-1.5-1-2.5s.7-1.5 1.7-1.5H17a4 4 0 0 0 4-4c0-4.7-4-8.5-9-8.5Z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/>',
+  face: '<circle cx="12" cy="12" r="9"/><path d="M9 10h.01M15 10h.01M8.5 14.5a4.5 4.5 0 0 0 7 0"/>',
+  qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v1M14 20h1M17 17h4v4h-4"/>',
+  gamepad: '<path d="M6 8h12a4 4 0 0 1 4 4v1a4 4 0 0 1-7 2.6L14 14h-4l-1 1.6A4 4 0 0 1 2 13v-1a4 4 0 0 1 4-4Z"/><path d="M7 11v3M5.5 12.5h3M16 12h.01M18 11h.01"/>',
+  power: '<path d="M12 3v8"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   volume: '<path d="M3 9v6h4l5 4V5L7 9Zm13-2a7 7 0 0 1 0 10m3-13a11 11 0 0 1 0 16"/>'
 };
 export function icon(name, className = '') { return `<svg class="icon ${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.chip}</svg>`; }
 export function esc(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 export function format(value, digits = 2, fallback = '—') { return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : fallback; }
-// Settings has tabs. Each tab has its own address, so it can be bookmarked.
+// Settings has tabs (redesign: General, Board connection, Camera, IMU Calibration).
+// Each tab has its own address, so it can be bookmarked.
 export const settingsTabs = [
   { id: 'general', path: '/settings', title: 'Settings', label: 'General' },
+  { id: 'board', path: '/settings/board-connection', title: 'Board connection', label: 'Board connection' },
+  { id: 'camera', path: '/settings/camera', title: 'Camera', label: 'Camera' },
   { id: 'imu', path: '/settings/imu-calibration', title: 'IMU Calibration', label: 'IMU Calibration' }
 ];
 // Status has tabs too: positions, isolated single-servo ID setup and the configured count.
@@ -47,7 +89,7 @@ export const statusTabs = [
 ];
 // Actions & dance has two tabs: the movement library and Pose Designer.
 export const actionsTabs = [
-  { id: 'library', path: '/actions', title: 'Actions & dance', label: 'Library' },
+  { id: 'library', path: '/actions', title: 'Action library', label: 'Library' },
   { id: 'pose-designer', path: '/actions/pose-designer', title: 'Pose Designer', label: 'Pose Designer' }
 ];
 // Old addresses that still work. /sensors was the old Sensors page, now Settings → IMU Calibration.

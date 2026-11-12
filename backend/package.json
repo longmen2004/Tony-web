@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "engines": {
-    "node": ">=22.9.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/app.cjs",
@@ -11,6 +11,7 @@
     "test:robot": "node --env-file-if-exists=.env scripts/smoke-test.cjs"
   },
   "dependencies": {
-    "jpeg-js": "0.4.4"
+    "jpeg-js": "0.4.4",
+    "ws": "8.18.3"
   }
 }

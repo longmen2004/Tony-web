@@ -1,0 +1,263 @@
+// V2 HTTP client (Phase 2, step 1). Contract: contracts/openapi-v0.1.yaml.
+//
+// Used only through bridge.mjs (robot list, state, capabilities, command status
+// and the global Stop), and only when the host enables V2 (host.mjs). All other
+// V1 calls (ui-core.mjs requestApi) are unchanged.
+//
+// Credential rules (contracts/README.md decision 14, phase1-compatibility.md):
+// - The bearer credential is asked for on every request from a caller-supplied
+//   provider. This module never stores, caches, logs or serializes it. It is not
+//   read from or written to localStorage, sessionStorage, cookies or the URL.
+// - It goes only in the Authorization header, and only to the configured origin
+//   under /api/v2. Paths are built from validated IDs, redirects are refused
+//   (so the header is never forwarded) and cookies/referrer are not sent.
+// - Errors carry sanitized RFC 9457 fields only. They never include headers, the
+//   credential or the underlying fetch error.
+//
+// Browser session mode (Phase 3 step 2, `session: true`), mutually exclusive
+// with getCredential so a request never carries two credentials:
+// - No Authorization header. The gateway's HttpOnly cookie is sent by the
+//   browser (`credentials: 'include'`) to the one configured origin only.
+// - `referrerPolicy: 'same-origin'`, because 'no-referrer' makes browsers send
+//   `Origin: null` on a POST and the gateway requires the exact Origin.
+// - Writes (Stop) carry X-CSRF-Token. The token comes from GET /auth/session,
+//   is kept only in this closure and is forgotten after any 401/403. If it
+//   cannot be obtained, Stop fails with `credential_unavailable` *before* the
+//   POST is built (status 0), so the caller may still send its V1 Stop.
+//
+// Outcome rules (contracts/problem-types.md):
+// - Nothing is retried automatically. A mutation (Stop) whose response was lost
+//   reports outcome "unknown": it may have reached the robot. The caller
+//   reconciles through GET /commands/{id}, or repeats Stop with the SAME
+//   Idempotency-Key so the gateway never executes it twice.
+export const V2_BASE_PATH = '/api/v2';
+export const ROBOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+export const COMMAND_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const FINISH_BEHAVIORS = Object.freeze(['hold', 'stand_slow']);
+export const OUTCOMES = Object.freeze(['not_executed', 'rejected', 'executed', 'partial', 'unknown']);
+const DEFAULT_TIMEOUT_MS = 10000;
+// Visible ASCII only: rules out CR/LF header injection and whitespace padding.
+const CREDENTIAL_PATTERN = /^[\x21-\x7e]{1,4096}$/;
+const CSRF_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;
+
+export class V2Problem extends Error {
+  constructor({ status = 0, code = 'internal_error', title, type, outcome = 'unknown', retryable = false, detail } = {}) {
+    super(title || 'The V2 request did not complete.');
+    this.name = 'V2Problem';
+    this.status = status;
+    this.code = code;
+    this.type = type || 'urn:rcsa:problem:' + code;
+    this.outcome = OUTCOMES.includes(outcome) ? outcome : 'unknown';
+    this.retryable = retryable === true;
+    if (detail !== undefined) this.detail = detail;
+  }
+  toJSON() {
+    const { status, code, type, outcome, retryable, detail } = this;
+    return { title: this.message, status, code, type, outcome, retryable, ...(detail !== undefined ? { detail } : {}) };
+  }
+}
+
+// In-memory credential holder for callers that have nowhere safer to keep it.
+// The value lives only in this closure: it is not an enumerable property and it
+// is redacted from JSON, String() and util.inspect-style dumps.
+export function createCredentialHolder() {
+  let value = null;
+  return Object.freeze({
+    set(next) {
+      if (typeof next !== 'string' || !CREDENTIAL_PATTERN.test(next)) throw new V2Problem({ code: 'invalid_credential', title: 'The V2 credential is not in a valid format.', outcome: 'not_executed' });
+      value = next;
+    },
+    clear() { value = null; },
+    get() { return value; },
+    get present() { return value !== null; },
+    toJSON() { return '[redacted]'; },
+    toString() { return '[redacted]'; }
+  });
+}
+
+function text(value, max = 500) {
+  return typeof value === 'string' ? value.slice(0, max) : undefined;
+}
+
+function problemFromBody(status, body, mutation) {
+  const fallbackOutcome = status >= 500 ? 'unknown' : 'not_executed';
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return new V2Problem({ status, code: 'http_error', title: `The gateway answered ${status}.`, outcome: mutation ? fallbackOutcome : 'not_executed', retryable: status === 503 });
+  }
+  const code = text(body.code, 80) && /^[a-z0-9_]+$/.test(body.code) ? body.code : 'http_error';
+  return new V2Problem({
+    status,
+    code,
+    title: text(body.title) || `The gateway answered ${status}.`,
+    type: text(body.type, 200),
+    outcome: OUTCOMES.includes(body.outcome) ? body.outcome : fallbackOutcome,
+    retryable: body.retryable === true,
+    detail: text(body.detail)
+  });
+}
+
+export function createV2Client({
+  getCredential,
+  session = false,
+  fetch: fetchImpl = globalThis.fetch,
+  origin = globalThis.location?.origin,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  randomUUID = () => globalThis.crypto.randomUUID()
+} = {}) {
+  if (session === true && getCredential !== undefined) {
+    throw new TypeError('Use either the browser session or a bearer credential provider, not both');
+  }
+  if (session !== true && typeof getCredential !== 'function') throw new TypeError('getCredential must be a function');
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetch is not available');
+  let base;
+  try { base = new URL(origin); } catch { throw new TypeError('A valid origin is required'); }
+  if (base.protocol !== 'https:' && base.protocol !== 'http:') throw new TypeError('The origin must be http or https');
+  const expectedOrigin = base.origin;
+  let csrfToken = null; // session mode only; never exposed
+
+  function robotPath(robotId) {
+    if (typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) {
+      throw new V2Problem({ status: 0, code: 'invalid_request', title: 'Invalid robot ID.', outcome: 'not_executed' });
+    }
+    return `/robots/${encodeURIComponent(robotId)}`;
+  }
+
+  async function credential() {
+    let value;
+    try { value = await getCredential(); } catch { value = null; }
+    if (typeof value !== 'string' || !CREDENTIAL_PATTERN.test(value)) {
+      throw new V2Problem({ status: 0, code: 'credential_unavailable', title: 'No V2 credential is available in this browser session.', outcome: 'not_executed' });
+    }
+    return value;
+  }
+
+  async function request(method, path, { body, idempotencyKey, signal, mutation = false, csrf } = {}) {
+    const url = new URL(V2_BASE_PATH + path, expectedOrigin);
+    if (url.origin !== expectedOrigin || !url.pathname.startsWith(V2_BASE_PATH + '/')) {
+      throw new V2Problem({ code: 'invalid_request', title: 'Refusing to send the credential outside the V2 API.', outcome: 'not_executed' });
+    }
+    const headers = { Accept: 'application/json, application/problem+json' };
+    if (session) { if (csrf !== undefined) headers['X-CSRF-Token'] = csrf; }
+    else headers.Authorization = 'Bearer ' + await credential();
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (idempotencyKey !== undefined) headers['Idempotency-Key'] = idempotencyKey;
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    const onAbort = () => controller.abort();
+    if (signal?.aborted) controller.abort(); else signal?.addEventListener('abort', onAbort, { once: true });
+
+    let response, raw;
+    try {
+      response = await fetchImpl(url.href, {
+        method, headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+        cache: 'no-store', redirect: 'error',
+        ...(session
+          ? { credentials: 'include', referrerPolicy: 'same-origin' }
+          : { credentials: 'omit', referrerPolicy: 'no-referrer' })
+      });
+      raw = await response.text();
+    } catch {
+      // The request may have reached the gateway before the failure.
+      const code = timedOut ? 'timeout' : signal?.aborted ? 'aborted' : 'network_error';
+      throw new V2Problem({
+        code,
+        title: timedOut ? 'The gateway did not answer in time.' : signal?.aborted ? 'The request was cancelled.' : 'The gateway could not be reached.',
+        outcome: mutation ? 'unknown' : 'not_executed',
+        retryable: !mutation
+      });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    let parsed;
+    try { parsed = raw ? JSON.parse(raw) : undefined; } catch { parsed = undefined; }
+    // A refused session (or CSRF token) is never reused for the next write.
+    if (session && (response.status === 401 || response.status === 403)) csrfToken = null;
+    if (!response.ok) throw problemFromBody(response.status, parsed, mutation);
+    if (!parsed || typeof parsed !== 'object' || parsed.data === undefined || parsed.data === null) {
+      throw new V2Problem({ status: response.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: mutation ? 'unknown' : 'not_executed' });
+    }
+    return { data: parsed.data, status: response.status, headers: response.headers };
+  }
+
+  function objectData(result) {
+    if (typeof result.data !== 'object' || Array.isArray(result.data)) {
+      throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: 'not_executed' });
+    }
+    return result.data;
+  }
+
+  // Session mode: reads the current session and keeps its CSRF token in this
+  // closure. Returns only non-secret fields.
+  async function loadSession({ signal } = {}) {
+    if (!session) throw new TypeError('loadSession is only available in browser session mode');
+    csrfToken = null;
+    const data = objectData(await request('GET', '/auth/session', { signal }));
+    if (data.authenticated !== true || typeof data.csrf_token !== 'string' || !CSRF_PATTERN.test(data.csrf_token)) {
+      throw new V2Problem({ status: 200, code: 'invalid_response', title: 'The gateway sent an unreadable session.', outcome: 'not_executed' });
+    }
+    csrfToken = data.csrf_token;
+    return { authenticated: true, expiresAt: text(data.expires_at, 64) ?? null, idleExpiresAt: text(data.idle_expires_at, 64) ?? null };
+  }
+
+  // The CSRF token for a write, fetched first if needed. Any failure here is
+  // reported as "nothing was sent" (status 0) because the write was not built.
+  async function csrfForWrite(signal) {
+    if (csrfToken) return csrfToken;
+    try { await loadSession({ signal }); } catch { csrfToken = null; }
+    if (!csrfToken) {
+      throw new V2Problem({ status: 0, code: 'credential_unavailable', title: 'No V2 browser session is available.', outcome: 'not_executed' });
+    }
+    return csrfToken;
+  }
+
+  return Object.freeze({
+    mode: session ? 'session' : 'bearer',
+    ...(session ? { loadSession } : {}),
+    async listRobots({ signal } = {}) {
+      const result = await request('GET', '/robots', { signal });
+      if (!Array.isArray(result.data)) throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: 'not_executed' });
+      return result.data;
+    },
+    async getState(robotId, { signal } = {}) {
+      return objectData(await request('GET', robotPath(robotId) + '/state', { signal }));
+    },
+    async getCapabilities(robotId, { signal } = {}) {
+      return objectData(await request('GET', robotPath(robotId) + '/capabilities', { signal }));
+    },
+    async getCommand(robotId, commandId, { signal } = {}) {
+      if (typeof commandId !== 'string' || !COMMAND_ID_PATTERN.test(commandId)) {
+        throw new V2Problem({ code: 'invalid_request', title: 'Invalid command ID.', outcome: 'not_executed' });
+      }
+      return objectData(await request('GET', `${robotPath(robotId)}/commands/${commandId}`, { signal }));
+    },
+    // Admits a Stop; does not wait for it to finish. The returned key is what a
+    // caller must reuse if it decides to repeat the request after an unknown
+    // outcome. The gateway currently answers stand_slow with 501.
+    async stop(robotId, { finishBehavior = 'hold', idempotencyKey, signal } = {}) {
+      const path = robotPath(robotId) + '/stop';
+      if (!FINISH_BEHAVIORS.includes(finishBehavior)) {
+        throw new V2Problem({ code: 'invalid_request', title: 'finish_behavior must be hold or stand_slow.', outcome: 'not_executed' });
+      }
+      const key = idempotencyKey === undefined ? randomUUID() : idempotencyKey;
+      if (typeof key !== 'string' || key.length < 16 || key.length > 128 || !/^[\x21-\x7e]+$/.test(key)) {
+        throw new V2Problem({ code: 'invalid_request', title: 'Idempotency-Key must contain 16 to 128 visible characters.', outcome: 'not_executed' });
+      }
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('POST', path, { body: { finish_behavior: finishBehavior }, idempotencyKey: key, signal, mutation: true, csrf });
+      const command = result.data;
+      if (!command || typeof command.id !== 'string' || !COMMAND_ID_PATTERN.test(command.id)) {
+        throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway did not return a command ID. Check the robot before repeating Stop.', outcome: 'unknown' });
+      }
+      // Trust Location only when it is exactly the command resource we expect.
+      const expected = `${V2_BASE_PATH}${robotPath(robotId)}/commands/${command.id}`;
+      const location = result.headers.get('location') === expected ? expected : null;
+      return { command, commandId: command.id, location, idempotencyKey: key, replayed: result.headers.get('idempotency-replayed') === 'true' };
+    }
+  });
+}

@@ -13,16 +13,20 @@ const { createRobotProgramService } = require('./services/robotProgramService.cj
 const { createControlService } = require('./services/controlService.cjs');
 const { createServoStatusService } = require('./services/servoStatusService.cjs');
 const { createBallCandidateService } = require('./services/ballCandidateService.cjs');
+const { createV2CompatibilityService } = require('./services/v2CompatibilityService.cjs');
+const { createV2CommandStore } = require('./services/v2CommandStore.cjs');
 
 function createApplication(options = {}) {
   const config = options.config || loadConfig();
   const repository = options.repository || createRobotRepository({ ttlMs: config.robotTtlMs });
   const callRobot = options.callRobot || createRobotApi({ port: config.robotApiPort, timeoutMs: config.rpcTimeoutMs });
-  const discover = options.discover || (() => discoverRobots({
+  // "Add by address" (Connect page) sends the same discovery packet to one private IPv4
+  // address instead of the LAN broadcast; the robot's own reply identifies it.
+  const discover = options.discover || ((scan = {}) => discoverRobots({
     port: config.discoveryPort,
     timeoutMs: config.discoveryTimeoutMs,
-    broadcastAddresses: config.broadcastAddresses,
-    interfaceAddress: config.interfaceAddress
+    broadcastAddresses: scan.address ? [scan.address] : config.broadcastAddresses,
+    interfaceAddress: scan.address ? undefined : config.interfaceAddress
   }));
   const robotService = createRobotService({ repository, discover });
   const commandService = createCommandService({ repository, callRobot, rpcTimeoutMs: config.rpcTimeoutMs });
@@ -30,16 +34,41 @@ function createApplication(options = {}) {
   const trace = traceFile ? event => traceFile.write(JSON.stringify(event) + "\n") : null;
   const manualMovement = createManualMovementService({ commandService, trace });
   const programService = options.programService || createRobotProgramService({ config, repository });
-  const controlService = createControlService({ commandService, manualMovement, programService });
+  const controlService = options.controlService || createControlService({ commandService, manualMovement, programService });
   const servoStatus = createServoStatusService({ commandService });
+  const v2Compatibility = createV2CompatibilityService({ repository, commandService });
+  // Opened only when V2 is enabled, so V1-only deployments never create or lock
+  // the database file.
+  const v2CommandStore = options.v2CommandStore || (config.v2Enabled
+    ? createV2CommandStore({
+      databasePath: config.v2DatabasePath,
+      busyTimeoutMs: config.v2DbBusyTimeoutMs,
+      eventReplayLimit: config.v2EventReplayLimit
+    })
+    : null);
+  // Phase 3 browser sessions for the V2 HTTP API: created only when explicitly
+  // enabled (config refuses it without V2_ENABLED), otherwise completely dark.
+  const v2BrowserSessions = config.v2Enabled && config.v2BrowserSessionsEnabled
+    ? require('./services/v2BrowserSessions.cjs').createV2BrowserSessions({ config, ...(options.clock ? { now: options.clock } : {}) })
+    : null;
   // Mode 2 Find ball: one camera snapshot, decoded and searched here (read-only).
   const ballCandidates = options.ballCandidates || createBallCandidateService({
     repository, cameraPort: config.cameraStreamPort, timeoutMs: config.snapshotTimeoutMs, ...(options.fetchSnapshot ? { fetchImpl: options.fetchSnapshot } : {})
   });
   const server = createWebServer(createRoutes({
-    config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, ballCandidates,
+    config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, ballCandidates, v2Compatibility, v2CommandStore, v2BrowserSessions,
     publicDirectory: path.join(__dirname, "../../frontend/public")
   }));
+  // V2 WebSocket events. With V2 disabled no upgrade listener is attached and
+  // the `ws` package is never loaded, so the feature is completely dark.
+  const v2Events = config.v2Enabled && v2CommandStore
+    ? require('./http/v2Events.cjs').createV2EventStream({
+      config, repository, compatibility: v2Compatibility, commandStore: v2CommandStore,
+      // null unless browser sessions are enabled: cookies are then ignored.
+      browserSessions: v2BrowserSessions
+    })
+    : null;
+  if (v2Events) server.on('upgrade', v2Events.handleUpgrade);
   let scanTimer;
   async function start() {
     await new Promise((resolve, reject) => {
@@ -59,12 +88,19 @@ function createApplication(options = {}) {
   }
   async function close() {
     clearInterval(scanTimer);
+    // First: stop admitting event clients and close open streams (1001) so the
+    // HTTP server is not held open by upgraded sockets.
+    await v2Events?.close();
+    // Revoke every browser session and stop the cleanup timer.
+    v2BrowserSessions?.close();
     await manualMovement.close();
     traceFile?.end();
     if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await robotService.waitForScan();
+    // Last: lets in-flight V2 commands record their outcome (bounded wait).
+    await v2CommandStore?.close();
   }
-  return { config, server, repository, robotService, commandService, start, close };
+  return { config, server, repository, robotService, commandService, v2Compatibility, v2CommandStore, v2Events, v2BrowserSessions, start, close };
 }
 
 if (require.main === module) {

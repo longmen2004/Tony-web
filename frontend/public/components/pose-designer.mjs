@@ -127,6 +127,18 @@ function joints(state, d, off) {
     </section>`;
 }
 
+// Visual timeline (redesign): one block per frame, its width follows its duration
+// (bucketed classes span-1 … span-12, because the page's CSP blocks inline styles).
+function frameStrip(d) {
+  const frames = d.project.frames;
+  const blocks = frames.map((frame, index) => {
+    const ms = Number(frame.duration_ms);
+    const span = Number.isFinite(ms) ? Math.max(1, Math.min(12, Math.round(ms / 250))) : 1;
+    return `<button type="button" class="pose-strip-frame span-${span}${index === d.selectedFrame ? ' selected' : ''}" data-op="pose-frame-select" data-index="${index}" aria-pressed="${index === d.selectedFrame}" aria-label="Frame ${index + 1}, ${esc(show(frame.duration_ms) || '?')} ms"><strong>F${index + 1}</strong><small class="mono">${esc(show(frame.duration_ms) || '?')} ms</small></button>`;
+  }).join('');
+  return `<div class="pose-strip" role="group" aria-label="Timeline: frame lengths">${blocks}</div><div class="pose-strip-meta mono">${frames.length} frame(s) · ${(totalDuration(d.project) / 1000).toFixed(1)} s</div>`;
+}
+
 function timeline(state, d, off) {
   const { min, max } = d.config.duration, frames = d.project.frames, selected = frames[d.selectedFrame];
   const none = d.selectedFrame < 0 ? 'disabled' : '';
@@ -149,6 +161,7 @@ function timeline(state, d, off) {
         <button class="button small" type="button" data-op="pose-frame-up" ${off || none || (d.selectedFrame === 0 ? 'disabled' : '')} aria-label="Move selected frame up">Move up</button>
         <button class="button small" type="button" data-op="pose-frame-down" ${off || none || (d.selectedFrame === frames.length - 1 ? 'disabled' : '')} aria-label="Move selected frame down">Move down</button>
       </div>
+      ${frames.length ? frameStrip(d) : ''}
       ${frames.length ? `<div class="pose-table-wrap"><table class="pose-table pose-frames"><thead><tr><th>Frame</th><th>duration_ms</th><th>Servos</th><th>Check</th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<div class="empty-state"><h3>No frames yet.</h3><p>Capture the current pose, or capture straight into a new frame.</p></div>'}
       <div class="pose-frame-buttons">

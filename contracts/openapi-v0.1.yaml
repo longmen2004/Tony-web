@@ -1,0 +1,803 @@
+openapi: 3.1.0
+info:
+  title: RCSA Robot Gateway API
+  version: 0.1.0-draft
+  summary: Standards-based V2 contract layered over the current V1 system
+  description: >-
+    Phase 0 draft. The Pi is authoritative for motion ownership, safety,
+    hardware validation and command completion. This document does not claim
+    that every registered robot mode is hardware verified.
+servers:
+  - url: /api/v2
+security:
+  # Exactly one: a request carrying both a Bearer credential and the session
+  # cookie is refused with 401 (ambiguous credentials).
+  - bearerAuth: []
+  - sessionCookie: []
+tags:
+  - name: Session
+  - name: Robots
+  - name: Commands
+  - name: Motion
+  - name: Actions
+  - name: Servos
+  - name: Modes
+  - name: Recovery
+  - name: IMU
+  - name: Camera
+  - name: Hardware
+paths:
+  # Browser session endpoints (Phase 3 step 1). They exist only when
+  # V2_BROWSER_SESSIONS_ENABLED=true; otherwise they are ordinary unknown V2
+  # paths. They accept no query parameters and no Authorization header.
+  /auth/login:
+    post:
+      tags: [Session]
+      operationId: createBrowserSession
+      security: []
+      description: >-
+        Requires an exact allowed Origin. Rate limited per client and globally.
+        A presented session cookie is revoked and a new server-generated ID is
+        issued (no fixation). Failures are generic. Body is at most 2 KiB.
+      parameters: [{$ref: '#/components/parameters/RequiredOrigin'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: {type: string, maxLength: 1024, writeOnly: true}
+      responses:
+        '200':
+          description: Session created
+          headers:
+            Set-Cookie:
+              description: >-
+                __Host-rcsa_v2_sid=<opaque>; Path=/; HttpOnly; SameSite=Strict;
+                Secure; Max-Age=<TTL seconds>. Local development mode only:
+                rcsa_v2_sid without Secure.
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BrowserSessionEnvelope'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '413': {$ref: '#/components/responses/Problem'}
+        '415': {$ref: '#/components/responses/Problem'}
+        '429':
+          description: Too many login attempts
+          headers:
+            Retry-After: {schema: {type: integer, minimum: 1}}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+  /auth/session:
+    get:
+      tags: [Session]
+      operationId: getBrowserSession
+      security: [{sessionCookie: []}]
+      description: Session status and its CSRF token (readable only same-origin).
+      responses:
+        '200':
+          description: Current session
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BrowserSessionEnvelope'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+  /auth/logout:
+    post:
+      tags: [Session]
+      operationId: deleteBrowserSession
+      security: [{sessionCookie: []}]
+      parameters:
+        - {$ref: '#/components/parameters/RequiredOrigin'}
+        - {$ref: '#/components/parameters/CsrfToken'}
+      responses:
+        '204':
+          description: Session revoked; Set-Cookie clears the cookie (Max-Age=0)
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+  /robots:
+    get:
+      tags: [Robots]
+      operationId: listRobots
+      responses:
+        '200':
+          description: Discovered robot identities
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: {$ref: '#/components/schemas/RobotSummary'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/state:
+    get:
+      tags: [Robots]
+      operationId: getRobotState
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '200': {$ref: '#/components/responses/RobotState'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/capabilities:
+    get:
+      tags: [Robots]
+      operationId: getRobotCapabilities
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '200':
+          description: Observed and verified robot capabilities
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapabilitiesEnvelope'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/commands/{commandId}:
+    get:
+      tags: [Commands]
+      operationId: getCommand
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/CommandId'}
+      responses:
+        '200':
+          description: Authoritative command state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CommandEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [Commands]
+      operationId: cancelCommand
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/CommandId'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/stop:
+    post:
+      tags: [Commands]
+      operationId: stopRobot
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/OptionalIdempotencyKey'}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                finish_behavior:
+                  enum: [hold, stand_slow]
+                  default: hold
+                  description: >-
+                    stand_slow is admitted only when the Pi confirms it is safe.
+                    While fallen, falling, or recovery-owned the stop is applied
+                    immediately as hold and standing is deferred or rejected.
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/motion/leases:
+    post:
+      tags: [Motion]
+      operationId: createMotionLease
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateLease'}
+      responses:
+        '201':
+          description: Lease granted by the Pi
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LeaseEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/motion/leases/{leaseId}/renewals:
+    post:
+      tags: [Motion]
+      operationId: renewMotionLease
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/LeaseId'}
+      responses:
+        '200':
+          description: Renewed lease
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LeaseEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/motion/leases/{leaseId}:
+    delete:
+      tags: [Motion]
+      operationId: releaseMotionLease
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/LeaseId'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/motion/walk:
+    put:
+      tags: [Motion]
+      operationId: updateWalkingMotion
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WalkRequest'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/actions:
+    get:
+      tags: [Actions]
+      operationId: listActions
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '200':
+          description: Installed and user actions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: {type: array, items: {$ref: '#/components/schemas/ActionSummary'}}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [Actions]
+      operationId: createUserAction
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserAction'}
+      responses:
+        '201': {description: User action saved}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/actions/{actionName}/playbacks:
+    post:
+      tags: [Actions]
+      operationId: playAction
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/ActionName'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                library: {enum: [ActionGroups, UserActions], default: UserActions}
+                repeat: {type: integer, minimum: 1, maximum: 100, default: 1}
+                speed_scale: {type: number, minimum: 0.25, maximum: 4, default: 1}
+                finish_behavior: {enum: [hold, stand_slow], default: stand_slow}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/pose-previews:
+    post:
+      tags: [Actions]
+      operationId: previewPose
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ActionFrame'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/servos/status-reads:
+    post:
+      tags: [Servos]
+      operationId: readServoStatus
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids: {type: array, minItems: 1, uniqueItems: true, items: {type: integer, minimum: 1, maximum: 253}}
+      responses:
+        '200':
+          description: Per-ID readings and failures
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServoStatusEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/servos/positions:
+    put:
+      tags: [Servos]
+      operationId: setServoPositions
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServoPositionWrite'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/servos/torque:
+    put:
+      tags: [Servos]
+      operationId: setServoTorque
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServoTorqueWrite'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/servos/id-changes:
+    post:
+      tags: [Servos]
+      operationId: changeServoId
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServoIdChange'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/head/position:
+    put:
+      tags: [Servos]
+      operationId: setHeadPosition
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HeadPositionWrite'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/mode-session:
+    get:
+      tags: [Modes]
+      operationId: getModeSession
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '200':
+          description: Loaded/running mode state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ModeSessionEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+    put:
+      tags: [Modes]
+      operationId: startModeSession
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode_id]
+              properties:
+                mode_id: {type: integer, minimum: 1, maximum: 18}
+                input_method: {enum: [automatic, manual_pc, gamepad]}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [Modes]
+      operationId: stopModeSession
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/recovery:
+    get:
+      tags: [Recovery]
+      operationId: getRecovery
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '200':
+          description: Current recovery state and settings
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecoveryEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/recovery/{recoveryId}/decisions:
+    post:
+      tags: [Recovery]
+      operationId: decideRecovery
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - name: recoveryId
+          in: path
+          required: true
+          schema: {type: string, pattern: '^[0-9a-f]{32}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: {enum: [approve, decline]}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/imu/calibration-jobs:
+    post:
+      tags: [IMU]
+      operationId: startImuCalibration
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: {enum: [accelerometer, gyroscope]}
+                samples: {type: integer, minimum: 1, maximum: 5000}
+      responses:
+        '202': {$ref: '#/components/responses/CommandAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/camera/config:
+    get:
+      tags: [Camera]
+      operationId: getCameraConfig
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '200':
+          description: Saved and applied camera configuration
+          headers:
+            ETag: {schema: {type: string}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CameraConfigEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+    put:
+      tags: [Camera]
+      operationId: setCameraConfig
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IfMatch'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: true}
+      responses:
+        '200': {description: Confirmed saved configuration}
+        default: {$ref: '#/components/responses/Problem'}
+  /robots/{robotId}/hardware/board-channel:
+    get:
+      tags: [Hardware]
+      operationId: getBoardChannel
+      parameters: [{$ref: '#/components/parameters/RobotId'}]
+      responses:
+        '200':
+          description: Saved and active transport
+          headers:
+            ETag: {schema: {type: string}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BoardChannelEnvelope'}
+        default: {$ref: '#/components/responses/Problem'}
+    put:
+      tags: [Hardware]
+      operationId: setBoardChannel
+      parameters:
+        - {$ref: '#/components/parameters/RobotId'}
+        - {$ref: '#/components/parameters/IfMatch'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel]
+              properties:
+                channel: {enum: [usb, uart]}
+      responses:
+        '200': {description: Saved channel and restart requirement}
+        default: {$ref: '#/components/responses/Problem'}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: Short-lived gateway or Pi-issued token; never embedded in the browser bundle.
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-rcsa_v2_sid
+      description: >-
+        Opaque server-side browser session from POST /auth/login (HTTP only;
+        the WebSocket stream still requires Bearer). Every cookie-authenticated
+        request other than GET/HEAD must send an exact allowed Origin and the
+        session's X-CSRF-Token, or it is refused with 403 permission_denied.
+  parameters:
+    RequiredOrigin: {name: Origin, in: header, required: true, schema: {type: string}, description: Exact origin listed in V2_BROWSER_ORIGINS}
+    CsrfToken: {name: X-CSRF-Token, in: header, required: true, schema: {type: string}, description: csrf_token of the current session}
+    RobotId: {name: robotId, in: path, required: true, schema: {type: string, minLength: 1, maxLength: 128}}
+    CommandId: {name: commandId, in: path, required: true, schema: {type: string, format: uuid}}
+    LeaseId: {name: leaseId, in: path, required: true, schema: {type: string, format: uuid}}
+    ActionName: {name: actionName, in: path, required: true, schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}}
+    IdempotencyKey: {name: Idempotency-Key, in: header, required: true, schema: {type: string, minLength: 16, maxLength: 128}}
+    OptionalIdempotencyKey: {name: Idempotency-Key, in: header, required: false, schema: {type: string, minLength: 16, maxLength: 128}}
+    IfMatch: {name: If-Match, in: header, required: true, schema: {type: string}}
+  responses:
+    Problem:
+      description: RFC 9457 problem
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    CommandAccepted:
+      description: Command admitted, not necessarily completed
+      headers:
+        Location: {schema: {type: string}}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/CommandEnvelope'}
+    RobotState:
+      description: Reconnect snapshot
+      content:
+        application/json:
+          schema: {type: object, required: [data], properties: {data: {type: object, additionalProperties: true}}}
+  schemas:
+    BrowserSessionEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [authenticated, csrf_token, expires_at, idle_expires_at]
+          properties:
+            authenticated: {const: true}
+            csrf_token: {type: string, description: Send as X-CSRF-Token on cookie writes}
+            expires_at: {type: string, format: date-time}
+            idle_expires_at: {type: string, format: date-time}
+    RobotSummary:
+      type: object
+      required: [id, status]
+      properties:
+        id: {type: string}
+        status: {enum: [online, stale, offline, conflict]}
+        ip: {type: string, format: ipv4}
+    CapabilitiesEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [api_version, modes]
+          properties:
+            api_version: {type: string}
+            servo_count: {type: integer, minimum: 1, maximum: 253}
+            board_channels: {type: array, items: {enum: [usb, uart]}}
+            modes: {type: array, items: {$ref: '#/components/schemas/ModeCapability'}}
+            pose_designer: {type: boolean}
+            program_restart: {type: boolean}
+            system_reboot: {type: boolean}
+    ModeCapability:
+      type: object
+      required: [id, registered, web_ui, contract_tested, hardware_verified, recovery_supported, requires_camera]
+      properties:
+        id: {type: integer, minimum: 1, maximum: 18}
+        name: {type: string}
+        registered: {type: boolean}
+        web_ui: {type: boolean}
+        contract_tested: {type: boolean}
+        hardware_verified: {type: boolean}
+        recovery_supported: {type: boolean}
+        requires_camera: {type: boolean}
+    CommandEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: '#/components/schemas/Command'}
+    Command:
+      type: object
+      required: [id, state, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        state: {enum: [accepted, queued, running, succeeded, failed, cancelled, rejected, outcome_unknown]}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        outcome: {enum: [not_executed, rejected, executed, partial, unknown]}
+    CreateLease:
+      type: object
+      required: [owner]
+      properties:
+        owner: {enum: [manual_pc, gamepad, pose_designer, action_player, mode, recovery, ros_bridge]}
+        requested_lease_ms: {type: integer, minimum: 250, maximum: 10000}
+    LeaseEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [id, owner, lease_ms, expires_at]
+          properties:
+            id: {type: string, format: uuid}
+            owner: {type: string}
+            lease_ms: {type: integer}
+            expires_at: {type: string, format: date-time}
+    WalkRequest:
+      type: object
+      required: [lease_id, direction, speed]
+      properties:
+        lease_id: {type: string, format: uuid}
+        direction: {enum: [forward, backward, turn_left, turn_right, shift_left, shift_right]}
+        speed: {type: number, minimum: 0, maximum: 1}
+    ActionSummary:
+      type: object
+      required: [name, library]
+      properties:
+        name: {type: string}
+        library: {enum: [ActionGroups, UserActions]}
+        frame_count: {type: integer, minimum: 1}
+        duration_ms: {type: integer, minimum: 1}
+    ActionFrame:
+      type: object
+      required: [duration_ms, servos]
+      properties:
+        duration_ms: {type: integer, minimum: 100, maximum: 30000}
+        servos:
+          type: object
+          minProperties: 1
+          additionalProperties: {type: integer, minimum: 0, maximum: 1000}
+    UserAction:
+      type: object
+      required: [name, frames]
+      properties:
+        name: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+        frames: {type: array, minItems: 1, maxItems: 64, items: {$ref: '#/components/schemas/ActionFrame'}}
+        overwrite: {type: boolean, default: false}
+    ModeSessionEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [loaded_mode_id, running, phase]
+          properties:
+            loaded_mode_id: {type: [integer, 'null'], minimum: 1, maximum: 18}
+            running: {type: boolean}
+            phase: {enum: [idle, loading, ready, starting, active, stopping, failed]}
+            command_id: {type: [string, 'null'], format: uuid}
+    RecoveryEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [enabled, supported, phase]
+          properties:
+            enabled: {type: boolean}
+            supported: {type: boolean}
+            phase: {enum: [monitoring, fallen, preparing, standing, verifying, awaiting_approval, completed, failed, disabled]}
+            recovery_id: {type: [string, 'null'], pattern: '^[0-9a-f]{32}$'}
+            attempt: {type: integer, minimum: 0}
+    ServoStatusEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required: [id, responding]
+            properties:
+              id: {type: integer, minimum: 1, maximum: 253}
+              responding: {type: boolean}
+              position_ticks: {type: integer, minimum: 0, maximum: 1000}
+              temperature_c: {type: number}
+              voltage_mv: {type: integer, minimum: 0}
+              error: {type: [string, 'null']}
+    CameraConfigEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [saved, applied]
+          properties:
+            saved: {type: object, additionalProperties: true}
+            applied: {type: object, additionalProperties: true}
+            restart_required: {type: boolean}
+    BoardChannelEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [saved, active, restart_required]
+          properties:
+            saved: {enum: [usb, uart]}
+            active: {enum: [usb, uart]}
+            restart_required: {type: boolean}
+    ServoPositionWrite:
+      type: object
+      required: [duration_ms, positions]
+      properties:
+        duration_ms: {type: integer, minimum: 100, maximum: 30000}
+        positions:
+          type: object
+          minProperties: 1
+          additionalProperties: {type: integer, minimum: 0, maximum: 1000}
+    ServoTorqueWrite:
+      type: object
+      required: [ids, enabled, physical_support_confirmed]
+      properties:
+        ids: {type: array, minItems: 1, uniqueItems: true, items: {type: integer, minimum: 1, maximum: 253}}
+        enabled: {type: boolean}
+        physical_support_confirmed: {type: boolean}
+    ServoIdChange:
+      type: object
+      required: [current_id, new_id, isolated_single_servo_confirmed]
+      properties:
+        current_id: {type: integer, minimum: 0, maximum: 253}
+        new_id: {type: integer, minimum: 0, maximum: 253}
+        isolated_single_servo_confirmed: {const: true}
+    HeadPositionWrite:
+      type: object
+      required: [pan, tilt, duration_ms]
+      properties:
+        pan: {type: integer, minimum: 500, maximum: 2500}
+        tilt: {type: integer, minimum: 500, maximum: 2500}
+        duration_ms: {type: integer, minimum: 20, maximum: 30000}
+    Problem:
+      type: object
+      required: [type, title, status, code, outcome, retryable]
+      properties:
+        type: {type: string, format: uri-reference}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        detail: {type: string}
+        instance: {type: string, format: uri-reference}
+        code: {type: string}
+        outcome: {enum: [not_executed, rejected, partial, unknown, executed]}
+        retryable: {type: boolean}
+        robot_id: {type: string}
+        command_id: {type: string, format: uuid}
+

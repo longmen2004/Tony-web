@@ -109,7 +109,7 @@ test('the large camera, mode sidebar, Start and Stop stay on the Mode 2 page', (
   const html = control(pageState({ controlRunning: true }));
   assert.ok(html.includes('class="mode-stage"') && html.includes('control-camera-view'));
   assert.ok(html.indexOf('control-camera-view') < html.indexOf('kick-ball'), 'camera before the rail');
-  assert.equal(count(html, 'data-robot-mode="'), 18);
+  assert.equal(count(html, 'data-robot-mode="'), 8, 'the picker offers modes 1-8');
   assert.match(html, /data-robot-mode="2" class="selected" aria-current="page"/);
   assert.match(html, /data-op="mode-stop"(?![^>]*disabled)/);
   assert.ok(html.includes('data-op="confirm-auto"') && html.includes('data-op="confirm-reboot"'));

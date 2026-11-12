@@ -1,0 +1,256 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createApplication } = require('../src/app.cjs');
+const { loadConfig } = require('../src/config.cjs');
+const { robot, hardware } = require('./fixtures.cjs');
+
+const token = 'phase-one-test-token-32-characters-minimum';
+
+async function start(t, enabled = true, overrides = {}) {
+  const calls = [];
+  const app = createApplication({
+    config: loadConfig({
+      PORT: '0', SCAN_INTERVAL_MS: '0',
+      V2_ENABLED: enabled ? 'true' : 'false',
+      V2_API_TOKEN: enabled ? token : '',
+      V2_DB_PATH: overrides.dbPath || ':memory:'
+    }),
+    discover: async () => overrides.robots || [robot],
+    ...(overrides.controlService ? { controlService: overrides.controlService } : {}),
+    callRobot: async (_ip, method) => {
+      calls.push(method);
+      if (method === 'GetHardwareConfig') return hardware;
+      return [true, {}, method];
+    }
+  });
+  const address = await app.start();
+  if (!overrides.manualClose) t.after(() => app.close());
+  return { app, calls, base: `http://127.0.0.1:${address.port}` };
+}
+
+const auth = { Authorization: `Bearer ${token}` };
+
+test('V2 is dark by default and leaves every V1 route unchanged', async t => {
+  const { base } = await start(t, false);
+  assert.equal((await fetch(base + '/api/v2/robots')).status, 404);
+  assert.equal((await fetch(base + '/api/health')).status, 200);
+});
+
+test('V2 requires a bearer token and returns RFC 9457 problems', async t => {
+  const { base } = await start(t);
+  for (const headers of [{}, { Authorization: 'Bearer wrong' }]) {
+    const response = await fetch(base + '/api/v2/robots', { headers });
+    assert.equal(response.status, 401);
+    assert.match(response.headers.get('content-type'), /application\/problem\+json/);
+    assert.match(response.headers.get('www-authenticate'), /^Bearer/);
+    const problem = await response.json();
+    assert.equal(problem.type, 'urn:rcsa:problem:authentication_required');
+    assert.equal(problem.outcome, 'not_executed');
+  }
+});
+
+test('read-only V2 compatibility resources expose observed truth without guessing mode state', async t => {
+  const { base, calls } = await start(t);
+  await fetch(base + '/api/discover', { method: 'POST' });
+
+  const robots = await (await fetch(base + '/api/v2/robots', { headers: auth })).json();
+  assert.equal(robots.data[0].id, robot.id);
+  assert.equal(robots.data[0].status, 'online');
+
+  const stateResponse = await fetch(base + `/api/v2/robots/${robot.id}/state`, { headers: auth });
+  assert.equal(stateResponse.status, 200);
+  const state = (await stateResponse.json()).data;
+  assert.equal(state.source, 'v1_compatibility');
+  assert.equal(state.mode.loaded_mode_id, null);
+  assert.equal(state.mode.running, null);
+  assert.equal(state.mode.phase, 'unknown');
+  assert.ok(!calls.includes('GetRunningFunc'));
+
+  const capabilities = (await (await fetch(base + `/api/v2/robots/${robot.id}/capabilities`, { headers: auth })).json()).data;
+  assert.equal(capabilities.servo_count, 16);
+  assert.equal(capabilities.modes.length, 18);
+  assert.deepEqual(capabilities.modes.filter(mode => mode.recovery_supported).map(mode => mode.id), [1, 2, 3, 4]);
+  assert.equal(capabilities.modes[7].web_ui, true);
+  assert.equal(capabilities.modes[8].web_ui, false);
+  assert.deepEqual(calls, ['GetHardwareConfig']);
+});
+
+test('V2 validation and method failures are problem documents', async t => {
+  const { base } = await start(t);
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const badId = await fetch(base + '/api/v2/robots/%20/state', { headers: auth });
+  assert.equal(badId.status, 400);
+  assert.equal((await badId.json()).code, 'invalid_request');
+  const wrongMethod = await fetch(base + '/api/v2/robots', { method: 'POST', headers: auth });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal((await wrongMethod.json()).code, 'invalid_request');
+});
+
+async function waitForCommand(url, headers) {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const response = await fetch(url, { headers });
+    assert.equal(response.status, 200);
+    const command = await response.json();
+    if (!['accepted', 'running'].includes(command.data.state)) return command.data;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail('command did not reach a terminal state');
+}
+
+test('V2 Stop admits without a key, records a command, and can be reconciled', async t => {
+  const stops = [];
+  const controlService = { async handle(id, body) { stops.push([id, body]); return { stopped: true }; } };
+  const { base } = await start(t, true, { controlService });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const response = await fetch(base + `/api/v2/robots/${robot.id}/stop`, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: '{}'
+  });
+  assert.equal(response.status, 202);
+  assert.match(response.headers.get('location'), /\/commands\/[0-9a-f-]{36}$/);
+  const command = await waitForCommand(base + response.headers.get('location'), auth);
+  assert.equal(command.state, 'succeeded');
+  assert.equal(command.outcome, 'executed');
+  assert.deepEqual(stops, [[robot.id, { action: 'stop' }]]);
+});
+
+test('V2 Stop idempotency replays one command and rejects cross-resource key reuse', async t => {
+  const second = { ...robot, id: 'TEST_ROBOT_002', ip: '192.168.0.206' };
+  let count = 0;
+  const controlService = { async handle() { count++; return { stopped: true }; } };
+  const { base } = await start(t, true, { controlService, robots: [robot, second] });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const headers = { ...auth, 'Content-Type': 'application/json', 'Idempotency-Key': 'one-stop-request-key-0001' };
+  const first = await fetch(base + `/api/v2/robots/${robot.id}/stop`, { method: 'POST', headers, body: '{}' });
+  const replay = await fetch(base + `/api/v2/robots/${robot.id}/stop`, { method: 'POST', headers, body: '{"finish_behavior":"hold"}' });
+  assert.equal(first.status, 202);
+  assert.equal(replay.status, 202);
+  assert.equal(replay.headers.get('idempotency-replayed'), 'true');
+  assert.equal((await first.json()).data.id, (await replay.json()).data.id);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 1);
+
+  const conflict = await fetch(base + `/api/v2/robots/${second.id}/stop`, { method: 'POST', headers, body: '{}' });
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).code, 'idempotency_conflict');
+  assert.equal(count, 1);
+});
+
+test('V2 Stop: concurrent identical idempotent requests execute Stop once', async t => {
+  let count = 0;
+  const controlService = { async handle() { count++; await new Promise(resolve => setTimeout(resolve, 20)); return { stopped: true }; } };
+  const { base } = await start(t, true, { controlService });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const headers = { ...auth, 'Content-Type': 'application/json', 'Idempotency-Key': 'concurrent-stop-key-0001' };
+  const responses = await Promise.all(Array.from({ length: 12 }, () =>
+    fetch(base + `/api/v2/robots/${robot.id}/stop`, { method: 'POST', headers, body: '{}' })));
+  const bodies = await Promise.all(responses.map(response => response.json()));
+  assert.ok(responses.every(response => response.status === 202));
+  assert.equal(new Set(bodies.map(body => body.data.id)).size, 1);
+  assert.equal(responses.filter(response => response.headers.get('idempotency-replayed') === 'true').length, 11);
+  await waitForCommand(base + responses[0].headers.get('location'), auth);
+  assert.equal(count, 1);
+});
+
+test('V2 commands and idempotency survive a gateway restart; in-flight Stop becomes outcome_unknown', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rcsa-v2-http-'));
+  const dbPath = path.join(dir, 'commands.sqlite');
+  const headers = { ...auth, 'Content-Type': 'application/json' };
+
+  // One ordered cleanup owner: every app (HTTP server + SQLite handle) is closed,
+  // newest first, before the temp directory is removed — also when an assertion
+  // throws. app.close() is idempotent, so apps the test already closed are safe
+  // to close again. Cleanup errors are reported, never swallowed.
+  const apps = [];
+  const open = async controlService => {
+    const started = await start(t, true, { controlService, dbPath, manualClose: true });
+    apps.push(started.app);
+    return started;
+  };
+  const cleanup = async () => {
+    const errors = [];
+    for (const app of [...apps].reverse()) {
+      try { await app.close(); } catch (error) { errors.push(error); }
+    }
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (error) { errors.push(error); }
+    return errors;
+  };
+
+  let failure;
+  try {
+    let calls = 0;
+    const finishing = { async handle() { calls++; return { stopped: true }; } };
+    const first = await open(finishing);
+    await fetch(first.base + '/api/discover', { method: 'POST' });
+    const done = await fetch(first.base + `/api/v2/robots/${robot.id}/stop`, {
+      method: 'POST', headers: { ...headers, 'Idempotency-Key': 'restart-finished-key-01' }, body: '{}'
+    });
+    const doneLocation = done.headers.get('location');
+    assert.equal((await waitForCommand(first.base + doneLocation, auth)).state, 'succeeded');
+    await first.app.close();
+
+    // A Stop whose robot call never returns before the gateway goes away.
+    const hanging = { handle() { calls++; return new Promise(() => {}); } };
+
+    const second = await open(hanging);
+    await fetch(second.base + '/api/discover', { method: 'POST' });
+    const stuck = await fetch(second.base + `/api/v2/robots/${robot.id}/stop`, {
+      method: 'POST', headers: { ...headers, 'Idempotency-Key': 'restart-inflight-key-01' }, body: '{}'
+    });
+    const stuckLocation = stuck.headers.get('location');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(calls, 2);
+    await second.app.v2CommandStore.close({ waitMs: 0 }); // abandon in-flight work unrecorded
+    await second.app.close();
+
+    const third = await open(hanging);
+    await fetch(third.base + '/api/discover', { method: 'POST' });
+    assert.equal((await waitForCommand(third.base + doneLocation, auth)).outcome, 'executed');
+    const reconciled = await waitForCommand(third.base + stuckLocation, auth);
+    assert.equal(reconciled.state, 'outcome_unknown');
+    assert.equal(reconciled.outcome, 'unknown');
+    assert.equal(reconciled.problem.code, 'outcome_unknown');
+    const replay = await fetch(third.base + `/api/v2/robots/${robot.id}/stop`, {
+      method: 'POST', headers: { ...headers, 'Idempotency-Key': 'restart-inflight-key-01' }, body: '{}'
+    });
+    assert.equal(replay.status, 202);
+    assert.equal(replay.headers.get('idempotency-replayed'), 'true');
+    assert.equal(replay.headers.get('location'), stuckLocation);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(calls, 2, 'reconciled command must not be rerun');
+  } catch (error) {
+    failure = error;
+  }
+  const cleanupErrors = await cleanup();
+  if (failure) {
+    if (cleanupErrors.length) failure.cleanupErrors = cleanupErrors;
+    throw failure;
+  }
+  if (cleanupErrors.length === 1) throw cleanupErrors[0];
+  if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, 'restart test cleanup failed');
+});
+
+test('V2 Stop refuses unsafe stand_slow and records an unconfirmed stop as unknown', async t => {
+  const error = Object.assign(new Error('Check the robot'), { code: 'STOP_UNCONFIRMED', status: 502 });
+  let calls = 0;
+  const controlService = { async handle() { calls++; throw error; } };
+  const { base } = await start(t, true, { controlService });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/stop`;
+  const unsafe = await fetch(url, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ finish_behavior: 'stand_slow' })
+  });
+  assert.equal(unsafe.status, 501);
+  assert.equal((await unsafe.json()).code, 'capability_unavailable');
+  assert.equal(calls, 0);
+
+  const accepted = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: '{}' });
+  const command = await waitForCommand(base + accepted.headers.get('location'), auth);
+  assert.equal(command.state, 'outcome_unknown');
+  assert.equal(command.outcome, 'unknown');
+  assert.equal(command.problem.code, 'stop_unconfirmed');
+  assert.equal(calls, 1);
+});

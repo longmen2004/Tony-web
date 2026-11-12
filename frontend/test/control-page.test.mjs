@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { control } from '../public/pages/control.mjs';
-import { robotModes, manualPC } from '../public/controls/modes.mjs';
+import { robotModes, activeModes, modeGroups, manualPC } from '../public/controls/modes.mjs';
 import { createModeController } from '../public/controls/mode-controller.mjs';
 import { createHeadControl } from '../public/controls/head-control.mjs';
 import { createDemo } from '../public/demo.mjs';
@@ -19,18 +19,22 @@ function pageState(extra = {}) {
 
 // ---------- Layout ----------
 
-test('sidebar lists all 18 modes and every mode keeps the camera visible', () => {
-  assert.equal(robotModes.length, 18);
-  assert.deepEqual(robotModes.map(m => m.id), Array.from({ length: 18 }, (_, i) => i + 1));
+test('the picker offers modes 1-8 with Transport marked experimental; every mode keeps the camera visible', () => {
+  assert.equal(robotModes.length, 18, 'all robot function IDs keep their names');
+  assert.deepEqual(activeModes.map(m => m.id), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(modeGroups.flatMap(g => g.ids).sort(), [1, 2, 3, 4, 5, 6, 7, 8]);
   for (const mode of robotModes) {
     const html = control(pageState({ robotMode: mode.id }));
-    assert.equal(html.match(/data-robot-mode="/g).length, 18);
+    // A mode outside 1-8 (reported by the robot) is still shown as the current one.
+    assert.equal(html.match(/data-robot-mode="/g).length, mode.id <= 8 ? 8 : 9);
+    assert.match(html, new RegExp(`data-robot-mode="${mode.id}" class="selected" aria-current="page"`));
     assert.ok(html.includes('control-camera-view'), `camera missing in mode ${mode.id}`);
     assert.ok(html.includes('data-op="mode-start"'), `Start missing in mode ${mode.id}`);
     for (const global of ['data-op="confirm-auto"', 'data-op="mode-stop"', 'data-op="confirm-reboot"']) assert.ok(html.includes(global));
     // Reset robot and Restart program are merged into the one Reboot system button.
     assert.ok(!html.includes('data-op="mode-reset"') && !html.includes('data-op="confirm-restart"'));
   }
+  assert.match(control(pageState({ robotMode: 8 })), /MODE 8 · EXPERIMENTAL/);
 });
 
 test('mode 1 has Manual PC and Gamepad tabs; head controls exist only in Manual PC', () => {

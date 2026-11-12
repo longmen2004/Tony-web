@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f5f2">
+  <meta name="theme-color" content="#0b0e13">
   <meta name="description" content="RCSA Bot Studio. A connected workspace for robot control, actions, vision and calibration.">
   <title>Overview · RCSA Bot Studio</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
@@ -11,27 +11,81 @@
   <link rel="stylesheet" href="/control.css">
   <link rel="stylesheet" href="/status.css">
   <link rel="stylesheet" href="/pose-designer.css">
+  <!-- Redesign layer (look only): loaded last. -->
+  <link rel="stylesheet" href="/studio.css">
   <!-- JavaScript entry point: app.js loads page modules through views.mjs. -->
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#workspace">Skip to workspace</a>
-  <header class="app-header">
-    <a class="brand" href="/" data-nav="overview" aria-label="RCSA Bot Studio home"><img src="/mark.svg" width="27" height="31" alt=""><span>RCSA Bot <small>STUDIO</small></span><span class="version">01</span></a>
-    <nav id="navigation" class="navigation" aria-label="Main navigation"></nav>
-    <div class="header-actions"><button class="robot-picker" id="connect-button"><span class="status-dot" id="connection-dot"></span><span id="connection-label">Connect robot</span><span class="chevron">⌄</span></button><button class="icon-button" id="help-button" aria-label="Open workspace guide">?</button></div>
-  </header>
-  <main id="workspace" class="workspace" tabindex="-1">
-    <div class="workspace-heading"><div><div class="eyebrow" id="page-eyebrow">YOUR ROBOT WORKSPACE</div><h1 id="page-title">Overview<span>.</span></h1></div><div class="heading-actions"><span class="mode-badge" id="mode-badge">OFFLINE WORKSPACE</span><button class="button subtle" id="demo-button">Explore demo <span aria-hidden="true">↗</span></button><button class="button stop-button" id="stop-button" disabled><span class="stop-symbol"></span>Stop action</button></div></div>
-    <!-- Only this container is replaced when switching pages. Layouts live in pages/. -->
-    <div id="page-content" class="page-content"></div>
-  </main>
-  <footer class="status-bar"><span><span class="status-dot" id="backend-dot"></span><span id="backend-label">Connecting to gateway</span><span class="footer-divider">/</span><span id="footer-robot">No robot selected</span></span><span><span id="sync-label">Awaiting telemetry</span><span class="footer-divider">/</span>RCSA BOT PROJECT <span class="footer-version">v1.0</span></span></footer>
-  <dialog id="connection-dialog" class="dialog connection-dialog" aria-labelledby="connection-title"><div class="dialog-heading"><div><div class="eyebrow">LOCAL NETWORK</div><h2 id="connection-title">Find your robot<span>.</span></h2></div><button class="icon-button" data-close-dialog aria-label="Close connection dialog">×</button></div><p class="muted">Power on your robot and connect it to the same network as this computer.</p><div id="robot-list" class="robot-list"></div><div class="dialog-footer"><span id="discovery-status" class="muted">Discovery uses your local network.</span><button class="button primary" id="discover-button">Discover robots <span aria-hidden="true">↗</span></button></div></dialog>
-  <dialog id="editor-dialog" class="dialog" aria-labelledby="editor-title"><div class="dialog-heading"><div><div class="eyebrow" id="editor-eyebrow">YOUR WORKSPACE</div><h2 id="editor-title">Save a pose<span>.</span></h2></div><button class="icon-button" data-close-dialog aria-label="Close dialog">×</button></div><form id="editor-form"></form></dialog>
+  <div class="app-shell">
+    <!-- Sidebar: grouped navigation (rendered by app.js from ui-core.mjs navGroups) and system status. -->
+    <aside class="sidebar" id="sidebar" aria-label="Sidebar">
+      <div class="sidebar-brand">
+        <a class="brand" href="/" data-nav="overview" aria-label="RCSA Bot Studio home"><span class="brand-mark"><img src="/mark.svg" width="20" height="23" alt=""></span><span class="brand-name">RCSA Bot<small>Studio</small></span></a>
+        <button class="icon-button sidebar-close" type="button" data-sidebar-close aria-label="Close menu">×</button>
+      </div>
+      <nav id="navigation" class="navigation" aria-label="Main navigation"></nav>
+      <div class="sidebar-footer">
+        <div class="system-status" aria-label="System status">
+          <div class="system-row"><span class="status-dot" id="backend-dot"></span><span id="backend-label">Connecting to gateway</span></div>
+          <div class="system-row"><span class="status-dot muted-dot"></span><span id="footer-robot">No robot selected</span></div>
+          <div class="system-row system-sync"><span id="sync-label">Awaiting telemetry</span></div>
+          <div class="system-row api-status" id="api-status" role="status" aria-live="polite" hidden></div>
+        </div>
+        <span class="footer-version">RCSA BOT PROJECT · v1.0</span>
+      </div>
+    </aside>
+    <div class="sidebar-scrim" data-sidebar-close aria-hidden="true"></div>
+    <div class="main-column">
+      <header class="app-header">
+        <button class="icon-button menu-button" id="menu-button" type="button" aria-label="Open menu" aria-controls="sidebar" aria-expanded="false"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+        <div class="page-heading"><div class="eyebrow" id="page-eyebrow">MONITOR</div><h1 id="page-title">Overview</h1></div>
+        <div class="header-actions">
+          <span class="mode-badge" id="mode-badge">OFFLINE</span>
+          <button class="robot-picker" id="connect-button" type="button"><span class="status-dot" id="connection-dot"></span><span id="connection-label">Connect robot</span><span class="chevron" aria-hidden="true">⌄</span></button>
+          <button class="button subtle" id="demo-button" type="button">Explore demo</button>
+          <button class="icon-button" id="theme-button" type="button" aria-label="Switch to light theme" title="Switch theme"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg></button>
+          <button class="icon-button" id="help-button" type="button" aria-label="Open workspace guide" title="Guide">?</button>
+          <button class="button stop-button" id="stop-button" type="button" title="Stop every task this page started: mode, movement, action player, Pose Designer" disabled><span class="stop-symbol"></span>STOP</button>
+        </div>
+      </header>
+      <main id="workspace" class="workspace" tabindex="-1">
+        <!-- Only this container is replaced when switching pages. Layouts live in pages/. -->
+        <div id="page-content" class="page-content"></div>
+      </main>
+    </div>
+  </div>
+  <!-- Connect (redesign): left = safety checklist + demo, right = discovered robots + add by address.
+       Opens on start-up when no robot is selected. Choosing a robot never starts movement. -->
+  <dialog id="connection-dialog" class="dialog connection-dialog connect-screen" aria-labelledby="connection-title">
+    <div class="connect-grid">
+      <section class="connect-intro">
+        <div class="connect-brand"><span class="brand-mark"><img src="/mark.svg" width="20" height="23" alt=""></span><strong>RCSA Bot Studio</strong></div>
+        <div><div class="eyebrow">LOCAL NETWORK</div><h2 id="connection-title">Connect a robot</h2>
+        <p class="muted">Choose a robot on your network. Nothing moves until you press Start on the Control page.</p></div>
+        <fieldset class="connect-checklist"><legend>Before you start</legend>
+          <label class="check-field"><input type="checkbox" data-safety-check="ground">Robot on flat ground, 1 m clear around it</label>
+          <label class="check-field"><input type="checkbox" data-safety-check="power">Battery charged, power switch on</label>
+          <label class="check-field"><input type="checkbox" data-safety-check="catch">Someone can catch or support the robot</label>
+          <small class="muted">A reminder only — it does not block connecting. Remembered in this browser.</small>
+        </fieldset>
+        <div class="connect-demo"><strong>No robot nearby?</strong><span class="muted">Explore every page with simulated data. No commands are sent.</span><button class="button" type="button" id="connect-demo-button">Explore demo</button></div>
+      </section>
+      <section class="connect-main">
+        <div class="dialog-heading"><div><h3>Robots on this network</h3><span id="discovery-status" class="muted">Discovery uses your local network.</span></div><span class="connect-head-actions"><button class="button primary" id="discover-button">Discover robots</button><button class="icon-button" data-close-dialog aria-label="Close connection dialog">×</button></span></div>
+        <div id="robot-list" class="robot-list"></div>
+        <form id="address-form" class="connect-address" novalidate>
+          <label class="field">Find by address <small class="muted">sends the discovery request to one private IPv4 address</small>
+            <span class="connect-address-row"><input id="connect-address" inputmode="decimal" autocomplete="off" placeholder="192.168.0.205" pattern="\d{1,3}(\.\d{1,3}){3}"><button class="button" type="submit" id="address-button">Find</button></span></label>
+        </form>
+      </section>
+    </div>
+  </dialog>
+  <dialog id="editor-dialog" class="dialog" aria-labelledby="editor-title"><div class="dialog-heading"><div><div class="eyebrow" id="editor-eyebrow">YOUR WORKSPACE</div><h2 id="editor-title">Save a pose</h2></div><button class="icon-button" data-close-dialog aria-label="Close dialog">×</button></div><form id="editor-form"></form></dialog>
   <!-- Fall recovery (Modes 1, 2, 3 and 4, only when the robot reports them): opened only when the robot reports "awaiting_approval" (controls/recovery-monitor.mjs). Closing it never approves. The eyebrow and first paragraph are filled per mode by app.js (approvalDialogText). -->
   <dialog id="recovery-dialog" class="dialog" aria-labelledby="recovery-title"><div class="dialog-heading"><div><div class="eyebrow" id="recovery-dialog-eyebrow">FALL RECOVERY</div><h2 id="recovery-title">Robot recovered. Continue operations?</h2></div><button class="icon-button" data-close-dialog aria-label="Close without deciding">×</button></div><p id="recovery-dialog-body">The robot stood up and is paused. <strong>Continue</strong> lets you continue. <strong>Stay stopped</strong> keeps it stopped and ends this session.</p><p class="muted">Closing this window does not approve anything. The question stays available above the camera.</p><div class="dialog-footer"><button class="button recovery-dialog-stop" type="button" data-op="mode-stop">■ Stop mode</button><span class="recovery-dialog-choices"><button class="button" type="button" data-op="recovery-stay">Stay stopped</button><button class="button primary" type="button" data-op="recovery-continue">Continue</button></span></div></dialog>
-  <dialog id="guide-dialog" class="dialog" aria-labelledby="guide-title"><div class="dialog-heading"><div><div class="eyebrow">RCSA BOT STUDIO</div><h2 id="guide-title">A place to move<span>.</span></h2></div><button class="icon-button" data-close-dialog aria-label="Close guide">×</button></div><p>Connect a robot for live control, or explore demo mode without operating hardware.</p><div class="guide-grid"><div><strong>01 / Connect</strong><p>Use the robot selector to discover devices on your LAN.</p></div><div><strong>02 / Explore</strong><p>Control movement, run saved actions, view the camera and calibrate your IMU.</p></div><div><strong>03 / Create</strong><p>Save poses and action shortcuts in this browser. Build your dance library one move at a time.</p></div></div><p class="inline-note">Stop action requests stop the software action player. They are not a hardware emergency stop. An accepted command does not confirm that physical movement has finished.</p></dialog>
+  <dialog id="guide-dialog" class="dialog" aria-labelledby="guide-title"><div class="dialog-heading"><div><div class="eyebrow">RCSA BOT STUDIO</div><h2 id="guide-title">Getting started</h2></div><button class="icon-button" data-close-dialog aria-label="Close guide">×</button></div><p>Connect a robot for live control, or explore demo mode without operating hardware.</p><div class="guide-grid"><div><strong>1 · Connect</strong><p>Use <em>Connect robot</em> at the top to discover robots on your local network.</p></div><div><strong>2 · Operate</strong><p>Control runs modes 1–8. Transport is experimental and may not complete delivery.</p></div><div><strong>3 · Create</strong><p>Run actions, design poses frame by frame and save shortcuts in this browser.</p></div><div><strong>4 · Maintain</strong><p>Diagnostics: check servo positions and set servo IDs. Settings: calibrate the IMU, board connection and camera.</p></div></div><p class="inline-note">STOP requests stop every task this page started (mode, movement, action player). They are software requests, not a hardware emergency stop. An accepted command does not confirm that physical movement has finished.</p></dialog>
   <!-- Compact fall-recovery status (components/recovery-status.mjs recoveryPopup). Non-modal; never takes focus. The live region stays in the page so updates are announced politely. -->
   <aside id="recovery-popup" class="recovery-popup-host" aria-label="Auto stand-up recovery status"><div id="recovery-popup-live" role="status" aria-live="polite" aria-atomic="true"></div></aside>
   <div id="toasts" class="toast-stack" aria-live="polite" aria-atomic="false"></div>

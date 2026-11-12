@@ -22,7 +22,7 @@ function liveState(extra = {}) {
   const hardware = structuredClone(demo.hardware); hardware.hardware.camera = { ...CSI };
   return { demo: false, robot: { id: 'R1', status: 'online', ip: '192.168.0.205' }, hardware, catalog, positions: [], imu: null, recovery: null,
     records: [], logs: [], history: [[], [], []], actionFilter: 'All', actionSearch: '', repeats: 1, catalogSearch: '', busy: false,
-    page: 'settings', settingsTab: 'general', board: { data: null, error: '', draft: null, epoch: null },
+    page: 'settings', settingsTab: 'camera', board: { data: null, error: '', draft: null, epoch: null },
     preview: false, modeOwned: false, controlRunning: false, camera: freshCamera(), ...extra };
 }
 const settingsHtml = state => renderers.settings(state);

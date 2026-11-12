@@ -1,0 +1,251 @@
+const crypto = require('node:crypto');
+const { AppError } = require('../domain/errors.cjs');
+
+const problemCodes = {
+  ROBOT_NOT_FOUND: 'robot_not_found',
+  ROBOT_STALE: 'presence_stale',
+  IDENTITY_CONFLICT: 'identity_conflict',
+  INVALID_ROBOT_ID: 'invalid_request',
+  METHOD_NOT_ALLOWED: 'invalid_request',
+  INVALID_ROBOT_RESPONSE: 'outcome_unknown',
+  ROBOT_UNREACHABLE: 'robot_unreachable'
+};
+
+function authorized(request, token) {
+  const value = request.headers.authorization || '';
+  if (!value.startsWith('Bearer ')) return false;
+  const supplied = Buffer.from(value.slice(7), 'utf8');
+  const expected = Buffer.from(token, 'utf8');
+  return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+}
+
+// RFC 9457 problem document shared by REST routes and the WebSocket handshake.
+function problemFor(error) {
+  const known = error instanceof AppError;
+  const status = known ? error.status : 500;
+  const code = known ? (problemCodes[error.code] || error.code.toLowerCase()) : 'internal_error';
+  return {
+    status,
+    value: {
+      type: 'urn:rcsa:problem:' + code,
+      title: known ? error.message : 'Internal server error',
+      status,
+      code,
+      outcome: status === 422 ? 'rejected' : status >= 500 ? 'unknown' : 'not_executed',
+      retryable: status === 503 || status === 429
+    }
+  };
+}
+
+const LOGIN_BODY_LIMIT = 2048;
+
+function authenticationRequired(response, title = 'Missing or invalid V2 credential') {
+  response.setHeader('WWW-Authenticate', 'Bearer realm="rcsa-api-v2"');
+  return new AppError('AUTHENTICATION_REQUIRED', title, 401);
+}
+
+// Browser session endpoints (/api/v2/auth/*). Only reached when browser
+// sessions are enabled. Problem titles are fixed strings: they never echo a
+// password, cookie, CSRF token or URL.
+async function handleAuthRoute({ request, response, url, browser, readJson, json, cookies }) {
+  const route = url.pathname.slice('/api/v2/auth/'.length);
+  if (!['login', 'session', 'logout'].includes(route)) throw new AppError('NOT_FOUND', 'V2 route not found', 404);
+  if (url.search) throw new AppError('INVALID_REQUEST', 'Session endpoints accept no query parameters');
+  if (request.headers.authorization !== undefined) {
+    throw new AppError('INVALID_REQUEST', 'Session endpoints do not accept an Authorization header');
+  }
+  const method = request.method === 'HEAD' ? 'GET' : request.method;
+  const expected = route === 'session' ? 'GET' : 'POST';
+  if (method !== expected) {
+    response.setHeader('Allow', expected);
+    throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+  }
+  const sessionView = session => ({
+    data: {
+      authenticated: true,
+      csrf_token: session.csrfToken,
+      expires_at: new Date(session.expiresMs).toISOString(),
+      idle_expires_at: new Date(session.idleExpiresMs).toISOString()
+    }
+  });
+
+  if (route === 'login') {
+    // Login CSRF: only an exact allowed Origin may create a session.
+    if (!browser.originAllowed(request.headers.origin)) throw new AppError('PERMISSION_DENIED', 'Origin is not allowed', 403);
+    const admitted = browser.limiter.admit(request.socket.remoteAddress || 'unknown');
+    if (!admitted.allowed) {
+      response.setHeader('Retry-After', String(admitted.retryAfterSeconds));
+      throw new AppError('TOO_MANY_REQUESTS', 'Too many login attempts', 429);
+    }
+    const body = await readJson(request, LOGIN_BODY_LIMIT);
+    const keys = Object.keys(body);
+    if (keys.length !== 1 || keys[0] !== 'password' || typeof body.password !== 'string' || body.password.length > 1024) {
+      throw new AppError('INVALID_REQUEST', 'Body must be {"password": string}');
+    }
+    if (!browser.verifySecret(body.password)) throw authenticationRequired(response, 'Login failed');
+    browser.limiter.succeeded(request.socket.remoteAddress || 'unknown');
+    // Fixation prevention: a presented session is never reused or upgraded;
+    // it is revoked and a fresh server-generated ID is issued.
+    for (const value of cookies) browser.sessions.revoke(value);
+    const session = browser.sessions.create();
+    json(200, sessionView(session), { 'Set-Cookie': browser.setCookie(session.id) });
+    return;
+  }
+
+  if (cookies.length > 1) throw authenticationRequired(response, 'Use exactly one V2 credential');
+  const session = cookies.length ? browser.sessions.get(cookies[0]) : null;
+  if (!session) {
+    if (cookies.length) response.setHeader('Set-Cookie', browser.clearCookie());
+    throw authenticationRequired(response);
+  }
+  if (route === 'session') {
+    if (request.headers.origin !== undefined && !browser.originAllowed(request.headers.origin)) {
+      throw new AppError('PERMISSION_DENIED', 'Origin is not allowed', 403);
+    }
+    json(200, sessionView(session));
+    return;
+  }
+  // Logout changes state, so it carries the same Origin + CSRF checks.
+  requireBrowserWriteChecks(request, browser, session);
+  browser.sessions.revoke(cookies[0]);
+  response.writeHead(204, { 'Set-Cookie': browser.clearCookie() });
+  response.end();
+}
+
+function requireBrowserWriteChecks(request, browser, session) {
+  if (!browser.originAllowed(request.headers.origin)) throw new AppError('PERMISSION_DENIED', 'Origin is not allowed', 403);
+  const supplied = request.headers['x-csrf-token'];
+  if (typeof supplied !== 'string' || !browser.csrfValid(session, supplied)) {
+    throw new AppError('PERMISSION_DENIED', 'CSRF token missing or invalid', 403);
+  }
+}
+
+const ROBOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+function createV2Routes({ config, repository, compatibility, commandStore, controlService, readJson, browserSessions = null }) {
+  return async function handleV2(request, response, url) {
+    if (!url.pathname.startsWith('/api/v2')) return false;
+    if (!config.v2Enabled) return false;
+
+    function problem(error) {
+      const { status, value } = problemFor(error);
+      response.writeHead(status, { 'Content-Type': 'application/problem+json; charset=utf-8' });
+      response.end(JSON.stringify(value));
+    }
+    function json(status, value, headers = {}) {
+      response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...headers });
+      response.end(request.method === 'HEAD' ? undefined : JSON.stringify(value));
+    }
+    function getOnly() {
+      const method = request.method === 'HEAD' ? 'GET' : request.method;
+      if (method !== 'GET') {
+        response.setHeader('Allow', 'GET');
+        throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+      }
+    }
+    try {
+      let principal;
+      // Browser sessions disabled: cookies are ignored entirely and the
+      // /api/v2/auth/* paths behave like any other unknown V2 path.
+      const cookies = browserSessions ? browserSessions.readCookies(request) : [];
+      if (browserSessions && cookies.length && request.headers.authorization !== undefined) {
+        throw authenticationRequired(response, 'Use exactly one V2 credential');
+      }
+      if (browserSessions && url.pathname.startsWith('/api/v2/auth/')) {
+        await handleAuthRoute({ request, response, url, browser: browserSessions, readJson, json, cookies });
+        return true;
+      }
+      if (cookies.length) {
+        if (cookies.length > 1) throw authenticationRequired(response, 'Use exactly one V2 credential');
+        const session = browserSessions.sessions.get(cookies[0]);
+        if (!session) {
+          response.setHeader('Set-Cookie', browserSessions.clearCookie());
+          throw authenticationRequired(response);
+        }
+        // Defense in depth on top of SameSite=Strict: a cookie request that
+        // names a foreign Origin is refused even for reads.
+        if (request.headers.origin !== undefined && !browserSessions.originAllowed(request.headers.origin)) {
+          throw new AppError('PERMISSION_DENIED', 'Origin is not allowed', 403);
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') requireBrowserWriteChecks(request, browserSessions, session);
+        principal = session.principal;
+      } else {
+        if (!authorized(request, config.v2ApiToken)) throw authenticationRequired(response);
+        principal = crypto.createHash('sha256').update(config.v2ApiToken).digest('hex');
+      }
+      if (url.pathname === '/api/v2/robots') {
+        getOnly();
+        json(200, compatibility.listRobots());
+        return true;
+      }
+      const stopMatch = /^\/api\/v2\/robots\/([^/]+)\/stop$/.exec(url.pathname);
+      if (stopMatch) {
+        if (request.method !== 'POST') {
+          response.setHeader('Allow', 'POST');
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        let robotId;
+        try { robotId = decodeURIComponent(stopMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        repository.requireRobot(robotId);
+        const body = await readJson(request, config.maxBodyBytes, true);
+        if (Object.keys(body).some(key => key !== 'finish_behavior')) {
+          throw new AppError('INVALID_REQUEST', 'Only finish_behavior is accepted');
+        }
+        const finishBehavior = body.finish_behavior === undefined ? 'hold' : body.finish_behavior;
+        if (!['hold', 'stand_slow'].includes(finishBehavior)) {
+          throw new AppError('INVALID_REQUEST', 'finish_behavior must be hold or stand_slow');
+        }
+        if (finishBehavior === 'stand_slow') {
+          throw new AppError('CAPABILITY_UNAVAILABLE', 'V1 compatibility cannot verify that stand_slow is safe during a fall or recovery', 501);
+        }
+        const idempotencyKey = request.headers['idempotency-key'];
+        if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || idempotencyKey.length < 16 || idempotencyKey.length > 128)) {
+          throw new AppError('INVALID_REQUEST', 'Idempotency-Key must contain 16 to 128 characters');
+        }
+        const fingerprint = `POST\n/api/v2/robots/${robotId}/stop\n${JSON.stringify({ finish_behavior: finishBehavior })}`;
+        const admitted = commandStore.admit({
+          principal, idempotencyKey, fingerprint, robotId, kind: 'stop',
+          work: () => controlService.handle(robotId, { action: 'stop' })
+        });
+        const commandId = admitted.command.data.id;
+        json(202, admitted.command, {
+          Location: `/api/v2/robots/${encodeURIComponent(robotId)}/commands/${commandId}`,
+          ...(admitted.reused ? { 'Idempotency-Replayed': 'true' } : {})
+        });
+        return true;
+      }
+      const commandMatch = /^\/api\/v2\/robots\/([^/]+)\/commands\/([0-9a-f-]{36})$/.exec(url.pathname);
+      if (commandMatch) {
+        getOnly();
+        let robotId;
+        try { robotId = decodeURIComponent(commandMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        json(200, commandStore.get(robotId, commandMatch[2]));
+        return true;
+      }
+      // The event stream is WebSocket-only (see http/v2Events.cjs); a plain
+      // HTTP request is told to upgrade instead of receiving a generic 404.
+      if (/^\/api\/v2\/robots\/[^/]+\/events$/.test(url.pathname)) {
+        response.setHeader('Upgrade', 'websocket');
+        throw new AppError('UPGRADE_REQUIRED', 'The event stream requires a WebSocket upgrade', 426);
+      }
+      const match = /^\/api\/v2\/robots\/([^/]+)\/(state|capabilities)$/.exec(url.pathname);
+      if (!match) throw new AppError('NOT_FOUND', 'V2 route not found', 404);
+      getOnly();
+      let robotId;
+      try { robotId = decodeURIComponent(match[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+      const value = match[2] === 'state'
+        ? compatibility.getState(robotId)
+        : await compatibility.getCapabilities(robotId);
+      json(200, value);
+      return true;
+    } catch (error) {
+      if (!response.headersSent) problem(error);
+      return true;
+    }
+  };
+}
+
+module.exports = { createV2Routes, authorized, problemFor, ROBOT_ID_PATTERN };
