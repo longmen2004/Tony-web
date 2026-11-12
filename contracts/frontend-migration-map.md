@@ -10,7 +10,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Set servo ID | board communication, single status, `SetBusServoID` | `POST /servos/id-changes` for the write only (Phase 4 step 4, behind the flag); board check and isolated-servo diagnostic stay V1 (no V0.1 equivalent; `status-reads` is not one) |
 | Servo count | `Get/SetServoCount` | **Deferred:** `/hardware/servo-configuration` is not in V0.1 |
 | Board transport | `Get/SetBoardCommunication` | `GET/PUT /hardware/board-channel` (Phase 4 step 3, behind the flag; PUT with `If-Match`) |
-| Camera settings | camera config/status/preview RPC | `GET/PUT /camera/config`, camera events; **preview deferred** |
+| Camera settings | camera config/status/preview RPC | `GET/PUT /camera/config` for the saved config (Phase 4 step 5, behind the flag; PUT with `If-Match`); live status, camera events and **preview stay V1 (deferred)** |
 | IMU calibration | IMU calibration RPC family | `POST /imu/calibration-jobs` and progress events; job query/capture/save **deferred** |
 | Action library | `RunAction*`, stop methods | `POST /actions/{actionName}/playbacks`, command events |
 | Pose Designer | user-action and preview RPC family | `/actions`, `/pose-previews`, command events |
@@ -279,6 +279,81 @@ A request to change ID 17 to 18 was admitted once, then reached terminal state
 `failed` with outcome `not_executed` and problem code `usb_required`. This
 confirms the server-side active-USB interlock runs before `SetBusServoID`; no
 servo ID was written, no motor moved, and no restart or reboot was requested.
+
+## Phase 4 step 5 status: Settings -> Camera config
+
+Still behind the same flag; **the default stays V1**. Only the saved camera
+config is migrated. **Preview start/stop and the live camera status
+(`GetCameraStatus`: preview, open camera, running function) stay V1**: preview is
+deferred in V0.1 and the status is needed for the page's own save blocker.
+
+Backend: `GET /robots/{robotId}/camera/config` returns
+`{ data: { saved, applied, restart_required: false } }` plus an ETag over that
+data (`applied` is the open camera's config, or the saved one while the camera is
+closed, because the saved config is used the next time it opens). `PUT` takes the
+settings object (`backend`, `width`, `height`, `fps`, plus only `usb_device` for
+USB or `csi_index` for CSI; same limits as V1 `SetCameraConfig`) and requires
+`If-Match`. In order, nothing is sent to the Pi when an earlier step refuses:
+
+1. invalid body or missing `If-Match` -> `400 invalid_request` (no robot call);
+2. read config + status; stale ETag -> `412 precondition_failed`;
+3. a running function -> `409 mode_not_idle`; preview or camera open ->
+   `409 camera_in_use`. The gateway never stops a mode or closes a camera to
+   make a save work; the Pi checks the same again;
+4. one `SetCameraConfig`, then the saved config is read back. Only a matching
+   readback is `200`. A certain Pi refusal is `422 robot_rejected`. A lost or
+   timed-out answer (including the Pi's "camera request timed out") is decided by
+   the readback alone: match -> `200`; otherwise `504 outcome_unknown`. A `200`
+   from the Pi whose readback does not match is also `504`. Never resent.
+
+Frontend (`app.js` `loadCamera` / `saveCameraSettings`):
+
+- Client: `getCameraConfig(robotId)` (ETag required) and
+  `setCameraConfig(robotId, settings, { ifMatch })` (status 0 before sending for
+  bad settings / ETag / CSRF; mutation, 30 s timeout, never retried).
+- Bridge `readCameraConfig({ robotId, v1Read })`: one V2 GET in mode `v2`, one
+  V1 fallback read on any failure (source `v1`, no ETag).
+- Bridge `saveCameraConfig({ robotId, settings, source, etag, v1Save })`, one
+  write per call:
+  - V1 (the unchanged V1 save + readback) when the route is not `v2`, the shown
+    config came from V1, the robot ID is not addressable, or no credential /
+    CSRF token was available before sending.
+  - V2 config shown without an ETag, or settings the client refuses:
+    `V2_CAMERA_REFRESH`, nothing sent.
+  - `412` -> `V2_CAMERA_STALE`; `409`/`422`/other 4xx -> `V2_CAMERA_REFUSED`
+    (certainly not saved).
+  - network error, timeout, 5xx, unreadable `200` -> **one safe GET readback**:
+    match -> saved (`recovered`); otherwise `V2_CAMERA_OUTCOME_UNKNOWN`. A `200`
+    with non-matching saved config is also `V2_CAMERA_OUTCOME_UNKNOWN`.
+  - **After the PUT may have left the browser no V1 save follows, ever.**
+- Page: the existing blocker (mode running, preview open, camera open) still
+  runs first. After a stale/uncertain/refresh outcome the ETag is dropped and the
+  config is read again on the next render; the source stays `v2`, so a V1 save
+  cannot follow. An ETag is used only for the robot it was read from. Demo mode
+  always uses V1. No credential, CSRF token or ETag is logged or stored.
+
+Not migrated (still V1): camera preview start/stop, `GetCameraStatus`, the
+camera stream URL and every other write.
+
+Tests: `backend/test/v2Compatibility.test.cjs` (read, save + readback, body and
+If-Match validation with no robot call, 412 without write, `mode_not_idle` /
+`camera_in_use` without write, certain refusal, recovered timeout, unconfirmed
+timeout and mismatch, one `SetCameraConfig` in every case, 405) and
+`frontend/test/v2-camera-config.test.mjs` (V1 default, V1 routing, no-ETag and
+invalid settings send nothing, read fallback, exact PUT with If-Match, session
+CSRF, 412, certain refusals, uncertain outcomes resolved by one readback and
+never resent, mismatch, 401/403, `readCamera` with V2 config + V1 status, page
+wiring). `v2-bridge` wiring assertions now allow `readCameraConfig` and
+`saveCameraConfig`.
+
+Hardware validation (2026-11-12): a temporary V2 gateway discovered the real
+`RCSABOTPRO` at `192.168.0.205`. A read returned the saved USB configuration
+(640 x 480 at 30 fps, automatic device), the applied configuration and a quoted
+ETag. A conditional PUT of the same settings was refused with
+`409 camera_in_use`, outcome `not_executed`, because the camera was already
+owned/open. The gateway did not close it or write the configuration. This
+validates the real read path and the safety interlock without interrupting the
+camera owner; no mode, preview, movement, restart or reboot was requested.
 
 ## Per-page exit criteria
 

@@ -258,6 +258,149 @@ test('V2 board channel requires a current ETag and validates before writing', as
   assert.deepEqual(calls, [['GetBoardCommunication', []]], 'a stale ETag reads but never writes');
 });
 
+// ---------- Camera config (Phase 4 step 5) ----------
+// A small fake Pi camera: saved config, live status, and a scriptable SetCameraConfig.
+function fakeCamera({ status = {}, onSet } = {}) {
+  const calls = [];
+  const robotState = {
+    saved: { backend: 'usb', usb_device: 'auto', width: 640, height: 480, fps: 30 },
+    status: { preview_active: false, camera_open: false, running_func: 0, active_camera: null, ...status }
+  };
+  const callRobot = async (_ip, method, params) => {
+    calls.push([method, params]);
+    if (method === 'GetCameraConfig') return [true, { camera: robotState.saved }, method];
+    if (method === 'GetCameraStatus') return [true, robotState.status, method];
+    if (method === 'SetCameraConfig') {
+      if (onSet) return onSet(params[0], robotState);
+      robotState.saved = { ...params[0] };
+      return [true, { camera: robotState.saved }, method];
+    }
+    return [true, {}, method];
+  };
+  return { calls, robotState, callRobot, sets: () => calls.filter(([method]) => method === 'SetCameraConfig').length };
+}
+const csi = { backend: 'csi', csi_index: 'auto', width: 1280, height: 720, fps: 15 };
+
+async function cameraSetup(t, options) {
+  const camera = fakeCamera(options);
+  const { base } = await start(t, true, { callRobot: camera.callRobot });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  camera.calls.length = 0;
+  const url = base + `/api/v2/robots/${robot.id}/camera/config`;
+  const read = await fetch(url, { headers: auth });
+  const put = (body, etag = read.headers.get('etag')) => fetch(url, {
+    method: 'PUT', headers: { ...auth, 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) }, body: JSON.stringify(body)
+  });
+  return { camera, url, read, put };
+}
+
+test('V2 camera config reads saved/applied and saves once with readback', async t => {
+  const { camera, read, put } = await cameraSetup(t);
+  assert.equal(read.status, 200);
+  const etag = read.headers.get('etag');
+  assert.match(etag, /^"camera-[A-Za-z0-9_-]+"$/);
+  const saved = { backend: 'usb', usb_device: 'auto', width: 640, height: 480, fps: 30 };
+  assert.deepEqual(await read.json(), { data: { saved, applied: saved, restart_required: false } });
+
+  const response = await put(csi);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).data.saved, csi);
+  assert.notEqual(response.headers.get('etag'), etag);
+  assert.equal(camera.sets(), 1);
+  assert.deepEqual(camera.calls.map(([method]) => method).slice(-3), ['SetCameraConfig', 'GetCameraConfig', 'GetCameraStatus'],
+    'the save is confirmed by reading the saved config back');
+});
+
+test('V2 camera config validates the body and requires a current ETag before writing', async t => {
+  const { camera, put } = await cameraSetup(t);
+  camera.calls.length = 0;
+  for (const body of [
+    { backend: 'usb', width: 640, height: 480 },                                  // fps missing
+    { backend: 'usb', width: 641, height: 480, fps: 30 },                         // odd width
+    { backend: 'hdmi', width: 640, height: 480, fps: 30 },                        // unknown source
+    { backend: 'usb', width: 640, height: 480, fps: 30, extra: 1 },               // unknown field
+    { backend: 'usb', csi_index: 0, width: 640, height: 480, fps: 30 },           // wrong source field
+    { backend: 'usb', width: 640, height: 480, fps: 0 }                           // fps must be > 0
+  ]) {
+    const response = await put(body);
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).code, 'invalid_request');
+  }
+  const noEtag = await put(csi, null);
+  assert.equal(noEtag.status, 400);
+  assert.equal(camera.calls.length, 0, 'invalid bodies and a missing If-Match never reach the robot');
+
+  const stale = await put(csi, '"camera-stale"');
+  assert.equal(stale.status, 412);
+  assert.equal((await stale.json()).code, 'precondition_failed');
+  assert.equal(camera.sets(), 0, 'a stale ETag reads but never writes');
+});
+
+test('V2 camera config refuses while a mode runs or the camera is open, without writing', async t => {
+  for (const [status, code] of [
+    [{ running_func: 3 }, 'mode_not_idle'],
+    [{ preview_active: true, camera_open: true }, 'camera_in_use'],
+    [{ camera_open: true }, 'camera_in_use']
+  ]) {
+    const { camera, put } = await cameraSetup(t, { status });
+    const response = await put(csi);
+    assert.equal(response.status, 409, code);
+    const problem = await response.json();
+    assert.equal(problem.code, code);
+    assert.equal(problem.outcome, 'not_executed');
+    assert.equal(camera.sets(), 0, 'Settings never writes while the camera is held');
+  }
+});
+
+test('V2 camera config: certain refusals, recovered lost answers and unconfirmed saves are never resent', async t => {
+  // Certain Pi refusal.
+  let setup = await cameraSetup(t, { onSet: () => [false, { error: 'camera is open' }, 'SetCameraConfig'] });
+  let response = await setup.put(csi);
+  assert.equal(response.status, 422);
+  assert.equal((await response.json()).outcome, 'rejected');
+  assert.equal(setup.camera.sets(), 1);
+
+  // The Pi reports a camera timeout, but the readback shows the new config: saved.
+  setup = await cameraSetup(t, { onSet: (settings, robotState) => { robotState.saved = { ...settings }; return [false, { error: 'camera request timed out' }, 'SetCameraConfig']; } });
+  response = await setup.put(csi);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).data.saved, csi);
+  assert.equal(setup.camera.sets(), 1);
+
+  // Timeout and the readback still shows the old config: uncertain, not resent.
+  setup = await cameraSetup(t, { onSet: () => [false, { error: 'camera request timed out' }, 'SetCameraConfig'] });
+  response = await setup.put(csi);
+  assert.equal(response.status, 504);
+  const problem = await response.json();
+  assert.equal(problem.code, 'outcome_unknown');
+  assert.equal(problem.outcome, 'unknown');
+  assert.equal(setup.camera.sets(), 1);
+
+  // The Pi said OK but saved something else: unconfirmed, not resent.
+  setup = await cameraSetup(t, { onSet: (_settings, robotState) => [true, { camera: robotState.saved }, 'SetCameraConfig'] });
+  response = await setup.put(csi);
+  assert.equal(response.status, 504);
+  assert.equal(setup.camera.sets(), 1);
+
+  // Core dimensions match but the CSI selector does not: still unconfirmed.
+  setup = await cameraSetup(t, { onSet: (settings, robotState) => {
+    robotState.saved = { ...settings, csi_index: 0 };
+    return [true, { camera: robotState.saved }, 'SetCameraConfig'];
+  } });
+  response = await setup.put(csi);
+  assert.equal(response.status, 504);
+  assert.equal(setup.camera.sets(), 1);
+});
+
+test('V2 camera config allows only GET, HEAD and PUT', async t => {
+  const { camera, url } = await cameraSetup(t);
+  camera.calls.length = 0;
+  const response = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(csi) });
+  assert.equal(response.status, 405);
+  assert.equal(response.headers.get('allow'), 'GET, HEAD, PUT');
+  assert.equal(camera.calls.length, 0);
+});
+
 async function waitForCommand(url, headers) {
   for (let attempt = 0; attempt < 30; attempt++) {
     const response = await fetch(url, { headers });

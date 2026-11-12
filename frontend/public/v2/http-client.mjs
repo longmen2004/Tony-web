@@ -2,8 +2,9 @@
 //
 // Used only through bridge.mjs (robot list, state, capabilities, command status,
 // the global Stop, the read-only Status -> Positions servo read, the
-// Settings -> Board connection GET/PUT with ETag/If-Match and the Status ->
-// Set ID write POST /servos/id-changes), and only
+// Settings -> Board connection GET/PUT with ETag/If-Match, the Status ->
+// Set ID write POST /servos/id-changes and the Settings -> Camera config
+// GET/PUT with ETag/If-Match), and only
 // when the host enables V2 (host.mjs). All other
 // V1 calls (ui-core.mjs requestApi) are unchanged.
 //
@@ -24,7 +25,7 @@
 // - `referrerPolicy: 'same-origin'`, because 'no-referrer' makes browsers send
 //   `Origin: null` on a POST and the gateway requires the exact Origin.
 // - Every POST/PUT (Stop, the read-only servo status read, the board channel
-//   save, the servo ID change) carries X-CSRF-Token. The token comes from GET /auth/session,
+//   save, the servo ID change, the camera config save) carries X-CSRF-Token. The token comes from GET /auth/session,
 //   is kept only in this closure and is forgotten after any 401/403. If it
 //   cannot be obtained, Stop fails with `credential_unavailable` *before* the
 //   POST is built (status 0), so the caller may still send its V1 Stop.
@@ -56,6 +57,10 @@ export const SERVO_ID_MAX = 253;
 const SERVO_TICKS_MAX = 1000;
 // V2 board channel names (the Pi/V1 name for `uart` is `gpio`; bridge.mjs maps).
 export const BOARD_CHANNELS = Object.freeze(['usb', 'uart']);
+// V2 camera sources (Settings -> Camera).
+export const CAMERA_BACKENDS = Object.freeze(['usb', 'csi']);
+// The gateway reads, writes (Pi timeout 15 s) and reads back in one PUT.
+export const CAMERA_SAVE_TIMEOUT_MS = 30000;
 // An entity tag as sent in ETag / If-Match: quoted visible ASCII (no `"` inside).
 const ETAG_PATTERN = /^(W\/)?"[\x21\x23-\x7e]{1,254}"$/;
 
@@ -225,6 +230,34 @@ export function createV2Client({
     });
   }
 
+  // ---------- Camera config (Phase 4 step 5) ----------
+  // A camera object: backend usb|csi, whole width/height, finite fps. Only known
+  // simple fields are copied (usb_device / csi_index may be 'auto', a number or a path).
+  function cameraFrom(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !CAMERA_BACKENDS.includes(value.backend)
+      || !Number.isInteger(value.width) || !Number.isInteger(value.height) || !Number.isFinite(value.fps)) return null;
+    const copy = {};
+    for (const key of ['backend', 'width', 'height', 'fps', 'usb_device', 'csi_index']) {
+      const field = value[key];
+      if (field === null || typeof field === 'number' || (typeof field === 'string' && field.length <= 512)) copy[key] = field;
+    }
+    return Object.freeze(copy);
+  }
+  // { data: { saved, applied, restart_required } } + ETag -> frozen copy. A missing
+  // or invalid ETag becomes null here.
+  function cameraConfigFrom(result, outcome) {
+    const data = result.data;
+    const saved = cameraFrom(data?.saved), applied = cameraFrom(data?.applied);
+    if (!saved || !applied || (data.restart_required !== undefined && typeof data.restart_required !== 'boolean')) {
+      throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable camera configuration.', outcome });
+    }
+    const etag = result.headers?.get?.('etag');
+    return Object.freeze({
+      data: Object.freeze({ saved, applied, restart_required: data.restart_required === true }),
+      etag: typeof etag === 'string' && ETAG_PATTERN.test(etag) ? etag : null
+    });
+  }
+
   function objectData(result) {
     if (typeof result.data !== 'object' || Array.isArray(result.data)) {
       throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: 'not_executed' });
@@ -365,6 +398,34 @@ export function createV2Client({
       const result = await request('PUT', path, { body: { channel }, signal, mutation: true, csrf, ifMatch });
       // 200 means saved; a body we cannot read means we do not know what was saved.
       return boardChannelFrom(result, 'unknown');
+    },
+    // Settings -> Camera config (Phase 4 step 5). Safe read. Returns a frozen
+    // { data: { saved, applied, restart_required }, etag }; the ETag must be
+    // present, otherwise `invalid_response`. Preview start/stop is not here (V1).
+    async getCameraConfig(robotId, { signal } = {}) {
+      const result = await request('GET', robotPath(robotId) + '/camera/config', { signal });
+      const camera = cameraConfigFrom(result, 'not_executed');
+      if (!camera.etag) throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent a camera configuration without an ETag.', outcome: 'not_executed' });
+      return camera;
+    },
+    // Conditional save of the camera config (If-Match = the ETag of the read on
+    // screen). Body is exactly the settings object (backend, width, height, fps
+    // plus usb_device or csi_index). Anything refused before the PUT is built
+    // (bad settings / ETag, no CSRF token) has status 0. After that: 412 is certain
+    // `not_executed`; a lost reply, timeout, 5xx or unreadable 200 is outcome
+    // `unknown`. Never retried.
+    async setCameraConfig(robotId, settings, { ifMatch, signal } = {}) {
+      const path = robotPath(robotId) + '/camera/config';
+      const body = cameraFrom(settings);
+      if (!body || Object.keys(body).length !== Object.keys(settings).length) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'The camera settings are not valid.', outcome: 'not_executed' });
+      }
+      if (typeof ifMatch !== 'string' || !ETAG_PATTERN.test(ifMatch)) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'The current camera configuration ETag is required. Read it again first.', outcome: 'not_executed' });
+      }
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('PUT', path, { body: { ...body }, signal, mutation: true, csrf, ifMatch, timeoutMs: CAMERA_SAVE_TIMEOUT_MS });
+      return cameraConfigFrom(result, 'unknown');
     },
     // Status -> Set ID write (Phase 4 step 4). Admits ONE isolated-servo ID
     // change; does not wait for it. Body is exactly { current_id, new_id,

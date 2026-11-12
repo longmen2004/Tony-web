@@ -200,6 +200,32 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
         json(200, { data: result.data }, { ETag: result.etag });
         return true;
       }
+      // Phase 4 step 5: camera config only. Preview start/stop is deferred (V1).
+      const cameraMatch = /^\/api\/v2\/robots\/([^/]+)\/camera\/config$/.exec(url.pathname);
+      if (cameraMatch) {
+        let robotId;
+        try { robotId = decodeURIComponent(cameraMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          const result = await compatibility.getCameraConfig(robotId);
+          json(200, { data: result.data }, { ETag: result.etag });
+          return true;
+        }
+        if (request.method !== 'PUT') {
+          response.setHeader('Allow', 'GET, HEAD, PUT');
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        const body = await readJson(request, config.maxBodyBytes);
+        const allowed = ['backend', 'width', 'height', 'fps', 'usb_device', 'csi_index'];
+        const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : null;
+        if (!keys || !['backend', 'width', 'height', 'fps'].every(key => keys.includes(key)) || keys.some(key => !allowed.includes(key)) ||
+          (body.backend === 'usb' && keys.includes('csi_index')) || (body.backend === 'csi' && keys.includes('usb_device'))) {
+          throw new AppError('INVALID_REQUEST', 'Body must contain backend, width, height and fps, plus only usb_device (usb) or csi_index (csi)');
+        }
+        const result = await compatibility.setCameraConfig(robotId, body, request.headers['if-match']);
+        json(200, { data: result.data }, { ETag: result.etag });
+        return true;
+      }
       const servoStatusMatch = /^\/api\/v2\/robots\/([^/]+)\/servos\/status-reads$/.exec(url.pathname);
       if (servoStatusMatch) {
         if (request.method !== 'POST') {

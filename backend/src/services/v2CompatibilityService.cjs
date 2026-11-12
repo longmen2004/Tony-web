@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { AppError } = require('../domain/errors.cjs');
+const { validateCommand } = require('../domain/validateCommand.cjs');
 
 const modeNames = [
   'RemoteControl', 'KickBall', 'GestureControl', 'VisualPatrol',
@@ -97,7 +98,103 @@ function createV2CompatibilityService({ repository, commandService, now = Date.n
     return boardView(await commandService.sendCommand(robotId, 'SetBoardCommunication', [rpcChannel]));
   }
 
-  return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel };
+  // ---------- Camera config (Phase 4 step 5) ----------
+  // GET/PUT /camera/config only. Preview start/stop stays V1 (deferred in V0.1).
+  // Pi facts (frontend/public/controls/camera-settings.mjs):
+  //   GetCameraConfig -> { camera: { backend, usb_device | csi_index, width, height, fps } }
+  //   GetCameraStatus -> { preview_active, camera_open, running_func, active_camera, ... }
+  //   SetCameraConfig is refused unless no function runs and the camera is closed.
+  //   The saved source is used the NEXT time the camera opens.
+  const CAMERA_FIELDS = ['backend', 'width', 'height', 'fps'];
+  const CAMERA_KEYS = [...CAMERA_FIELDS, 'usb_device', 'csi_index'];
+
+  function validCamera(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value) &&
+      ['usb', 'csi'].includes(value.backend) && Number.isInteger(value.width) &&
+      Number.isInteger(value.height) && Number.isFinite(value.fps);
+  }
+  // Only known, simple fields leave the gateway.
+  function cameraCopy(value) {
+    const copy = {};
+    for (const key of CAMERA_KEYS) {
+      const field = value[key];
+      if (field === null || ['string', 'number', 'boolean'].includes(typeof field)) copy[key] = field;
+    }
+    return copy;
+  }
+  const sameCamera = (wanted, saved) => {
+    if (!saved || !CAMERA_FIELDS.every(key => saved[key] === wanted[key])) return false;
+    const selector = wanted.backend === 'usb' ? 'usb_device' : 'csi_index';
+    return saved[selector] === wanted[selector];
+  };
+
+  // Reads saved config + live status. `status` is returned for the write checks
+  // only; it is not part of the V2 representation.
+  async function readCamera(robotId) {
+    repository.requireRobot(robotId);
+    const [config, status] = await Promise.all([
+      commandService.sendCommand(robotId, 'GetCameraConfig', []),
+      commandService.sendCommand(robotId, 'GetCameraStatus', [])
+    ]);
+    const saved = config?.camera;
+    if (!validCamera(saved)) throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot returned an invalid camera configuration', 502);
+    const active = status?.active_camera;
+    if (active != null && !validCamera(active)) throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot returned an invalid active camera configuration', 502);
+    // applied: what the open camera uses; while closed, the saved config is what opens next.
+    // restart_required is false: a new config needs the camera reopened, never a program restart.
+    const data = { saved: cameraCopy(saved), applied: cameraCopy(active || saved), restart_required: false };
+    const digest = crypto.createHash('sha256').update(JSON.stringify(data)).digest('base64url');
+    return { data, etag: `"camera-${digest}"`, status: status && typeof status === 'object' ? status : {} };
+  }
+
+  async function getCameraConfig(robotId) {
+    const { data, etag } = await readCamera(robotId);
+    return { data, etag };
+  }
+
+  // A certain Pi refusal: it answered "no" and the reason is not a camera timeout
+  // (a timed-out camera request on the Pi is uncertain, same rule as V1).
+  const certainRefusal = error => error?.code === 'ROBOT_REJECTED' && !/timed out/i.test(error.details?.reason || '');
+  // Refused by the gateway before anything was sent to the Pi.
+  const notSent = error => ['ROBOT_BUSY', 'COMMAND_CANCELLED', 'ROBOT_ADDRESS_CHANGED', 'ROBOT_METHOD_MISSING', 'ROBOT_NOT_FOUND', 'ROBOT_STALE', 'INVALID_PARAMS'].includes(error?.code);
+  const unconfirmed = reason => new AppError('OUTCOME_UNKNOWN', `The camera save was not confirmed: ${reason}. It was not sent again; read the camera config before trying again.`, 504);
+
+  // One conditional write, never resent. Order:
+  //   1. validate the body (nothing read or sent when invalid)
+  //   2. read config + status; If-Match must equal the current ETag (else 412)
+  //   3. refuse while a function runs (mode_not_idle) or the camera/preview is open
+  //      (camera_in_use). The Pi checks the same again; the website never stops a
+  //      mode or closes a camera owned by something else to make a save work.
+  //   4. send SetCameraConfig once, then read the saved config back. Only a matching
+  //      readback is a success. A lost answer is resolved by that readback alone.
+  async function setCameraConfig(robotId, settings, ifMatch) {
+    if (!validCamera(settings)) throw new AppError('INVALID_REQUEST', 'Body must contain backend (usb|csi), width, height and fps');
+    try { validateCommand('SetCameraConfig', [settings]); }
+    catch (error) { throw new AppError('INVALID_REQUEST', error.message); }
+    if (typeof ifMatch !== 'string' || !ifMatch) throw new AppError('INVALID_REQUEST', 'If-Match is required');
+    const current = await readCamera(robotId);
+    if (ifMatch !== current.etag) throw new AppError('PRECONDITION_FAILED', 'Camera configuration changed; refresh and try again', 412);
+    const { running_func: runningFunc, preview_active: previewActive, camera_open: cameraOpen } = current.status;
+    if (Number.isInteger(runningFunc) && runningFunc !== 0) {
+      throw new AppError('MODE_NOT_IDLE', `A robot function is running (${runningFunc}); stop it on the Control page first`, 409);
+    }
+    if (previewActive === true || cameraOpen === true) {
+      throw new AppError('CAMERA_IN_USE', 'The camera is open (preview or another owner); close it first', 409);
+    }
+    let sendError = null;
+    try { await commandService.sendCommand(robotId, 'SetCameraConfig', [settings]); }
+    catch (error) { sendError = error; }
+    if (sendError && (certainRefusal(sendError) || notSent(sendError))) throw sendError;
+    let after;
+    try { after = await readCamera(robotId); }
+    catch { throw unconfirmed(sendError ? 'the answer was lost and the saved config could not be read back' : 'the saved config could not be read back'); }
+    if (!sameCamera(settings, after.data.saved)) {
+      throw unconfirmed(sendError ? 'the answer was lost and the saved config does not match' : 'the robot answered, but its saved config does not match');
+    }
+    return { data: after.data, etag: after.etag, recovered: !!sendError };
+  }
+
+  return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel, getCameraConfig, setCameraConfig };
 }
 
 module.exports = { createV2CompatibilityService };

@@ -19,7 +19,7 @@ import { checkDuration, joystickRows, keyboardTimingFor, keyboardSupported, seco
 import { walkingSpeedPanel } from './components/action-timing.mjs';
 import { createBallSelection, freshBallSelection, clearBallSelection, applyBlocker, clickToPoint, contentBox } from './controls/ball-selection.mjs';
 import { createLineSelection, freshLineSelection, lineApplyBlocker } from './controls/line-selection.mjs';
-import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale } from './controls/camera-settings.mjs';
+import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale, cameraFromReply } from './controls/camera-settings.mjs';
 import { createPoseDesigner, freshDesigner } from './controls/pose-designer.mjs';
 import { SEQUENCE_KEY, cleanSequence, addStep, removeStep, moveStep, setTimes, resolveSteps } from './controls/sequence.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
@@ -572,8 +572,9 @@ const apiSession = createSessionController({
 state.apiSession = apiSession.view();
 // Robot list (registry), the selected robot's presence (selector/Overview), the
 // Status → Positions servo read, Settings → Board connection, the Status → Set ID
-// write and the global Stop may use API V2; nothing else does (the Set ID Get
-// Status/diagnostic, servo count and every other write stay V1).
+// write, Settings → Camera config (not the preview or live status) and the global
+// Stop may use API V2; nothing else does (the Set ID Get Status/diagnostic, servo
+// count, camera preview and every other write stay V1).
 const v2 = createV2Bridge({
   host: v2Host,
   v1ListRobots: async () => (await requestApi('/api/robots')).robots || [],
@@ -789,9 +790,16 @@ async function loadCamera() {
   const epoch = state.epoch;
   state.camera.loading = true; state.camera.epoch = epoch;
   try {
-    const read = await readCamera(command);
+    // Phase 4 step 5: the saved config may come from V2 GET /camera/config (one V1
+    // fallback read); its source and ETag are kept for the next save. The live
+    // status (preview, open camera, running function) is always the V1 read.
+    const robotId = state.robot?.id;
+    const read = await readCamera(command, state.demo ? {} : {
+      readConfig: () => v2.readCameraConfig({ robotId, v1Read: async () => cameraFromReply(await command('GetCameraConfig')) })
+    });
     if (epoch !== state.epoch) return;
-    state.camera = { ...state.camera, config: read.config ?? state.camera.config, status: read.status ?? state.camera.status,
+    const where = read.config ? { source: read.source, etag: read.etag, robotId } : {};
+    state.camera = { ...state.camera, ...where, config: read.config ?? state.camera.config, status: read.status ?? state.camera.status,
       error: read.error ? `The camera could not be read: ${read.error}` : '' };
     // This tab's preview flag is stale when the robot reports no preview at all.
     if (previewIsStale(state.preview, read.status)) { state.preview = false; state.streamUrl = null; }
@@ -807,15 +815,32 @@ function saveCameraSettings() {
   if (problem) { state.camera = { ...state.camera, note: { text: problem, tone: 'error' } }; render(); toast(problem); return; }
   const settings = settingsToSend(values);
   return runWrite('Camera settings', async guard => {
+    // Phase 4 step 5: one write per submit. V2 PUT (If-Match = the ETag of the read
+    // on screen) only when that read came from V2; otherwise the unchanged V1 save
+    // + readback. No V1 write ever follows a V2 PUT that may have been sent.
+    const camera = state.camera, robotId = state.robot?.id;
     let result;
-    try { result = await saveCamera(command, settings); }
+    try {
+      result = state.demo ? await saveCamera(command, settings)
+        : await v2.saveCameraConfig({
+          robotId, settings, source: camera.source,
+          etag: camera.robotId === robotId ? camera.etag : null,
+          v1Save: () => saveCamera(command, settings)
+        });
+    }
     catch (error) {
       if (error.config) state.camera = { ...state.camera, config: error.config };
+      // Stale (412) or unconfirmed: the ETag no longer describes what is saved. Keep
+      // the V2 source (so a V1 write never follows) and read again on the next render.
+      if (['V2_CAMERA_STALE', 'V2_CAMERA_OUTCOME_UNKNOWN', 'V2_CAMERA_REFRESH'].includes(error.code)) {
+        state.camera = { ...state.camera, etag: null, epoch: null };
+      }
       state.camera = { ...state.camera, note: { text: error.message, tone: 'error' } };
       throw error;
     }
     guard();
     const config = result.config || { ...(state.camera.config || {}), ...settings };
+    if (result.source === 'v2') state.camera = { ...state.camera, source: 'v2', etag: result.etag, robotId };
     state.camera = { ...state.camera, config, draft: null, note: { tone: 'ok', text: result.recovered
       ? `The answer was lost, but the robot's saved settings match (${describeCamera(config)}). Nothing was resent.`
       : result.unverified ? `The robot accepted ${describeCamera(settings)}, but the saved settings could not be read back. Press Refresh to confirm.`
@@ -823,8 +848,8 @@ function saveCameraSettings() {
     if (state.hardware?.hardware) state.hardware = { ...state.hardware, hardware: { ...state.hardware.hardware, camera: config } };
     // The Control page may open the camera once more, now with the new source.
     state.cameraAttempted = false; state.cameraError = false;
-    const read = await readCamera(command); // status is informational; failures are ignored
-    if (read.status) state.camera.status = read.status;
+    // Status is informational; failures are ignored. Only the status is re-read here.
+    try { const status = await command('GetCameraStatus'); if (status && typeof status === 'object') state.camera.status = status; } catch {}
   }, { message: 'Camera settings saved.' });
 }
 // Close the camera preview from Settings (this tab's, or one the robot still reports).

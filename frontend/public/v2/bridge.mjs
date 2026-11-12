@@ -15,6 +15,8 @@
 // Status -> Set ID write only (Phase 4 step 4: one POST /servos/id-changes
 // reconciled by GET /commands/{id}; never followed by a V1 write once the POST
 // may have left the browser). The Set ID diagnostic and board check stay V1.
+// readCameraConfig(...)/saveCameraConfig(...), Settings -> Camera config
+// (Phase 4 step 5: same rules as the board connection; preview stays V1).
 // Everything else on the page stays on V1.
 //
 // Routing:
@@ -245,6 +247,20 @@ export const SERVO_ID_POLL_BUDGET_MS = 60000;
 const idNotApplied = reason => Object.assign(new Error(reason), { code: 'V2_ID_NOT_APPLIED', details: { reason, outcomeUnknown: false } });
 const idUnknown = reason => Object.assign(new Error(reason), { code: 'V2_ID_OUTCOME_UNKNOWN', details: { reason, outcomeUnknown: true } });
 const ID_UNKNOWN_TEXT = 'API V2 did not confirm the ID change';
+
+// ---------- Settings -> Camera config (Phase 4 step 5) ----------
+// The page keeps the V1 camera object shape ({ backend, width, height, fps, ... });
+// V2 `data.saved` already has that shape, so no mapping is needed.
+const CAMERA_FIELDS = ['backend', 'width', 'height', 'fps'];
+export const cameraMatches = (wanted, saved) => {
+  if (!saved || !CAMERA_FIELDS.every(key => saved[key] === wanted?.[key])) return false;
+  const selector = wanted.backend === 'usb' ? 'usb_device' : 'csi_index';
+  return saved[selector] === wanted[selector];
+};
+// Certain refusals of the camera PUT (nothing was saved).
+const CAMERA_REFUSALS = new Set(['mode_not_idle', 'camera_in_use', 'robot_rejected', 'robot_busy', 'invalid_request', 'invalid_params',
+  'robot_not_found', 'presence_stale', 'robot_method_missing', 'robot_address_changed', 'command_cancelled', 'permission_denied', 'authentication_required']);
+const cameraError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
 
 export function createV2Bridge({
   host,
@@ -609,6 +625,75 @@ export function createV2Bridge({
     }
   }
 
+  // Settings -> Camera config read. Safe: at most one V2 GET and, only if that
+  // failed, one V1 read (never retried). v1Read() returns the V1 camera object
+  // (or null). Returns { camera, source: 'v1'|'v2', etag }.
+  async function readCameraConfig({ robotId, v1Read } = {}) {
+    if (typeof v1Read !== 'function') throw new TypeError('v1Read must be a function');
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) {
+      return { camera: await v1Read(), source: 'v1', etag: null };
+    }
+    try {
+      const read = await client.getCameraConfig(robotId);
+      return { camera: read.data.saved, source: 'v2', etag: read.etag };
+    } catch (error) {
+      if (noteAuthFailure(error)) emit();
+      return { camera: await v1Read(), source: 'v1', etag: null, fallback: safeCode(error?.code) };
+    }
+  }
+
+  // Settings -> Camera config save. `source`/`etag` are what the page recorded for
+  // the read it is showing. Exactly one write per call, never retried:
+  // - V1 (one v1Save(), the unchanged V1 save + readback) only when the route is
+  //   not 'v2', the shown config came from V1, the robot ID is not addressable,
+  //   or no V2 request could be built (no CSRF token / session).
+  // - Shown config from V2 but no ETag: nothing is sent (`V2_CAMERA_REFRESH`).
+  // - Once the PUT may have left the browser the save belongs to V2 and no V1
+  //   write follows:
+  //   200           -> saved (the gateway already read it back and compared).
+  //   412           -> `V2_CAMERA_STALE`, certainly not saved; read again.
+  //   409/422/4xx   -> `V2_CAMERA_REFUSED` (mode running, camera open, Pi refused).
+  //   timeout, network error, 5xx, unreadable 200
+  //                 -> one safe GET readback. Saved config matches: saved
+  //                    (`recovered`). Otherwise `V2_CAMERA_OUTCOME_UNKNOWN`.
+  // Returns { config, source, etag, recovered, unverified } like the V1 save.
+  async function saveCameraConfig({ robotId, settings, source, etag, v1Save } = {}) {
+    if (typeof v1Save !== 'function') throw new TypeError('v1Save must be a function');
+    const v1 = async () => ({ ...(await v1Save()), source: 'v1', etag: null });
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || source !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return v1();
+    const refresh = () => cameraError('V2_CAMERA_REFRESH', 'Press Refresh to read the camera settings again before saving. Nothing was saved.');
+    if (typeof etag !== 'string' || !etag) throw refresh();
+    let saved;
+    try {
+      saved = await client.setCameraConfig(robotId, settings, { ifMatch: etag });
+    } catch (error) {
+      // Thrown before the PUT was built: nothing left the browser.
+      if (error?.status === 0 && error?.code === 'credential_unavailable') return v1();
+      if (error?.status === 0 && error?.code === 'invalid_request') throw refresh();
+      if (noteAuthFailure(error)) emit();
+      if (error?.status === 412) {
+        throw cameraError('V2_CAMERA_STALE', 'The camera settings changed since they were read. Nothing was saved. Press Refresh and choose again.');
+      }
+      const uncertain = error?.status === 0 || error?.status >= 500 || error?.outcome === 'unknown' || error?.outcome === 'partial';
+      if (!uncertain && (CAMERA_REFUSALS.has(error?.code) || (error?.status >= 400 && error?.status < 500))) {
+        throw cameraError('V2_CAMERA_REFUSED', `The camera settings were not saved: ${safeText(error?.message) || safeCode(error?.code)}`);
+      }
+      // Uncertain: decide by one safe readback only; the PUT is never resent.
+      let after = null;
+      try { after = await client.getCameraConfig(robotId); } catch { after = null; }
+      if (after && cameraMatches(settings, after.data.saved)) return { config: after.data.saved, source: 'v2', etag: after.etag, recovered: true, unverified: false };
+      throw cameraError('V2_CAMERA_OUTCOME_UNKNOWN', after
+        ? 'API V2 did not confirm the camera save and the robot still reports the previous settings. It was not sent again. Press Refresh before trying again.'
+        : 'API V2 did not confirm the camera save and the saved settings could not be read back. It was not sent again. Press Refresh before trying again.', true);
+    }
+    if (!cameraMatches(settings, saved.data.saved)) {
+      throw cameraError('V2_CAMERA_OUTCOME_UNKNOWN', 'API V2 answered, but the saved camera settings do not match. It was not sent again. Press Refresh.', true);
+    }
+    return { config: saved.data.saved, source: 'v2', etag: saved.etag, recovered: false, unverified: false };
+  }
+
   function teardownSelection() {
     if (!selected) return;
     selected.unsubscribe();
@@ -789,6 +874,8 @@ export function createV2Bridge({
     readServoStatus,
     readBoard,
     saveBoard,
+    readCameraConfig,
+    saveCameraConfig,
     changeServoId,
     stop,
     dispose() {

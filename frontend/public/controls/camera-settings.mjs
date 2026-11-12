@@ -25,8 +25,10 @@ const FIELDS = ['backend', 'width', 'height', 'fps'];
 //   draft   the user's unsaved choices. Kept until saved or discarded, so a re-render
 //           (telemetry, board panel, another request) never resets the form.
 //   note    result of the last save / close: { text, tone }
+//   source, etag, robotId  where `config` was read ('v1'|'v2'), its V2 ETag and robot
+//           (Phase 4 step 5: a save goes through V2 only when the shown config did).
 export function freshCamera() {
-  return { config: null, status: null, draft: null, epoch: null, loading: false, error: '', note: null };
+  return { config: null, status: null, draft: null, epoch: null, loading: false, error: '', note: null, source: null, etag: null, robotId: null };
 }
 
 // GetCameraConfig answers { camera: {...} }.
@@ -118,10 +120,16 @@ export function refusalText(error) {
 
 // Read saved config and live status together. A failed half is left undefined
 // (the caller keeps its last value) and its reason is returned as `error`.
-export async function readCamera(command) {
-  const [config, status] = await Promise.allSettled([command('GetCameraConfig'), command('GetCameraStatus')]);
+// readConfig (optional, Phase 4 step 5): reads the saved config another way (the
+// V2 bridge) and answers { camera, source, etag }. The live status is always V1.
+export async function readCamera(command, { readConfig } = {}) {
+  const configRead = readConfig ? readConfig() : command('GetCameraConfig').then(reply => ({ camera: cameraFromReply(reply), source: 'v1', etag: null }));
+  const [config, status] = await Promise.allSettled([configRead, command('GetCameraStatus')]);
+  const read = config.status === 'fulfilled' && config.value?.camera ? config.value : null;
   return {
-    config: config.status === 'fulfilled' ? cameraFromReply(config.value) || undefined : undefined,
+    config: read ? read.camera : undefined,
+    source: read ? read.source : undefined,
+    etag: read ? read.etag ?? null : undefined,
     status: status.status === 'fulfilled' && status.value && typeof status.value === 'object' ? status.value : undefined,
     error: [config, status].filter(r => r.status === 'rejected').map(r => refusalText(r.reason))[0] || ''
   };

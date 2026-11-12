@@ -28,6 +28,7 @@ Required extensions:
 | `recovery_approval_required` | 409 | not_executed | Current recovery needs a decision |
 | `stale_recovery_id` | 409 | not_executed | Decision does not match current recovery |
 | `mode_not_idle` | 409 | not_executed | Operation requires mode zero/idle |
+| `camera_in_use` | 409 | not_executed | Camera config change needs the camera and preview closed |
 | `calibration_active` | 409 | not_executed | IMU calibration conflicts with operation |
 | `joystick_active` | 409 | not_executed | Gamepad owns the servo bus |
 | `diagnostic_motion_conflict` | 409 | not_executed | Servo diagnostic conflicts with body motion |
