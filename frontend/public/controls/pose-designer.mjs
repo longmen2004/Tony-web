@@ -309,10 +309,18 @@ const gatewayError = method => Object.assign(new Error(`This gateway does not pr
 
 // ctx: { state, command(method, params), runWrite(label, task, options), changed(), toast(text, tone),
 //        confirm({ title, body, confirmLabel, checkbox }) -> Promise<bool>,
-//        promptName({ title, value, hint }) -> Promise<string|null>, now?, schedule?, unschedule? }
+//        promptName({ title, value, hint }) -> Promise<string|null>, now?, schedule?, unschedule?,
+//        listActions?, saveAction? }
+// Phase 4 step 6 (optional, supplied by app.js only): the saved actions list and Save /
+// Save as may go through API V2.
+//   listActions({ v1List }) -> { reply, source }    reply is read by normalizeActionList
+//   saveAction({ name, frames, overwrite, v1Save }) -> { source }
+// Without them (default, tests, demo) both use V1 directly. Open, rename, delete, play,
+// preview, release/hold/capture and both stops are always V1.
+const V2_ACTION_ERROR = /^V2_ACTION_/;
 export function createPoseDesigner(ctx) {
   const { state, command, runWrite, changed = () => {}, toast = () => {}, confirm = async () => false, promptName = async () => null,
-    now = Date.now, schedule = setTimeout, unschedule = clearTimeout } = ctx;
+    now = Date.now, schedule = setTimeout, unschedule = clearTimeout, listActions = null, saveAction = null } = ctx;
   if (!state.poseDesigner) state.poseDesigner = freshDesigner();
   const view = () => state.poseDesigner;
   const set = changes => { state.poseDesigner = { ...view(), ...changes }; };
@@ -551,7 +559,9 @@ export function createPoseDesigner(ctx) {
     const epoch = state.epoch;
     set({ actionsLoading: true }); changed();
     try {
-      const actions = normalizeActionList(await command('ListUserActions', []));
+      const v1List = () => command('ListUserActions', []);
+      const reply = typeof listActions === 'function' ? (await listActions({ v1List }))?.reply : await v1List();
+      const actions = normalizeActionList(reply);
       if (epoch !== state.epoch) return null;
       set({ actions, actionsError: '' });
       return actions;
@@ -622,17 +632,26 @@ export function createPoseDesigner(ctx) {
     }
     const payload = projectPayload(project), rev = d.rev;
     const saved = await write(`Save ${name}`, 'SaveUserAction', async guard => {
-      try { await command('SaveUserAction', [name, payload.frames, overwrite]); }
-      catch (error) {
-        // The robot refused because the name exists (a certain refusal: nothing was written).
-        if (!overwrite && error.code === 'ROBOT_REJECTED' && error.details?.robot?.code === 'action_exists') {
-          if (!await confirm({ title: `Replace ${name}?`, body: `The robot already has an action named ${name}. Saving replaces it.`, confirmLabel: 'Replace it' })) {
-            throw Object.assign(new Error(`Not saved: ${name} already exists on the robot.`), { notice: true });
-          }
-          guard(); overwrite = true;
-          await command('SaveUserAction', [name, payload.frames, true]);
-        } else throw error;
-      }
+      // The unchanged V1 save (including its confirmed replace after `action_exists`).
+      const v1Save = async () => {
+        try { await command('SaveUserAction', [name, payload.frames, overwrite]); }
+        catch (error) {
+          // The robot refused because the name exists (a certain refusal: nothing was written).
+          if (!overwrite && error.code === 'ROBOT_REJECTED' && error.details?.robot?.code === 'action_exists') {
+            if (!await confirm({ title: `Replace ${name}?`, body: `The robot already has an action named ${name}. Saving replaces it.`, confirmLabel: 'Replace it' })) {
+              throw Object.assign(new Error(`Not saved: ${name} already exists on the robot.`), { notice: true });
+            }
+            guard(); overwrite = true;
+            await command('SaveUserAction', [name, payload.frames, true]);
+          } else throw error;
+        }
+      };
+      if (typeof saveAction === 'function') {
+        // One save per press: the V2 path never retries and never falls back to V1
+        // after its POST may have been sent. Its message is shown as is.
+        try { await saveAction({ name, frames: payload.frames, overwrite, v1Save }); }
+        catch (error) { if (V2_ACTION_ERROR.test(error?.code || '')) error.notice = true; throw error; }
+      } else await v1Save();
       guard();
     }, { activity: 'saving', message: `Saved ${name} to the robot.` });
     if (!saved) return;

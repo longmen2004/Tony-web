@@ -226,6 +226,23 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
         json(200, { data: result.data }, { ETag: result.etag });
         return true;
       }
+      const actionsMatch = /^\/api\/v2\/robots\/([^/]+)\/actions$/.exec(url.pathname);
+      if (actionsMatch) {
+        let robotId;
+        try { robotId = decodeURIComponent(actionsMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          json(200, await compatibility.listActions(robotId));
+          return true;
+        }
+        if (request.method !== 'POST') {
+          response.setHeader('Allow', 'GET, HEAD, POST');
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        const created = await compatibility.createUserAction(robotId, await readJson(request, config.maxBodyBytes));
+        json(201, created, { Location: `/api/v2/robots/${encodeURIComponent(robotId)}/actions/${encodeURIComponent(created.data.name)}` });
+        return true;
+      }
       const servoStatusMatch = /^\/api\/v2\/robots\/([^/]+)\/servos\/status-reads$/.exec(url.pathname);
       if (servoStatusMatch) {
         if (request.method !== 'POST') {

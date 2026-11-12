@@ -3,8 +3,9 @@
 // Used only through bridge.mjs (robot list, state, capabilities, command status,
 // the global Stop, the read-only Status -> Positions servo read, the
 // Settings -> Board connection GET/PUT with ETag/If-Match, the Status ->
-// Set ID write POST /servos/id-changes and the Settings -> Camera config
-// GET/PUT with ETag/If-Match), and only
+// Set ID write POST /servos/id-changes, the Settings -> Camera config
+// GET/PUT with ETag/If-Match and the Pose Designer actions list/save
+// GET/POST /actions), and only
 // when the host enables V2 (host.mjs). All other
 // V1 calls (ui-core.mjs requestApi) are unchanged.
 //
@@ -25,7 +26,7 @@
 // - `referrerPolicy: 'same-origin'`, because 'no-referrer' makes browsers send
 //   `Origin: null` on a POST and the gateway requires the exact Origin.
 // - Every POST/PUT (Stop, the read-only servo status read, the board channel
-//   save, the servo ID change, the camera config save) carries X-CSRF-Token. The token comes from GET /auth/session,
+//   save, the servo ID change, the camera config save, the user action save) carries X-CSRF-Token. The token comes from GET /auth/session,
 //   is kept only in this closure and is forgotten after any 401/403. If it
 //   cannot be obtained, Stop fails with `credential_unavailable` *before* the
 //   POST is built (status 0), so the caller may still send its V1 Stop.
@@ -61,6 +62,13 @@ export const BOARD_CHANNELS = Object.freeze(['usb', 'uart']);
 export const CAMERA_BACKENDS = Object.freeze(['usb', 'csi']);
 // The gateway reads, writes (Pi timeout 15 s) and reads back in one PUT.
 export const CAMERA_SAVE_TIMEOUT_MS = 30000;
+// Pose Designer user actions (Phase 4 step 6). Same limits as the Pi / V1
+// SaveUserAction: names, at most 64 frames, 1-253 bus IDs, 0-1000 pulses.
+export const ACTION_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+export const ACTION_MAX_FRAMES = 64;
+export const ACTION_LIBRARY = 'UserActions';
+// The gateway forwards one SaveUserAction to the Pi (file write on the Pi).
+export const ACTION_SAVE_TIMEOUT_MS = 30000;
 // An entity tag as sent in ETag / If-Match: quoted visible ASCII (no `"` inside).
 const ETAG_PATTERN = /^(W\/)?"[\x21\x23-\x7e]{1,254}"$/;
 
@@ -258,6 +266,32 @@ export function createV2Client({
     });
   }
 
+  // ---------- Pose Designer user actions (Phase 4 step 6) ----------
+  // { name, library: 'UserActions', frame_count, duration_ms } -> frozen copy, or null.
+  function actionSummaryFrom(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.name !== 'string' || !ACTION_NAME_PATTERN.test(value.name)
+      || value.library !== ACTION_LIBRARY || !Number.isSafeInteger(value.frame_count) || value.frame_count < 1
+      || !Number.isSafeInteger(value.duration_ms) || value.duration_ms < 0) return null;
+    return Object.freeze({ name: value.name, library: ACTION_LIBRARY, frame_count: value.frame_count, duration_ms: value.duration_ms });
+  }
+  // One frame as SaveUserAction takes it: { duration_ms, servos: { "id": pulse } }.
+  // Returns a fresh copy (string keys in ID order), or null if anything is off.
+  function actionFrameFrom(frame) {
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame) || Object.keys(frame).some(key => key !== 'duration_ms' && key !== 'servos')
+      || !Number.isSafeInteger(frame.duration_ms) || frame.duration_ms < 1
+      || !frame.servos || typeof frame.servos !== 'object' || Array.isArray(frame.servos)) return null;
+    const entries = Object.entries(frame.servos);
+    if (!entries.length) return null;
+    const servos = [];
+    for (const [key, pulse] of entries) {
+      const id = /^[1-9]\d{0,2}$/.test(key) ? Number(key) : NaN;
+      if (!(id >= 1 && id <= SERVO_ID_MAX) || !Number.isSafeInteger(pulse) || pulse < 0 || pulse > SERVO_TICKS_MAX) return null;
+      servos.push([id, pulse]);
+    }
+    servos.sort((a, b) => a[0] - b[0]);
+    return { duration_ms: frame.duration_ms, servos: Object.fromEntries(servos.map(([id, pulse]) => [String(id), pulse])) };
+  }
+
   function objectData(result) {
     if (typeof result.data !== 'object' || Array.isArray(result.data)) {
       throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: 'not_executed' });
@@ -426,6 +460,44 @@ export function createV2Client({
       const csrf = session ? await csrfForWrite(signal) : undefined;
       const result = await request('PUT', path, { body: { ...body }, signal, mutation: true, csrf, ifMatch, timeoutMs: CAMERA_SAVE_TIMEOUT_MS });
       return cameraConfigFrom(result, 'unknown');
+    },
+    // Pose Designer -> saved actions list (Phase 4 step 6). Safe read. Returns a
+    // frozen array of { name, library: 'UserActions', frame_count, duration_ms };
+    // any entry that does not have that shape makes the whole answer
+    // `invalid_response`, so the caller never shows a half-trusted list.
+    async listActions(robotId, { signal } = {}) {
+      const result = await request('GET', robotPath(robotId) + '/actions', { signal });
+      const unreadable = () => new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable action list.', outcome: 'not_executed' });
+      if (!Array.isArray(result.data)) throw unreadable();
+      const seen = new Set();
+      return Object.freeze(result.data.map(entry => {
+        const action = actionSummaryFrom(entry);
+        if (!action || seen.has(action.name)) throw unreadable();
+        seen.add(action.name);
+        return action;
+      }));
+    },
+    // Pose Designer -> Save to robot / Save as (Phase 4 step 6). ONE
+    // POST /actions with exactly { name, frames, overwrite }. Anything refused
+    // before the POST is built (bad name/frames/overwrite, no credential or CSRF
+    // token) has status 0. It is a mutation: a lost reply, timeout, 5xx or a
+    // reply that is not a readable 201 for this action is outcome `unknown`.
+    // Never retried here. Returns the frozen summary.
+    async createUserAction(robotId, { name, frames, overwrite, signal } = {}) {
+      const path = robotPath(robotId) + '/actions';
+      const invalid = title => new V2Problem({ status: 0, code: 'invalid_request', title, outcome: 'not_executed' });
+      if (typeof name !== 'string' || !ACTION_NAME_PATTERN.test(name)) throw invalid('Action names use 1-64 letters, numbers, underscores or hyphens.');
+      if (typeof overwrite !== 'boolean') throw invalid('overwrite must be true or false.');
+      if (!Array.isArray(frames) || frames.length < 1 || frames.length > ACTION_MAX_FRAMES) throw invalid(`An action needs 1 to ${ACTION_MAX_FRAMES} frames.`);
+      const body = frames.map(actionFrameFrom);
+      if (body.some(frame => frame === null)) throw invalid('An action frame is not valid.');
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('POST', path, { body: { name, frames: body, overwrite }, signal, mutation: true, csrf, timeoutMs: ACTION_SAVE_TIMEOUT_MS });
+      const summary = result.status === 201 ? actionSummaryFrom(result.data) : null;
+      if (!summary || summary.name !== name || summary.frame_count !== body.length) {
+        throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway did not return a readable saved action.', outcome: 'unknown' });
+      }
+      return summary;
     },
     // Status -> Set ID write (Phase 4 step 4). Admits ONE isolated-servo ID
     // change; does not wait for it. Body is exactly { current_id, new_id,

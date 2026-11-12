@@ -194,7 +194,42 @@ function createV2CompatibilityService({ repository, commandService, now = Date.n
     return { data: after.data, etag: after.etag, recovered: !!sendError };
   }
 
-  return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel, getCameraConfig, setCameraConfig };
+  const actionNamePattern = /^[A-Za-z0-9_-]{1,64}$/;
+  async function listActions(robotId) {
+    repository.requireRobot(robotId);
+    const listed = await commandService.sendCommand(robotId, 'ListUserActions', []);
+    const values = Array.isArray(listed) ? listed : listed?.actions;
+    if (!Array.isArray(values)) throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot returned an invalid action list', 502);
+    const names = [...new Set(values.map(value => typeof value === 'string' ? value : value?.name)
+      .filter(name => typeof name === 'string' && actionNamePattern.test(name)))];
+    const data = [];
+    for (const name of names) {
+      const action = await commandService.sendCommand(robotId, 'GetUserAction', [name]);
+      if (!action || !Array.isArray(action.frames) || action.frames.length < 1) {
+        throw new AppError('INVALID_ROBOT_RESPONSE', `Robot returned an invalid action: ${name}`, 502);
+      }
+      const durationMs = action.frames.reduce((sum, frame) => sum + (Number.isInteger(frame?.duration_ms) ? frame.duration_ms : 0), 0);
+      if (durationMs < 1) throw new AppError('INVALID_ROBOT_RESPONSE', `Robot returned invalid frame durations for: ${name}`, 502);
+      data.push({ name, library: 'UserActions', frame_count: action.frames.length, duration_ms: durationMs });
+    }
+    return { data };
+  }
+
+  async function createUserAction(robotId, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AppError('INVALID_REQUEST', 'Invalid user action');
+    const keys = Object.keys(body);
+    if (keys.some(key => !['name', 'frames', 'overwrite'].includes(key)) || !keys.includes('name') || !keys.includes('frames')) {
+      throw new AppError('INVALID_REQUEST', 'Body must contain name, frames and optional overwrite');
+    }
+    const overwrite = body.overwrite === undefined ? false : body.overwrite;
+    try { validateCommand('SaveUserAction', [body.name, body.frames, overwrite]); }
+    catch (error) { throw new AppError('INVALID_REQUEST', error.message); }
+    const result = await commandService.sendCommand(robotId, 'SaveUserAction', [body.name, body.frames, overwrite]);
+    return { data: { name: body.name, library: 'UserActions', frame_count: body.frames.length,
+      duration_ms: body.frames.reduce((sum, frame) => sum + frame.duration_ms, 0), result } };
+  }
+
+  return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel, getCameraConfig, setCameraConfig, listActions, createUserAction };
 }
 
 module.exports = { createV2CompatibilityService };

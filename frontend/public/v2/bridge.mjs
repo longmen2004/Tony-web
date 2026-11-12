@@ -17,6 +17,10 @@
 // may have left the browser). The Set ID diagnostic and board check stay V1.
 // readCameraConfig(...)/saveCameraConfig(...), Settings -> Camera config
 // (Phase 4 step 5: same rules as the board connection; preview stays V1).
+// listUserActions(...)/saveUserAction(...), Pose Designer saved actions list
+// and Save / Save as (Phase 4 step 6: GET with one V1 fallback; one POST, never
+// followed by a V1 save or a retry once it may have left the browser). Open,
+// rename, delete, play, preview, torque and stops stay V1.
 // Everything else on the page stays on V1.
 //
 // Routing:
@@ -53,7 +57,7 @@
 //
 // The credential is requested from the host provider for each request by the
 // HTTP client and never passes through, or is kept by, this module.
-import { createV2Client, ROBOT_ID_PATTERN, OUTCOMES } from './http-client.mjs';
+import { createV2Client, ROBOT_ID_PATTERN, OUTCOMES, ACTION_NAME_PATTERN } from './http-client.mjs';
 import { browserEventStreamSupport, createPollingTransport, createSessionEventTransport, connectTransportToStore } from './event-transport.mjs';
 import { createRobotStore } from './robot-store.mjs';
 
@@ -261,6 +265,11 @@ export const cameraMatches = (wanted, saved) => {
 const CAMERA_REFUSALS = new Set(['mode_not_idle', 'camera_in_use', 'robot_rejected', 'robot_busy', 'invalid_request', 'invalid_params',
   'robot_not_found', 'presence_stale', 'robot_method_missing', 'robot_address_changed', 'command_cancelled', 'permission_denied', 'authentication_required']);
 const cameraError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
+
+// ---------- Pose Designer -> saved actions list / save (Phase 4 step 6) ----------
+// Only the list and the save (POST /actions) are migrated. Open, rename, delete,
+// play, preview, release/hold/capture and both stops stay V1.
+const actionError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
 
 export function createV2Bridge({
   host,
@@ -694,6 +703,64 @@ export function createV2Bridge({
     return { config: saved.data.saved, source: 'v2', etag: saved.etag, recovered: false, unverified: false };
   }
 
+  // Pose Designer saved actions list. Safe: at most one V2 GET and, only if that
+  // failed, one V1 read (never retried). v1List() returns the V1 ListUserActions
+  // reply. Returns { reply, source: 'v1'|'v2' }; a V2 reply is the frozen array of
+  // { name, library, frame_count, duration_ms } the page's list normalizer reads.
+  async function listUserActions({ robotId, v1List } = {}) {
+    if (typeof v1List !== 'function') throw new TypeError('v1List must be a function');
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) {
+      return { reply: await v1List(), source: 'v1' };
+    }
+    try {
+      return { reply: await client.listActions(robotId), source: 'v2' };
+    } catch (error) {
+      if (noteAuthFailure(error)) emit();
+      return { reply: await v1List(), source: 'v1', fallback: safeCode(error?.code) };
+    }
+  }
+
+  // Pose Designer Save to robot / Save as. Exactly one write per call, never
+  // retried, never read back automatically:
+  // - V1 (one v1Save(), the unchanged V1 save) only when the route is not 'v2',
+  //   the robot ID is not addressable, or no V2 request could be built because
+  //   the credential / session CSRF token was unavailable (status 0).
+  // - Anything else the client refuses before sending (invalid name / frames):
+  //   `V2_ACTION_INVALID`, nothing sent, no V1 save.
+  // - Once the POST may have left the browser the save belongs to V2 and no V1
+  //   save follows:
+  //   201 readable  -> saved.
+  //   certain 4xx   -> `V2_ACTION_REFUSED` (not saved).
+  //   network error, timeout, 5xx, outcome unknown/partial, unreadable 201
+  //                 -> `V2_ACTION_OUTCOME_UNKNOWN`: it may or may not be saved;
+  //                    the user must refresh the list / open the action first.
+  // Returns { action, source }.
+  async function saveUserAction({ robotId, name, frames, overwrite, v1Save } = {}) {
+    if (typeof v1Save !== 'function') throw new TypeError('v1Save must be a function');
+    const v1 = async () => ({ action: (await v1Save()) ?? null, source: 'v1' });
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return v1();
+    const label = typeof name === 'string' && ACTION_NAME_PATTERN.test(name) ? name : 'The action';
+    let action;
+    try {
+      action = await client.createUserAction(robotId, { name, frames, overwrite });
+    } catch (error) {
+      // Thrown before the POST was built: nothing left the browser.
+      if (error?.status === 0 && error?.code === 'credential_unavailable') return v1();
+      if (error?.status === 0 && error?.code === 'invalid_request') {
+        throw actionError('V2_ACTION_INVALID', `${label} was not saved: ${safeText(error?.message) || 'the action is not valid'} Nothing was sent.`);
+      }
+      if (noteAuthFailure(error)) emit();
+      const uncertain = !(error?.status >= 400 && error?.status < 500) || error?.outcome === 'unknown' || error?.outcome === 'partial';
+      if (uncertain) {
+        throw actionError('V2_ACTION_OUTCOME_UNKNOWN', `API V2 did not confirm the save of ${label}; it may or may not be saved on the robot. It was not sent again. Refresh the saved actions list or open ${label} to check before saving again.`, true);
+      }
+      throw actionError('V2_ACTION_REFUSED', `${label} was not saved: ${safeText(error?.message) || safeCode(error?.code)}`);
+    }
+    return { action, source: 'v2' };
+  }
+
   function teardownSelection() {
     if (!selected) return;
     selected.unsubscribe();
@@ -876,6 +943,8 @@ export function createV2Bridge({
     saveBoard,
     readCameraConfig,
     saveCameraConfig,
+    listUserActions,
+    saveUserAction,
     changeServoId,
     stop,
     dispose() {

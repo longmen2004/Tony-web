@@ -322,8 +322,15 @@ const poseConfirm = ({ title, body, confirmLabel = 'Confirm', checkbox = null })
 const posePromptName = ({ title, value = '', hint = '' }) => editorQuestion(title,
   `<label class="field">Action name<input name="name" required maxlength="64" pattern="[A-Za-z0-9_\\-]+" value="${esc(value)}" autocomplete="off" autofocus></label>${hint ? `<p class="muted">${esc(hint)}</p>` : ''}<div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Continue</button></div>`,
   { cancelled: null, submit: form => form.elements.name.value.trim() });
+// Phase 4 step 6: only the saved actions list and Save / Save as may use API V2 (the
+// bridge `v2` is created below; these run on user actions, after it exists). Demo
+// always uses V1. Open, rename, delete, play, preview, torque and stops stay V1.
 const poseDesigner = createPoseDesigner({
   state, command, runWrite, toast, confirm: poseConfirm, promptName: posePromptName,
+  listActions: ({ v1List }) => state.demo ? v1List().then(reply => ({ reply, source: 'v1' }))
+    : v2.listUserActions({ robotId: state.robot?.id, v1List }),
+  saveAction: ({ name, frames, overwrite, v1Save }) => state.demo ? v1Save().then(() => ({ source: 'v1' }))
+    : v2.saveUserAction({ robotId: state.robot?.id, name, frames, overwrite, v1Save }),
   changed: () => { if (state.page === 'actions' && state.actionsTab === 'pose-designer' && !root.contains(document.activeElement?.closest?.('input:not([type=checkbox]),select,textarea'))) render(); }
 });
 const poseDesignerOpen = () => state.page === 'actions' && state.actionsTab === 'pose-designer';
@@ -572,9 +579,10 @@ const apiSession = createSessionController({
 state.apiSession = apiSession.view();
 // Robot list (registry), the selected robot's presence (selector/Overview), the
 // Status → Positions servo read, Settings → Board connection, the Status → Set ID
-// write, Settings → Camera config (not the preview or live status) and the global
-// Stop may use API V2; nothing else does (the Set ID Get Status/diagnostic, servo
-// count, camera preview and every other write stay V1).
+// write, Settings → Camera config (not the preview or live status), the Pose Designer
+// saved actions list and Save / Save as, and the global Stop may use API V2; nothing
+// else does (the Set ID Get Status/diagnostic, servo count, camera preview, Pose
+// Designer open/rename/delete/play/preview/torque/stops and every other write stay V1).
 const v2 = createV2Bridge({
   host: v2Host,
   v1ListRobots: async () => (await requestApi('/api/robots')).robots || [],

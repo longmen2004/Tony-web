@@ -401,6 +401,47 @@ test('V2 camera config allows only GET, HEAD and PUT', async t => {
   assert.equal(camera.calls.length, 0);
 });
 
+test('V2 actions lists measured UserActions and creates one through the existing Pi validation', async t => {
+  const calls = [];
+  const frames = [{ duration_ms: 300, servos: { '1': 500 } }, { duration_ms: 700, servos: { '1': 520 } }];
+  const { base } = await start(t, true, { callRobot: async (_ip, method, params) => {
+    calls.push([method, params]);
+    if (method === 'ListUserActions') return [true, { actions: [{ name: 'wave' }] }, method];
+    if (method === 'GetUserAction') return [true, { schema_version: 1, name: params[0], frames }, method];
+    if (method === 'SaveUserAction') return [true, { saved: true, name: params[0] }, method];
+    return [true, {}, method];
+  } });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/actions`;
+  const listed = await fetch(url, { headers: auth });
+  assert.equal(listed.status, 200);
+  assert.deepEqual(await listed.json(), { data: [{ name: 'wave', library: 'UserActions', frame_count: 2, duration_ms: 1000 }] });
+  const created = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'test_pose', frames, overwrite: false }) });
+  assert.equal(created.status, 201);
+  assert.match(created.headers.get('location'), /\/actions\/test_pose$/);
+  assert.deepEqual((await created.json()).data, { name: 'test_pose', library: 'UserActions', frame_count: 2, duration_ms: 1000,
+    result: { saved: true, name: 'test_pose' } });
+  assert.deepEqual(calls, [['ListUserActions', []], ['GetUserAction', ['wave']], ['SaveUserAction', ['test_pose', frames, false]]]);
+});
+
+test('V2 action creation rejects unsafe names, frames and fields before the robot', async t => {
+  let calls = 0;
+  const { base } = await start(t, true, { callRobot: async () => { calls++; return [true, {}, 'unexpected']; } });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/actions`;
+  const headers = { ...auth, 'Content-Type': 'application/json' };
+  for (const body of [{}, { name: '../bad', frames: [] }, { name: 'x', frames: [] },
+    { name: 'x', frames: [{ duration_ms: 99, servos: { '1': 500 } }] },
+    { name: 'x', frames: [{ duration_ms: 500, servos: { '254': 500 } }] },
+    { name: 'x', frames: [{ duration_ms: 500, servos: { '1': 500 } }], overwrite: 'yes' },
+    { name: 'x', frames: [{ duration_ms: 500, servos: { '1': 500 } }], extra: true }]) {
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal(response.status, 400, JSON.stringify(body));
+  }
+  assert.equal(calls, 0);
+});
+
 async function waitForCommand(url, headers) {
   for (let attempt = 0; attempt < 30; attempt++) {
     const response = await fetch(url, { headers });

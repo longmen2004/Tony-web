@@ -13,7 +13,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Camera settings | camera config/status/preview RPC | `GET/PUT /camera/config` for the saved config (Phase 4 step 5, behind the flag; PUT with `If-Match`); live status, camera events and **preview stay V1 (deferred)** |
 | IMU calibration | IMU calibration RPC family | `POST /imu/calibration-jobs` and progress events; job query/capture/save **deferred** |
 | Action library | `RunAction*`, stop methods | `POST /actions/{actionName}/playbacks`, command events |
-| Pose Designer | user-action and preview RPC family | `/actions`, `/pose-previews`, command events |
+| Pose Designer | user-action and preview RPC family | `GET/POST /actions` for the saved actions list and Save / Save as only (Phase 4 step 6, behind the flag); open, rename, delete, play, preview, release/hold/capture and both stops **stay V1** (the Pi reports acceptance only, no completion status, so `/pose-previews` and playbacks are deferred) |
 | Manual keyboard | PC movement start/renew/stop/status | `/motion/leases`, `/motion/walk`, motion events |
 | Gamepad | control start/stop plus program status | `/motion/leases` owner `gamepad`; program capability |
 | Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | `GET/PUT/DELETE /mode-session`; authoritative mode events |
@@ -354,6 +354,71 @@ ETag. A conditional PUT of the same settings was refused with
 owned/open. The gateway did not close it or write the configuration. This
 validates the real read path and the safety interlock without interrupting the
 camera owner; no mode, preview, movement, restart or reboot was requested.
+
+## Phase 4 step 6 status: Actions -> Pose Designer list and save
+
+Still behind the same flag; **the default stays V1**, and demo mode always uses
+V1. Only two Pose Designer operations are migrated: the saved actions list and
+Save to robot / Save as.
+
+**Not migrated (still V1):** `GetUserAction` (open), `RenameUserAction`,
+`DeleteUserAction`, `PlayUserAction`, `PreviewPose`, release / hold / capture
+(`UnloadBusServoIDs`, `HoldBusServoIDs`, `GetBusServosPulse`),
+`StopUserAction` and `StopUserActionAndStand`. Playback and preview cannot be
+migrated honestly yet: the Pi reports only that it accepted the request, with
+no completion status, so a V2 command resource could not report a real
+terminal state. The Action library (`RunAction*`) is untouched as well.
+
+Backend (separate step): `GET /robots/{robotId}/actions` returns
+`{ data: [{ name, library: 'UserActions', frame_count, duration_ms }] }`;
+`POST` takes exactly `{ name, frames, overwrite }` (the V1 `SaveUserAction`
+validation, nothing sent to the Pi when it fails) and answers `201` with the
+summary (plus the Pi `result`) and a `Location`.
+
+Frontend (`app.js` passes two hooks to `controls/pose-designer.mjs`, which
+itself imports nothing V2):
+
+- Client: `listActions(robotId)` (every entry must have the summary shape,
+  otherwise `invalid_response`) and `createUserAction(robotId, { name, frames,
+  overwrite })` (status 0 before sending for an invalid name / frames /
+  overwrite or no credential / CSRF token; mutation, 30 s timeout, no
+  Idempotency-Key, never retried; only a readable `201` for the same name and
+  frame count is success; the Pi `result` is not copied).
+- Bridge `listUserActions({ robotId, v1List })`: one V2 GET in mode `v2`; on any
+  failure one V1 `ListUserActions` read (never retried; 401/403 also switches
+  the page to V1).
+- Bridge `saveUserAction({ robotId, name, frames, overwrite, v1Save })`, exactly
+  one write per press:
+  - V1 (the unchanged V1 save, including its confirmed replace after
+    `action_exists`) only when the route is not `v2`, the robot ID is not
+    addressable, or the credential / session CSRF token was unavailable before
+    the POST was built.
+  - Invalid name / frames: `V2_ACTION_INVALID`, nothing sent, no V1 save.
+  - Certain 4xx (400, 401, 403, 404, 409, 422 ...): `V2_ACTION_REFUSED`, not
+    saved.
+  - Network error, timeout, 5xx, outcome `unknown` / `partial`, or an
+    unreadable `201`: `V2_ACTION_OUTCOME_UNKNOWN`. The message says the action
+    may or may not be saved, that it was not sent again, and that the user must
+    refresh the saved actions list or open the action before saving again.
+    There is no automatic readback.
+  - **After the POST may have left the browser no V1 save follows, ever, and
+    nothing is retried.**
+- Page: the existing flow is unchanged. A new name still checks the list first
+  (now over V2 when selected) and asks before replacing; `overwrite` is `true`
+  only for the name the project was loaded from / saved as, or after the user
+  confirmed Replace. After a refused or uncertain save the project stays
+  unsaved (`savedName` / `dirty` unchanged). No credential, CSRF token or
+  response internals are put in state, errors or storage.
+
+Tests: `frontend/test/v2-user-actions.test.mjs` (V1 default and unusable ID,
+V2 list and its one-time V1 fallback, 401 switch, exact POST body, session
+CSRF, no-send V1 fallback, invalid input sends nothing, certain 4xx refusals,
+uncertain outcomes including timeout never resent / never V1, no secrets in
+errors, the controller wired to the real bridge: new name, confirmed replace,
+declined replace sends nothing, uncertain and refused saves, V1 default and
+demo, open / delete / play / preview / stops still V1, and `app.js` wiring).
+`v2-bridge` wiring assertions now allow `listUserActions` and `saveUserAction`.
+No hardware validation was run for this step.
 
 ## Per-page exit criteria
 
