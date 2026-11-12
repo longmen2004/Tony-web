@@ -70,8 +70,10 @@ credential. Using V1 for the robot list and Stop."*
   reason. The next read tries V2 again. A 401/403 switches the page to V1.
 - **State and capabilities:** while a live robot is selected, `GET /state` is
   polled every 10 s through the step 2 transport into the step 3 store, and
-  `GET /capabilities` is read once. They feed only the status line (poll health,
-  `api_version`). **Mode state is never taken from V2 and never written into the
+  `GET /capabilities` is read once. In Phase 2 they fed only the status line
+  (poll health, `api_version`); since Phase 4 step 1 the selected robot's
+  presence also updates the robot selector and Overview, and capabilities are
+  kept read-only in `state.v2Capabilities`. **Mode state is never taken from V2 and never written into the
   page's own mode/ownership fields;** the compatibility gateway reports it as
   `unknown`.
 - **Command status:** `GET /commands/{id}` is used for the Stop below.
@@ -125,8 +127,10 @@ walking, keyboard and gamepad, modes and mode settings, actions and sequences,
 Pose Designer, camera, IMU, servo status/setup/count, board settings, discovery
 (`POST /api/discover`), recovery decisions, heartbeat, restart and reboot. A test
 checks that only `app.js` imports the V2 modules and that it uses the bridge only
-for `listRobots`, `selectRobot`, `status` and `dispose` (Stop goes through
-`controls/global-stop.mjs`).
+for `listRobots`, `selectRobot`, `selectedRobot`, `status` and `dispose` (Stop
+goes through `controls/global-stop.mjs`). `selectedRobot` was added in Phase 4
+step 1 (read-only presence and capabilities for the robot selector/Overview;
+see `frontend-migration-map.md`).
 
 ## Exit criteria status
 

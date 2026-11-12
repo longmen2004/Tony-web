@@ -23,10 +23,11 @@ import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, save
 import { createPoseDesigner, freshDesigner } from './controls/pose-designer.mjs';
 import { SEQUENCE_KEY, cleanSequence, addStep, removeStep, moveStep, setTimes, resolveSteps } from './controls/sequence.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
-// Only the robot list and the global Stop (V2 hold) can use it, and only after the
+// Only the robot list, the selected robot's presence/capabilities (read-only, Phase 4
+// step 1) and the global Stop (V2 hold) can use it, and only after the
 // user signs in from Settings (browser session) or a host supplies a credential provider.
 import { v2Host } from './v2/host.mjs';
-import { createV2Bridge } from './v2/bridge.mjs';
+import { createV2Bridge, selectedRobotUpdate } from './v2/bridge.mjs';
 import { createSessionController } from './v2/session-controller.mjs';
 import { createSessionPreference } from './v2/session-preference.mjs';
 import { createGlobalStop } from './controls/global-stop.mjs';
@@ -90,7 +91,10 @@ const state = {
   // Control → Mode 4: line point draft and the colour the robot confirmed (controls/line-selection.mjs).
   lineSelection: freshLineSelection(),
   // Actions & dance → Pose Designer (controls/pose-designer.mjs): config, frames, torque requests.
-  poseDesigner: freshDesigner()
+  poseDesigner: freshDesigner(),
+  // API V2 capabilities of the selected robot (bridge selectedRobot(), frozen, read-only).
+  // Kept apart from `hardware`: V1 GetHardwareConfig stays the source for every page.
+  v2Capabilities: null
 };
 let heldCode = null;     // keyboard code of the held W/A/S/D key
 let heldHeadKey = null;  // keyboard key of the held head arrow
@@ -544,12 +548,37 @@ const apiSession = createSessionController({
   }
 });
 state.apiSession = apiSession.view();
-// Robot list (registry) and global Stop may use API V2; nothing else does.
+// Robot list (registry), the selected robot's presence (selector/Overview) and the
+// global Stop may use API V2; nothing else does.
 const v2 = createV2Bridge({
   host: v2Host,
   v1ListRobots: async () => (await requestApi('/api/robots')).robots || [],
-  onChange: status => { updateApiStatus(); apiSession.noteBridgeStatus(status); }
+  onChange: status => { updateApiStatus(); apiSession.noteBridgeStatus(status); queueV2Presence(); }
 });
+// Phase 4 step 1: V2 snapshot / WebSocket presence of the selected robot updates the
+// robot, its row in the robot list and the Overview at once (not only on the 10 s
+// registry read). Bursts of bridge changes are coalesced into one microtask, and the
+// page re-renders only when presence really changed. Mode, ownership and hardware are
+// never taken from V2. With V1 (default) or a fallback selectedRobot() is null and
+// nothing changes here.
+let v2PresenceQueued = false;
+function queueV2Presence() {
+  if (v2PresenceQueued) return;
+  v2PresenceQueued = true;
+  queueMicrotask(() => { v2PresenceQueued = false; applyV2Presence(); });
+}
+function applyV2Presence() {
+  const update = selectedRobotUpdate(state, v2.selectedRobot());
+  if (!update) return;
+  state.v2Capabilities = update.capabilities;
+  if (!update.presenceChanged) return;
+  const previous = state.robot.status;
+  state.robot = update.robot; state.robots = update.robots;
+  if ($('#connection-dialog').open) renderRobotList();
+  if (previous === 'online' && state.robot.status !== 'online') robotWentAway();
+  if (update.statusChanged || (state.page === 'overview' && !root.contains(document.activeElement))) render();
+  else updateChrome();
+}
 function updateApiStatus() {
   const element = $('#api-status'); if (!element) return;
   const view = apiStatusView(v2.status());
@@ -825,12 +854,14 @@ async function registry() {
     if (!state.demo && state.robot) {
       const previous = state.robot.status;
       state.robot = state.robots.find(r => r.id === state.robot.id) || { ...state.robot, status: 'stale', online: false };
-      if (!active()) { cameraChanged(); lineSelection.invalidate(); releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
+      if (!active()) robotWentAway();
       if (previous !== state.robot.status) render();
     }
     updateChrome();
   } catch { state.gateway = false; updateChrome(); }
 }
+// The selected robot is no longer online: release inputs and forget live readings.
+function robotWentAway() { cameraChanged(); lineSelection.invalidate(); releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
 function renderRobotList() {
   $('#robot-list').innerHTML = state.robots.length ? state.robots.map(robot => `<button class="discovered-robot" data-select-robot="${esc(robot.id)}" ${robot.status !== 'online' ? 'disabled' : ''}><span class="robot-mini">${icon('servo')}</span><span><strong>${esc(robot.model)}</strong><small>${esc(robot.ip || robot.ips?.join(', ') || 'No current address')} · ${esc(robot.version || '')}</small><code>${esc(robot.id)}</code></span><span class="tag ${robot.status === 'online' ? 'green' : 'neutral'}">${esc(robot.status)}</span>${icon('arrow')}</button>`).join('') : `<div class="empty-state"><span class="empty-symbol">${icon('network')}</span><h3>Waiting for a first hello.</h3><p>Run discovery to find robots on your local network.</p></div>`;
 }

@@ -29,6 +29,51 @@ polling and `GET /capabilities` for the status line, and the global safety Stop
 outside the Control page as `POST /stop` `hold`, reconciled with
 `GET /commands/{id}`. Every other row above is still V1.
 
+## Phase 4 step 1 status: Robot selector / Overview (read-only)
+
+Still behind the same flag; **the default stays V1**, and with V1 or any
+fallback the page behaves exactly as before and sends no V2 request.
+
+Migrated (V2 when the page is in mode `v2`, reads only):
+
+- Robot list and presence: `GET /robots` (Phase 2, unchanged, V1 fallback per read).
+- Selected-robot presence: bridge `selectedRobot()` returns a small frozen read
+  model `{ robotId, source, presence, capabilities }` built from the existing
+  V2 store. `presence` (`status`/`online`/`ip`/`ips`/`model`/`version`/`lastSeen`,
+  V2 `offline` shown as V1 `stale`) comes from a `GET /state` snapshot or the
+  session WebSocket (`robot.state.snapshot`, then `robot.presence.changed`). It
+  is `null` before the first snapshot and whenever the store is not synced
+  (after a disconnect, until the next snapshot); events before a snapshot or with
+  a duplicate sequence never change it.
+- `app.js` applies it at once (one coalesced microtask per burst of bridge
+  changes) to `state.robot` and that robot's row in `state.robots`, so the
+  header, robot list and Overview follow presence without waiting for the 10 s
+  registry read. It re-renders only when presence actually changed. A robot
+  that goes from online to not online gets the same disconnect clean-up as a V1
+  registry read (inputs released, live readings cleared).
+- Capabilities: sanitized and frozen into the separate read-only field
+  `state.v2Capabilities`. Nothing on the page uses them for decisions yet.
+
+Not migrated (still V1, or deliberately not taken from V2):
+
+- `state.hardware` stays the V1 `GetHardwareConfig` result; V2 capabilities
+  (for example `servo_count`) never overwrite or merge into it. Servo count,
+  head centers and hardware inventory on Overview remain V1.
+- Mode and ownership: the read model has no mode field. V2 `mode` (reported as
+  `unknown` by the compatibility gateway) is never copied into `robotMode`,
+  `modeOwned`, `controlMethod`, `controlRunning` or `programStatus`.
+- Overview telemetry (servo positions, IMU, auto stand-up/recovery status),
+  servo status/setup, IMU calibration, recovery decisions, discovery
+  (`POST /api/discover`, manual address) and every robot command. Selecting a
+  robot is still decided by the V1 rules (an online row; then V1
+  `GetHardwareConfig`).
+- Rollback: `resetV2Host()` (or a 401/403) makes `selectedRobot()` `null` at
+  once; `state.v2Capabilities` is cleared, the last known robot is kept and the
+  next registry read uses V1.
+
+Tests: `frontend/test/v2-selected-robot.test.mjs` (snapshot before events,
+V1 default and rollback, offline presence, no mode/hardware overwrite).
+
 ## Per-page exit criteria
 
 1. Existing page tests remain green.

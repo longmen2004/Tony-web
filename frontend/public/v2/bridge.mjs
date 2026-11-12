@@ -4,8 +4,10 @@
 // The page asks this bridge for exactly two things that may use V2:
 //   listRobots()  - robot list and presence (safe read; falls back to V1)
 //   stop(...)     - the global safety Stop as V2 `hold` (never falls back once sent)
-// plus selectRobot(id), which polls GET /state and reads capabilities once for
-// the status line. Everything else on the page stays on V1 and never sees V2.
+// plus selectRobot(id), which polls GET /state (or follows the session event
+// stream) and reads capabilities once, and selectedRobot(), the frozen read-only
+// presence + capabilities model the page uses for the robot selector and
+// Overview (Phase 4 step 1). Everything else on the page stays on V1.
 //
 // Routing:
 // - flag 'v1' (default): every call goes straight to V1, no V2 request is sent,
@@ -71,6 +73,95 @@ export function v1RobotFromV2(robot) {
     lastSeen: safeText(robot.last_seen, 64),
     apiHealth: null
   };
+}
+
+// ---------- Selected-robot read model (Phase 4 step 1) ----------
+// What the page may learn about the selected robot from V2: its presence (from a
+// state snapshot or a robot.presence.changed event, never from events applied
+// before a snapshot) and the capabilities the store already holds. It contains
+// NO mode/ownership field: the compatibility gateway reports mode as "unknown",
+// and the page's own mode state must never be taken from it. It contains no
+// hardware configuration either: V1 GetHardwareConfig stays the page's source.
+
+const BOARD_CHANNELS = ['usb', 'uart'];
+const MODE_FLAGS = ['registered', 'web_ui', 'contract_tested', 'hardware_verified', 'recovery_supported', 'requires_camera'];
+const bool = value => typeof value === 'boolean' ? value : null;
+
+// Store capabilities -> a small frozen, camelCase copy of the known fields.
+export function sanitizeCapabilities(caps) {
+  if (!caps || typeof caps !== 'object' || typeof caps.api_version !== 'string') return null;
+  const modes = Array.isArray(caps.modes) ? caps.modes.slice(0, 64).flatMap(mode => {
+    if (!mode || typeof mode !== 'object' || !Number.isSafeInteger(mode.id) || mode.id < 1 || mode.id > 18) return [];
+    const entry = { id: mode.id };
+    for (const flag of MODE_FLAGS) entry[flag.replace(/_(\w)/g, (_, c) => c.toUpperCase())] = bool(mode[flag]);
+    return [Object.freeze(entry)];
+  }) : [];
+  const servoCount = Number.isSafeInteger(caps.servo_count) && caps.servo_count >= 1 && caps.servo_count <= 253 ? caps.servo_count : null;
+  return Object.freeze({
+    apiVersion: caps.api_version.slice(0, 40),
+    servoCount,
+    boardChannels: Object.freeze(Array.isArray(caps.board_channels) ? [...new Set(caps.board_channels.filter(c => BOARD_CHANNELS.includes(c)))] : []),
+    modes: Object.freeze(modes),
+    poseDesigner: bool(caps.pose_designer),
+    programRestart: bool(caps.program_restart),
+    systemReboot: bool(caps.system_reboot)
+  });
+}
+
+// Store robot (already sanitized there) -> presence in the page's V1 wording.
+function presenceFromStore(robot) {
+  const mapped = v1RobotFromV2(robot);
+  if (!mapped) return null;
+  return Object.freeze({
+    id: mapped.id,
+    status: mapped.status,
+    online: mapped.online,
+    ip: mapped.ip,
+    ips: Object.freeze(mapped.ips),
+    // null when V2 did not report it, so the page keeps its V1 value.
+    model: safeText(robot.model),
+    version: safeText(robot.version),
+    lastSeen: mapped.lastSeen
+  });
+}
+
+// Pure: what the page should change for a selected-robot read model.
+// page: { demo, robot, robots, v2Capabilities }. Returns null when nothing
+// changes, else { robot, robots, capabilities, presenceChanged, statusChanged,
+// capabilitiesChanged }. Only presence fields of the selected robot (and its
+// row in the list) are touched; mode, ownership and hardware never are.
+const PRESENCE_FIELDS = ['status', 'online', 'ip', 'model', 'version', 'lastSeen'];
+export function selectedRobotUpdate(page, view) {
+  const matches = !!(view && page?.robot && !page.demo && view.robotId === page.robot.id);
+  // The bridge hands out the same frozen object until the store's copy changes.
+  const capabilities = matches ? view.capabilities : null;
+  const capabilitiesChanged = capabilities !== (page?.v2Capabilities ?? null);
+  const presence = matches ? view.presence : null;
+  let robot = page?.robot ?? null, robots = page?.robots ?? [], presenceChanged = false, statusChanged = false;
+  if (presence && robot) {
+    const next = {
+      ...robot,
+      status: presence.status,
+      online: presence.online,
+      ip: presence.ip,
+      ips: [...presence.ips],
+      model: presence.model ?? robot.model,
+      version: presence.version ?? robot.version,
+      lastSeen: presence.lastSeen ?? robot.lastSeen ?? null
+    };
+    presenceChanged = PRESENCE_FIELDS.some(key => next[key] !== robot[key]) || next.ips.join() !== (robot.ips || []).join();
+    if (presenceChanged) {
+      statusChanged = next.status !== robot.status;
+      const row = robots.findIndex(r => r.id === robot.id);
+      if (row !== -1) {
+        robots = robots.slice();
+        robots[row] = { ...robots[row], status: next.status, online: next.online, ip: next.ip, ips: [...next.ips], model: next.model, version: next.version, lastSeen: next.lastSeen };
+      }
+      robot = next;
+    }
+  }
+  if (!presenceChanged && !capabilitiesChanged) return null;
+  return { robot, robots, capabilities, presenceChanged, statusChanged, capabilitiesChanged };
 }
 
 export function createV2Bridge({
@@ -167,6 +258,35 @@ export function createV2Bridge({
       apiVersion: robotState?.capabilities ? safeText(robotState.capabilities.api_version, 40) : null,
       stop: stopView()
     });
+  }
+
+  // Frozen selected-robot read model, or null (V1, fallback, demo/no robot,
+  // disposed). presence is null until the store has a snapshot, and again
+  // while it is not synced (after a disconnect, before the next snapshot), so
+  // a stale or pre-snapshot observation is never reported as current.
+  let viewCache = { state: null, live: null, view: null };
+  let capsCache = { source: null, value: null };
+  function selectedRobot() {
+    if (disposed || !selected || route().mode !== 'v2') return null;
+    const robotState = selected.store.getState();
+    const live = robotState.synced === true;
+    if (viewCache.state === robotState && viewCache.live === live) return viewCache.view;
+    if (capsCache.source !== robotState.capabilities) {
+      capsCache = { source: robotState.capabilities, value: sanitizeCapabilities(robotState.capabilities) };
+    }
+    const presence = live ? presenceFromStore(robotState.robot) : null;
+    const previous = viewCache.view;
+    const view = previous && previous.robotId === selected.robotId && previous.capabilities === capsCache.value
+      && JSON.stringify(previous.presence) === JSON.stringify(presence) && previous.source === (live ? robotState.stateSource : null)
+      ? previous
+      : Object.freeze({
+        robotId: selected.robotId,
+        source: live ? robotState.stateSource : null,
+        presence,
+        capabilities: capsCache.value
+      });
+    viewCache = { state: robotState, live, view };
+    return view;
   }
 
   function emit() {
@@ -385,6 +505,7 @@ export function createV2Bridge({
     status,
     listRobots,
     selectRobot,
+    selectedRobot,
     stop,
     dispose() {
       disposed = true;
