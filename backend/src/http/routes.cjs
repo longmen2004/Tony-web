@@ -108,9 +108,11 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'components/transport.mjs',
     // Actions & dance → Pose Designer (shared joint names come from the Status mapping).
     'shared/servo-joints.mjs', 'controls/pose-designer.mjs', 'components/pose-designer.mjs',
-    // API V2 browser client (robot list, Stop (hold)) and its sidebar status line.
+    // API V2 browser client (robot list, Stop (hold)), browser session Settings
+    // controls and the sidebar status line.
     'v2/bridge.mjs', 'v2/host.mjs', 'v2/http-client.mjs', 'v2/event-transport.mjs', 'v2/robot-store.mjs',
-    'controls/global-stop.mjs', 'components/v2-status.mjs'
+    'v2/session-controller.mjs', 'v2/session-preference.mjs',
+    'controls/global-stop.mjs', 'components/v2-status.mjs', 'components/api-session.mjs'
   ];
   for (const file of frontendModules) {
     assets['/' + file] = [file, 'text/javascript; charset=utf-8'];

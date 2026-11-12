@@ -12,10 +12,11 @@ import { imuCalibration } from '../components/imu-calibration.mjs';
 import { feedbackPanel } from '../components/feedback-panel.mjs';
 import { boardPanel } from '../components/board-communication.mjs';
 import { cameraPanel } from '../components/camera-settings.mjs';
+import { apiSessionPanel } from '../components/api-session.mjs';
 
 // Sections of the General tab, shown under "General" in the Settings menu as jump links.
 const generalSections = [
-  ['settings-connection', 'Connection'], ['settings-hardware', 'Hardware'], ['settings-ai', 'AI keys'],
+  ['settings-connection', 'Connection'], ['settings-hardware', 'Hardware'], ['settings-ai', 'AI keys'], ['settings-api-session', 'API V2 session'],
   ['settings-workspace', 'Export workspace'], ['settings-api', 'API catalog'], ['settings-feedback', 'Robot feedback']
 ];
 
@@ -65,6 +66,7 @@ function generalSettings(state) {
         <span class="form-note">Keys are never saved in browser storage or the activity log.</span>
         </form>
         </section>
+        ${apiSessionPanel(state)}
         </section>
         <aside class="settings-side">
         <section class="panel" id="settings-workspace">${panelHead('Your workspace', 'Personal, local and yours.')}<div class="health-row">

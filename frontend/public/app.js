@@ -22,10 +22,13 @@ import { createLineSelection, freshLineSelection, lineApplyBlocker } from './con
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale } from './controls/camera-settings.mjs';
 import { createPoseDesigner, freshDesigner } from './controls/pose-designer.mjs';
 import { SEQUENCE_KEY, cleanSequence, addStep, removeStep, moveStep, setTimes, resolveSteps } from './controls/sequence.mjs';
-// API V2 (contracts/phase2-frontend.md): off by default. Only the robot list and the
-// global Stop (V2 hold) can use it, and only when a host supplies a credential provider.
+// API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
+// Only the robot list and the global Stop (V2 hold) can use it, and only after the
+// user signs in from Settings (browser session) or a host supplies a credential provider.
 import { v2Host } from './v2/host.mjs';
 import { createV2Bridge } from './v2/bridge.mjs';
+import { createSessionController } from './v2/session-controller.mjs';
+import { createSessionPreference } from './v2/session-preference.mjs';
 import { createGlobalStop } from './controls/global-stop.mjs';
 import { apiStatusView } from './components/v2-status.mjs';
 
@@ -526,11 +529,26 @@ async function runWrite(label, task, { stop = false, message = 'Command accepted
   }
   finally { if (revision === state.revision) { state.busy = false; render(); } }
 }
+// Settings → API V2 session (contracts/phase3-browser-sessions.md). Dark by default:
+// nothing is sent until the user opens the controls (a non-secret preference
+// remembers that choice). Signing in switches the V2 host to session mode;
+// signing out or closing the controls returns it to V1.
+const apiSession = createSessionController({
+  host: v2Host,
+  preference: createSessionPreference(),
+  onChange: view => {
+    const was = state.apiSession?.phase;
+    state.apiSession = view;
+    if (state.page === 'settings' && state.settingsTab === 'general') render();
+    if (view.phase === 'signed_in' && was !== 'signed_in') registry().catch(() => {}); // robot list over V2
+  }
+});
+state.apiSession = apiSession.view();
 // Robot list (registry) and global Stop may use API V2; nothing else does.
 const v2 = createV2Bridge({
   host: v2Host,
   v1ListRobots: async () => (await requestApi('/api/robots')).robots || [],
-  onChange: () => updateApiStatus()
+  onChange: status => { updateApiStatus(); apiSession.noteBridgeStatus(status); }
 });
 function updateApiStatus() {
   const element = $('#api-status'); if (!element) return;
@@ -1046,6 +1064,11 @@ async function perform(op, button) {
   if (modeOperations.includes(op)) return modeController.operation(op);
   switch (op) {
     case 'connect': return openConnections();
+    // Settings → API V2 session (v2/session-controller.mjs). Never touches V1.
+    case 'api-session-enable': await apiSession.enable(); return;
+    case 'api-session-disable': await apiSession.disable(); return;
+    case 'api-session-check': await apiSession.check(); return;
+    case 'api-session-logout': await apiSession.logout(); return;
     case 'refresh': await telemetry({ rerender: true }); return;
     case 'model-front': state.modelView = 'front'; render(); return;
     case 'model-angle': state.modelView = 'angle'; render(); return;
@@ -1310,6 +1333,15 @@ document.addEventListener('change', event => {
 });
 document.addEventListener('submit', event => {
   const form = event.target; if (form.id === 'editor-form') return;
+  if (form.id === 'api-session-form') {
+    // The secret goes straight to the session controller; the field is cleared
+    // at once and the value is never put in state, the activity log or a toast.
+    event.preventDefault();
+    const input = $('#api-session-password'); const secret = input?.value || ''; if (input) input.value = '';
+    if (!secret) { toast('Enter the API V2 login secret.'); return; }
+    apiSession.login(secret).catch(failure);
+    return;
+  }
   if (!['servo-count-form', 'camera-config-form', 'ai-key-form', 'servo-id-form'].includes(form.id)) return;
   event.preventDefault();
   if (form.id === 'servo-count-form') {
@@ -1422,6 +1454,9 @@ async function init() {
   const current = pathFor(state.page, currentTab(state.page));
   if (location.pathname !== current && location.pathname !== '/index.html') history.replaceState({}, '', current);
   render();
+  // Session recovery only if the user opened the API V2 session controls before;
+  // otherwise this sends nothing and the page stays on V1.
+  await apiSession.start().catch(() => {});
   const results = await Promise.allSettled([requestApi('/api/health'), requestApi('/api/commands'), v2.listRobots()]);
   state.gateway = results[0].status === 'fulfilled';
   if (results[1].status === 'fulfilled') state.catalog = results[1].value.commands || [];

@@ -121,6 +121,9 @@ select { appearance: auto; padding-right: 8px; }
 .api-status[hidden] { display: none; }
 .api-status[data-tone="warning"] { color: var(--text-2); }
 .api-status[data-tone="error"] { color: var(--danger-text); }
+/* Settings → API V2 session panel (components/api-session.mjs). */
+#settings-api-session .button-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+#settings-api-session .inline-note[data-tone="warning"] { color: var(--text-2); }
 .footer-version { padding: 0 8px; font-size: 10px; font-weight: 600; letter-spacing: .08em; color: var(--text-3); }
 .sidebar-scrim { display: none; }
 

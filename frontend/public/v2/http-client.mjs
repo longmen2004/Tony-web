@@ -24,6 +24,11 @@
 //   is kept only in this closure and is forgotten after any 401/403. If it
 //   cannot be obtained, Stop fails with `credential_unavailable` *before* the
 //   POST is built (status 0), so the caller may still send its V1 Stop.
+// - login(password) / logout() (Phase 3 step 3). The password is used once as
+//   the JSON body of POST /auth/login and is never kept, logged, returned or
+//   put in an error. Login and logout always forget the previous CSRF token.
+//   Logout sends the session's CSRF token; a missing session is reported as
+//   `credential_unavailable` with status 0 (nothing was sent).
 //
 // Outcome rules (contracts/problem-types.md):
 // - Nothing is retried automatically. A mutation (Stop) whose response was lost
@@ -39,6 +44,9 @@ const DEFAULT_TIMEOUT_MS = 10000;
 // Visible ASCII only: rules out CR/LF header injection and whitespace padding.
 const CREDENTIAL_PATTERN = /^[\x21-\x7e]{1,4096}$/;
 const CSRF_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;
+// The gateway's login secret is 24-1024 characters; anything outside 1-1024 can
+// never succeed, so it is refused locally without spending a rate-limit attempt.
+export const LOGIN_PASSWORD_MAX = 1024;
 
 export class V2Problem extends Error {
   constructor({ status = 0, code = 'internal_error', title, type, outcome = 'unknown', retryable = false, detail } = {}) {
@@ -131,7 +139,7 @@ export function createV2Client({
     return value;
   }
 
-  async function request(method, path, { body, idempotencyKey, signal, mutation = false, csrf } = {}) {
+  async function request(method, path, { body, idempotencyKey, signal, mutation = false, csrf, allowEmpty = false } = {}) {
     const url = new URL(V2_BASE_PATH + path, expectedOrigin);
     if (url.origin !== expectedOrigin || !url.pathname.startsWith(V2_BASE_PATH + '/')) {
       throw new V2Problem({ code: 'invalid_request', title: 'Refusing to send the credential outside the V2 API.', outcome: 'not_executed' });
@@ -179,6 +187,7 @@ export function createV2Client({
     // A refused session (or CSRF token) is never reused for the next write.
     if (session && (response.status === 401 || response.status === 403)) csrfToken = null;
     if (!response.ok) throw problemFromBody(response.status, parsed, mutation);
+    if (allowEmpty && response.status === 204) return { data: null, status: 204, headers: response.headers };
     if (!parsed || typeof parsed !== 'object' || parsed.data === undefined || parsed.data === null) {
       throw new V2Problem({ status: response.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: mutation ? 'unknown' : 'not_executed' });
     }
@@ -194,15 +203,42 @@ export function createV2Client({
 
   // Session mode: reads the current session and keeps its CSRF token in this
   // closure. Returns only non-secret fields.
-  async function loadSession({ signal } = {}) {
-    if (!session) throw new TypeError('loadSession is only available in browser session mode');
-    csrfToken = null;
-    const data = objectData(await request('GET', '/auth/session', { signal }));
+  function acceptSession(result) {
+    const data = objectData(result);
     if (data.authenticated !== true || typeof data.csrf_token !== 'string' || !CSRF_PATTERN.test(data.csrf_token)) {
-      throw new V2Problem({ status: 200, code: 'invalid_response', title: 'The gateway sent an unreadable session.', outcome: 'not_executed' });
+      throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable session.', outcome: 'not_executed' });
     }
     csrfToken = data.csrf_token;
     return { authenticated: true, expiresAt: text(data.expires_at, 64) ?? null, idleExpiresAt: text(data.idle_expires_at, 64) ?? null };
+  }
+
+  async function loadSession({ signal } = {}) {
+    if (!session) throw new TypeError('loadSession is only available in browser session mode');
+    csrfToken = null;
+    return acceptSession(await request('GET', '/auth/session', { signal }));
+  }
+
+  // Sends the password once as the login body. It is not kept anywhere: not in
+  // this closure, not in the result, not in a thrown error.
+  async function login(password, { signal } = {}) {
+    if (!session) throw new TypeError('login is only available in browser session mode');
+    csrfToken = null;
+    if (typeof password !== 'string' || password.length < 1 || password.length > LOGIN_PASSWORD_MAX) {
+      throw new V2Problem({ status: 0, code: 'invalid_request', title: 'Enter the API V2 login secret.', outcome: 'not_executed' });
+    }
+    return acceptSession(await request('POST', '/auth/login', { body: { password }, signal }));
+  }
+
+  // Revokes the current session on the gateway. The CSRF token is forgotten
+  // whatever happens, so a later write must read the session again.
+  async function logout({ signal } = {}) {
+    if (!session) throw new TypeError('logout is only available in browser session mode');
+    try {
+      const csrf = await csrfForWrite(signal);
+      await request('POST', '/auth/logout', { signal, csrf, allowEmpty: true });
+    } finally {
+      csrfToken = null;
+    }
   }
 
   // The CSRF token for a write, fetched first if needed. Any failure here is
@@ -218,7 +254,7 @@ export function createV2Client({
 
   return Object.freeze({
     mode: session ? 'session' : 'bearer',
-    ...(session ? { loadSession } : {}),
+    ...(session ? { loadSession, login, logout } : {}),
     async listRobots({ signal } = {}) {
       const result = await request('GET', '/robots', { signal });
       if (!Array.isArray(result.data)) throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: 'not_executed' });

@@ -1,9 +1,10 @@
-# Phase 3 steps 1-2: browser sessions for V2 HTTP and WebSocket
+# Phase 3 steps 1-3: browser sessions and Settings sign-in
 
-Status: implemented in the gateway and frontend transport, **off by default**.
+Status: implemented in the gateway, frontend transport and Settings UI,
+**off by default**.
 V2 HTTP and the event WebSocket accept browser sessions; existing Bearer
-clients remain supported. Not part of these steps: a Settings/login UI and
-real-robot tests. V1 routes are unchanged.
+clients remain supported. Real-robot validation has not been performed for this
+step. V1 routes are unchanged.
 
 ## Enabling
 
@@ -129,7 +130,33 @@ cookie handshake; ambiguous credentials; URL/subprotocol refusal; logout,
 rotation, expiry and shutdown; socket isolation; snapshot sequencing; reconnect
 with `since`; bounded backoff; terminal `1008`; and polling fallback.
 
-## Next step (not started)
+`frontend/test/v2-session-controller.test.mjs`: dark V1 default; explicit
+opt-in and reload recovery; login/logout and CSRF handling; session-ended
+fallback; bearer-host isolation; fixed non-secret preference; Settings views;
+and checks that credentials, cookies and CSRF tokens are never persisted or
+rendered.
 
-Browser Settings/login UI, followed by local end-to-end testing and a limited
-real-robot validation.
+## Settings sign-in UI
+
+- Settings -> General -> API V2 session is the only browser entry point.
+- The controls are closed by default, so an ordinary page load makes no V2
+  session request. Opening them is an explicit opt-in and checks once for an
+  existing session.
+- The preference stores only the fixed value `1`; it never contains a password,
+  cookie, session ID, CSRF token or Bearer credential. If enabled, a later page
+  load may recover the HttpOnly-cookie session with `GET /auth/session`.
+- The password field is cleared immediately on submit. The password is sent
+  once in the login JSON body and is never placed in page state, browser
+  storage, logs, URLs or status messages.
+- A successful login configures the existing V2 host for session authentication,
+  enabling the current robot-list, Stop and event-stream bridge. Logout,
+  disable, expiry or revocation returns the page to V1 without affecting other
+  controls.
+- A trusted shell-provided Bearer host is not replaced by the Settings session
+  controller.
+
+## Next validation
+
+Run the browser against a locally configured gateway, then perform a limited
+real-robot validation of login, reload recovery, event reconnect, global Stop,
+logout and V1 fallback.

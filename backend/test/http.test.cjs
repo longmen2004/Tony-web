@@ -105,7 +105,7 @@ test("the browser can load the entire frontend module graph", async t => {
   for (const part of ['/shared/servo-joints.mjs', '/controls/pose-designer.mjs', '/components/pose-designer.mjs']) {
     assert.ok(visited.has(base + part), 'Pose Designer module ' + part);
   }
-  for (const part of ['/v2/host.mjs', '/v2/bridge.mjs', '/v2/http-client.mjs', '/v2/event-transport.mjs', '/v2/robot-store.mjs', '/controls/global-stop.mjs', '/components/v2-status.mjs']) {
+  for (const part of ['/v2/host.mjs', '/v2/bridge.mjs', '/v2/http-client.mjs', '/v2/event-transport.mjs', '/v2/robot-store.mjs', '/v2/session-controller.mjs', '/v2/session-preference.mjs', '/controls/global-stop.mjs', '/components/v2-status.mjs', '/components/api-session.mjs']) {
     assert.ok(visited.has(base + part), 'API V2 module ' + part);
   }
   assert.equal((await fetch(base + '/v2/not-a-module.mjs')).status, 404, 'only listed V2 modules are served');
