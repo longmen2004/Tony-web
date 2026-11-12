@@ -1,7 +1,8 @@
 // V2 HTTP client (Phase 2, step 1). Contract: contracts/openapi-v0.1.yaml.
 //
-// Used only through bridge.mjs (robot list, state, capabilities, command status
-// and the global Stop), and only when the host enables V2 (host.mjs). All other
+// Used only through bridge.mjs (robot list, state, capabilities, command status,
+// the global Stop and the read-only Status -> Positions servo read), and only
+// when the host enables V2 (host.mjs). All other
 // V1 calls (ui-core.mjs requestApi) are unchanged.
 //
 // Credential rules (contracts/README.md decision 14, phase1-compatibility.md):
@@ -20,7 +21,8 @@
 //   browser (`credentials: 'include'`) to the one configured origin only.
 // - `referrerPolicy: 'same-origin'`, because 'no-referrer' makes browsers send
 //   `Origin: null` on a POST and the gateway requires the exact Origin.
-// - Writes (Stop) carry X-CSRF-Token. The token comes from GET /auth/session,
+// - Every POST (Stop, and the read-only servo status read) carries
+//   X-CSRF-Token. The token comes from GET /auth/session,
 //   is kept only in this closure and is forgotten after any 401/403. If it
 //   cannot be obtained, Stop fails with `credential_unavailable` *before* the
 //   POST is built (status 0), so the caller may still send its V1 Stop.
@@ -47,6 +49,9 @@ const CSRF_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;
 // The gateway's login secret is 24-1024 characters; anything outside 1-1024 can
 // never succeed, so it is refused locally without spending a rate-limit attempt.
 export const LOGIN_PASSWORD_MAX = 1024;
+// Bus servo IDs a status read may name (254 is broadcast) and the position range.
+export const SERVO_ID_MAX = 253;
+const SERVO_TICKS_MAX = 1000;
 
 export class V2Problem extends Error {
   constructor({ status = 0, code = 'internal_error', title, type, outcome = 'unknown', retryable = false, detail } = {}) {
@@ -139,7 +144,7 @@ export function createV2Client({
     return value;
   }
 
-  async function request(method, path, { body, idempotencyKey, signal, mutation = false, csrf, allowEmpty = false } = {}) {
+  async function request(method, path, { body, idempotencyKey, signal, mutation = false, csrf, allowEmpty = false, timeoutMs: requestTimeoutMs = timeoutMs } = {}) {
     const url = new URL(V2_BASE_PATH + path, expectedOrigin);
     if (url.origin !== expectedOrigin || !url.pathname.startsWith(V2_BASE_PATH + '/')) {
       throw new V2Problem({ code: 'invalid_request', title: 'Refusing to send the credential outside the V2 API.', outcome: 'not_executed' });
@@ -152,7 +157,7 @@ export function createV2Client({
 
     const controller = new AbortController();
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, requestTimeoutMs);
     const onAbort = () => controller.abort();
     if (signal?.aborted) controller.abort(); else signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -241,8 +246,9 @@ export function createV2Client({
     }
   }
 
-  // The CSRF token for a write, fetched first if needed. Any failure here is
-  // reported as "nothing was sent" (status 0) because the write was not built.
+  // The CSRF token for a write (or any other POST, such as the read-only
+  // servo status read), fetched first if needed. Any failure here is reported
+  // as "nothing was sent" (status 0) because the POST was not built.
   async function csrfForWrite(signal) {
     if (csrfToken) return csrfToken;
     try { await loadSession({ signal }); } catch { csrfToken = null; }
@@ -271,6 +277,40 @@ export function createV2Client({
         throw new V2Problem({ code: 'invalid_request', title: 'Invalid command ID.', outcome: 'not_executed' });
       }
       return objectData(await request('GET', `${robotPath(robotId)}/commands/${commandId}`, { signal }));
+    },
+    // Read-only servo position read (Phase 4 step 2, Status -> Positions).
+    // It is a POST, so session mode sends the CSRF token (fetched first if
+    // needed; if that fails nothing is sent: status 0 credential_unavailable).
+    // Not a mutation and never retried here. Returns a sanitized array
+    // [{ id, responding, position_ticks|null, error|null }]; anything that does
+    // not match the request (unknown or duplicate IDs, wrong types) is
+    // `invalid_response`, so the caller never shows half-trusted readings.
+    async readServoStatus(robotId, ids, { signal, timeoutMs: readTimeoutMs } = {}) {
+      const path = robotPath(robotId) + '/servos/status-reads';
+      if (!Array.isArray(ids) || ids.length < 1 || ids.length > SERVO_ID_MAX
+        || ids.some(id => !Number.isInteger(id) || id < 1 || id > SERVO_ID_MAX) || new Set(ids).size !== ids.length) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'ids must contain 1 to 253 unique servo IDs from 1 to 253.', outcome: 'not_executed' });
+      }
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('POST', path, {
+        body: { ids: [...ids] }, signal, csrf,
+        ...(Number.isFinite(readTimeoutMs) && readTimeoutMs > 0 ? { timeoutMs: readTimeoutMs } : {})
+      });
+      const unreadable = () => new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable servo status.', outcome: 'not_executed' });
+      if (!Array.isArray(result.data) || result.data.length > ids.length) throw unreadable();
+      const seen = new Set();
+      return result.data.map(entry => {
+        if (!entry || typeof entry !== 'object' || !ids.includes(entry.id) || seen.has(entry.id) || typeof entry.responding !== 'boolean') throw unreadable();
+        seen.add(entry.id);
+        if (entry.responding) {
+          const ticks = entry.position_ticks;
+          if (!Number.isInteger(ticks) || ticks < 0 || ticks > SERVO_TICKS_MAX) throw unreadable();
+          return Object.freeze({ id: entry.id, responding: true, position_ticks: ticks, error: null });
+        }
+        if (entry.position_ticks !== undefined && entry.position_ticks !== null) throw unreadable();
+        if (entry.error !== null && entry.error !== undefined && typeof entry.error !== 'string') throw unreadable();
+        return Object.freeze({ id: entry.id, responding: false, position_ticks: null, error: text(entry.error, 200) ?? null });
+      });
     },
     // Admits a Stop; does not wait for it to finish. The returned key is what a
     // caller must reuse if it decides to repeat the request after an unknown

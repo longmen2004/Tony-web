@@ -7,7 +7,9 @@
 // plus selectRobot(id), which polls GET /state (or follows the session event
 // stream) and reads capabilities once, and selectedRobot(), the frozen read-only
 // presence + capabilities model the page uses for the robot selector and
-// Overview (Phase 4 step 1). Everything else on the page stays on V1.
+// Overview (Phase 4 step 1), and readServoStatus(...), the read-only Status ->
+// Positions servo read (Phase 4 step 2, safe read; falls back to one V1 read).
+// Everything else on the page stays on V1.
 //
 // Routing:
 // - flag 'v1' (default): every call goes straight to V1, no V2 request is sent,
@@ -162,6 +164,44 @@ export function selectedRobotUpdate(page, view) {
   }
   if (!presenceChanged && !capabilitiesChanged) return null;
   return { robot, robots, capabilities, presenceChanged, statusChanged, capabilitiesChanged };
+}
+
+// ---------- Status -> Positions servo read (Phase 4 step 2) ----------
+// V2 `{ id, responding, position_ticks, error }` -> the V1 servo-status reply
+// the poller (controls/servo-status.mjs) already renders. V2 has no per-ID
+// state beyond `responding`, so a non-responding ID is shown as `no_response`
+// with the gateway's error text; an ID V2 did not report is `not_read`.
+export function v1ServoStatusFromV2(entries, ids) {
+  const byId = new Map((Array.isArray(entries) ? entries : []).map(entry => [entry?.id, entry]));
+  return {
+    servos: ids.map(id => {
+      const entry = byId.get(id);
+      if (!entry) return { id, state: 'not_read', position: null, error: 'Not read', sampledAt: null };
+      return entry.responding === true
+        ? { id, state: 'ok', position: entry.position_ticks, error: null, sampledAt: null }
+        : { id, state: 'no_response', position: null, error: safeText(entry.error) || 'No position reply', sampledAt: null };
+    }),
+    retried: 0,
+    source: 'v2'
+  };
+}
+
+// V2 problem codes that are the robot's (or the bus interlock's) own answer.
+// V1 would get the same answer and add load to the same bus, so these are
+// shown as the V1 error the poller already understands and never fall back.
+const SERVO_READ_ANSWERS = {
+  robot_busy: 'ROBOT_BUSY', robot_rejected: 'ROBOT_REJECTED', robot_timeout: 'ROBOT_TIMEOUT',
+  robot_unreachable: 'ROBOT_UNREACHABLE', robot_http_error: 'ROBOT_HTTP_ERROR',
+  robot_method_missing: 'ROBOT_METHOD_MISSING', unsupported_hardware: 'UNSUPPORTED_HARDWARE',
+  presence_stale: 'ROBOT_STALE', robot_not_found: 'ROBOT_NOT_FOUND', identity_conflict: 'IDENTITY_CONFLICT',
+  robot_address_changed: 'ROBOT_ADDRESS_CHANGED', not_connected: 'NOT_CONNECTED', motion_active: 'MOTION_ACTIVE'
+};
+export const SERVO_READ_TIMEOUT_MS = 30000; // same as the V1 servo-status request
+
+function servoReadError(error) {
+  const reason = safeText(error?.message) || 'The servo status read failed.';
+  if (error?.code === 'timeout') return Object.assign(new Error(reason), { name: 'TimeoutError' });
+  return Object.assign(new Error(reason), { code: SERVO_READ_ANSWERS[error?.code] || 'V2_READ_FAILED', details: { reason } });
 }
 
 export function createV2Bridge({
@@ -327,6 +367,40 @@ export function createV2Bridge({
       emit();
       return { robots, source: 'v1', fallback: readFallback };
     }
+  }
+
+  // Status -> Positions. Read-only; one call = at most one V2 POST and at most
+  // one V1 read, never both unless the V2 read failed:
+  // - not in mode 'v2' (flag off, no credential, 401/403 seen, no client) or a
+  //   robot ID V2 cannot address: exactly one v1Read(ids), no V2 request.
+  // - V2 answered: the envelope is mapped to the V1 reply shape; no V1 read.
+  // - V2 refused the session/credential (401/403): V2 is blocked (the page
+  //   switches to V1) and this call is answered by one V1 read.
+  // - V2 failed before or instead of the robot answering (network error,
+  //   CSRF/session unavailable, unreadable response, missing route, gateway
+  //   error): one V1 read answers instead.
+  // - No fallback when the robot (or the bus interlock) itself answered (busy,
+  //   rejected, timeout, unsupported, disconnected, motion active), when the V2
+  //   read timed out (the gateway may still be reading the bus), or when
+  //   canFallback() says the page no longer wants a read (for example the body
+  //   started moving). The poller then shows the same state as with V1.
+  async function readServoStatus({ robotId, ids, v1Read, canFallback = () => true } = {}) {
+    if (typeof v1Read !== 'function') throw new TypeError('v1Read must be a function');
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) {
+      return { ...(await v1Read(ids)), source: 'v1' };
+    }
+    let entries;
+    try {
+      entries = await client.readServoStatus(robotId, ids, { timeoutMs: SERVO_READ_TIMEOUT_MS });
+    } catch (error) {
+      const unauthorized = noteAuthFailure(error);
+      if (unauthorized) emit();
+      if (!unauthorized && (SERVO_READ_ANSWERS[error?.code] || error?.code === 'timeout' || error?.code === 'aborted')) throw servoReadError(error);
+      if (!canFallback()) throw Object.assign(new Error('The servo read waits while the servo bus is in use.'), { code: 'ROBOT_BUSY' });
+      return { ...(await v1Read(ids)), source: 'v1', fallback: unauthorized ? 'unauthorized' : safeCode(error?.code) };
+    }
+    return v1ServoStatusFromV2(entries, ids);
   }
 
   function teardownSelection() {
@@ -506,6 +580,7 @@ export function createV2Bridge({
     listRobots,
     selectRobot,
     selectedRobot,
+    readServoStatus,
     stop,
     dispose() {
       disposed = true;

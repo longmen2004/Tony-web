@@ -36,7 +36,10 @@ function readJson(request, limit, optional = false) {
 
 function createRoutes({ config, repository, robotService, commandService, manualMovement, programService, controlService, servoStatus, ballCandidates, v2Compatibility, v2CommandStore, v2BrowserSessions = null, publicDirectory }) {
   const startedAt = Date.now();
-  const handleV2 = createV2Routes({ config, repository, compatibility: v2Compatibility, commandStore: v2CommandStore, controlService, readJson, browserSessions: v2BrowserSessions });
+  const handleV2 = createV2Routes({
+    config, repository, compatibility: v2Compatibility, commandStore: v2CommandStore,
+    controlService, servoStatus, manualMovement, readJson, browserSessions: v2BrowserSessions
+  });
   const assets = {
     "/": ["index.html", "text/html; charset=utf-8"],
     "/index.html": ["index.html", "text/html; charset=utf-8"],

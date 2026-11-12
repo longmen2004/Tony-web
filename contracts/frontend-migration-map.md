@@ -6,7 +6,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Page/feature | Current V1 calls | Proposed V2 resource/event |
 |---|---|---|
 | Robot selector/overview | discovery, hardware, health, telemetry RPC | `GET /robots`, `GET /robots/{id}/state`, state snapshot events |
-| Status positions | `GetBusServosStatus` | `POST /servos/status-reads`, `servo.status` |
+| Status positions | `GetBusServosStatus` | `POST /servos/status-reads` (Phase 4 step 2, read behind the flag), `servo.status` event not used |
 | Set servo ID | board communication, single status, `SetBusServoID` | `POST /servos/status-reads`, `POST /servos/id-changes` |
 | Servo count | `Get/SetServoCount` | **Deferred:** `/hardware/servo-configuration` is not in V0.1 |
 | Board transport | `Get/SetBoardCommunication` | `GET/PUT /hardware/board-channel` |
@@ -63,7 +63,7 @@ Not migrated (still V1, or deliberately not taken from V2):
   `unknown` by the compatibility gateway) is never copied into `robotMode`,
   `modeOwned`, `controlMethod`, `controlRunning` or `programStatus`.
 - Overview telemetry (servo positions, IMU, auto stand-up/recovery status),
-  servo status/setup, IMU calibration, recovery decisions, discovery
+  servo setup (Status -> Positions moved in step 2, below), IMU calibration, recovery decisions, discovery
   (`POST /api/discover`, manual address) and every robot command. Selecting a
   robot is still decided by the V1 rules (an online row; then V1
   `GetHardwareConfig`).
@@ -73,6 +73,64 @@ Not migrated (still V1, or deliberately not taken from V2):
 
 Tests: `frontend/test/v2-selected-robot.test.mjs` (snapshot before events,
 V1 default and rollback, offline presence, no mode/hardware overwrite).
+
+## Phase 4 step 2 status: Status -> Positions (read-only)
+
+Still behind the same flag; **the default stays V1**. In mode `v1`, in any
+fallback, in demo mode, or for a robot ID V2 cannot address, the page sends the
+unchanged V1 `POST /api/robots/{id}/servo-status` and no V2 request.
+
+Migrated (only the Status -> Positions poller, `app.js` `servoPoller.read`):
+
+- Client: `readServoStatus(robotId, ids)` sends
+  `POST /robots/{robotId}/servos/status-reads` with `{ "ids": [...] }`
+  (1-253 unique integers 1..253, checked before sending; the poller asks for
+  1..configured servo count). Bearer mode: the `Authorization` header only.
+  Session mode: the cookie plus `X-CSRF-Token`, taken from the client's
+  closure-private token (one `GET /auth/session` first when it has none). If
+  no token can be obtained nothing is POSTed. Not a mutation, never retried,
+  30 s timeout like V1. The reply must be `{ data: [...] }` with only requested
+  IDs, no duplicates, boolean `responding` and `position_ticks` 0..1000 when
+  responding; otherwise it is `invalid_response`.
+- Bridge: `readServoStatus({ robotId, ids, v1Read, canFallback })` maps the
+  envelope to the existing poller reply: responding -> `ok` with `position`,
+  not responding -> `no_response` with the gateway's error text, an ID missing
+  from the reply -> `not_read`; `retried: 0`.
+- One call sends at most one V2 read and at most one V1 read, and V1 only after
+  V2 failed:
+  - 401/403: V2 is blocked (`v1_fallback`/`unauthorized`, as for the other
+    reads) and one V1 read answers; later reads go straight to V1 until the
+    host configuration changes.
+  - No CSRF token/session, network error, unreadable reply, missing route
+    (`not_found`) or another gateway error: one V1 read answers.
+  - No fallback when the robot or the bus interlock answered (`robot_busy`,
+    `robot_rejected`, `robot_timeout`, `robot_unreachable`, `robot_http_error`,
+    `robot_method_missing`, `unsupported_hardware`, `presence_stale`,
+    `robot_not_found`, `identity_conflict`, `robot_address_changed`,
+    `not_connected`, `motion_active`), or when the V2 request timed out (the
+    gateway may still be reading the bus). These become the V1 error codes
+    the poller already classifies (busy, rejected, no response, unsupported,
+    disconnected).
+  - No fallback when the page no longer wants a read (`canFallback` is the
+    poller's own `wanted()`: Status -> Positions open, page visible, not busy,
+    bus not quiet for walking, actions or Gamepad). That is shown as busy and
+    retried by the poller later.
+- Unchanged: the poller (one request at a time, `wanted()`, live/refresh,
+  polling intervals, reset on robot/count change), the V1 catalog check for
+  `GetBusServosStatus`, the demo client and the page layout.
+
+Not migrated (still V1): Set ID (board communication, single-servo status,
+`SetBusServoID`), servo count (`Get/SetServoCount`), servo setup/diagnose,
+Overview servo telemetry and every write.
+
+Tests: `frontend/test/v2-servo-status.test.mjs` (V1 default, V2 success and
+partial timeout, session CSRF, fallback, unauthorized, invalid response, robot
+answers without fallback, no duplicate or extra requests, poller wiring).
+
+Hardware validation (2026-11-12): a temporary gateway discovered the real
+`RCSABOTPRO` at `192.168.0.205`; one V2 read of IDs 1-16 returned 16/16
+responding servos with measured position ticks and no timeout. The check was
+read-only: it did not move a servo, change an ID or alter torque.
 
 ## Per-page exit criteria
 

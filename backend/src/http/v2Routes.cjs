@@ -122,7 +122,7 @@ function requireBrowserWriteChecks(request, browser, session) {
 
 const ROBOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
-function createV2Routes({ config, repository, compatibility, commandStore, controlService, readJson, browserSessions = null }) {
+function createV2Routes({ config, repository, compatibility, commandStore, controlService, servoStatus, manualMovement, readJson, browserSessions = null }) {
   return async function handleV2(request, response, url) {
     if (!url.pathname.startsWith('/api/v2')) return false;
     if (!config.v2Enabled) return false;
@@ -176,6 +176,42 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
       if (url.pathname === '/api/v2/robots') {
         getOnly();
         json(200, compatibility.listRobots());
+        return true;
+      }
+      const servoStatusMatch = /^\/api\/v2\/robots\/([^/]+)\/servos\/status-reads$/.exec(url.pathname);
+      if (servoStatusMatch) {
+        if (request.method !== 'POST') {
+          response.setHeader('Allow', 'POST');
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        let robotId;
+        try { robotId = decodeURIComponent(servoStatusMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        repository.requireRobot(robotId);
+        const body = await readJson(request, config.maxBodyBytes);
+        if (Object.keys(body).length !== 1 || !Object.hasOwn(body, 'ids')) {
+          throw new AppError('INVALID_PARAMS', 'Body must contain only ids');
+        }
+        const ids = body.ids;
+        if (!Array.isArray(ids) || ids.length < 1 || ids.length > 253 ||
+          ids.some(id => !Number.isInteger(id) || id < 1 || id > 253) || new Set(ids).size !== ids.length) {
+          throw new AppError('INVALID_PARAMS', 'ids must contain 1 to 253 unique servo IDs from 1 to 253');
+        }
+        // Same interlock as the V1 Status page: never contend with an active
+        // gait on the shared servo bus. This endpoint is read-only.
+        manualMovement.checkBusRead(robotId, 'GetBusServosStatus');
+        const result = await servoStatus.readPositions(robotId, ids);
+        json(200, {
+          data: result.servos.map(entry => {
+            const responding = entry.state === 'ok' && Number.isInteger(entry.position) && entry.position >= 0 && entry.position <= 1000;
+            return {
+              id: entry.id,
+              responding,
+              ...(responding ? { position_ticks: entry.position } : {}),
+              error: responding ? null : String(entry.error || 'No position reply').slice(0, 200)
+            };
+          })
+        });
         return true;
       }
       const stopMatch = /^\/api\/v2\/robots\/([^/]+)\/stop$/.exec(url.pathname);

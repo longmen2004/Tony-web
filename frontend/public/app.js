@@ -24,7 +24,8 @@ import { createPoseDesigner, freshDesigner } from './controls/pose-designer.mjs'
 import { SEQUENCE_KEY, cleanSequence, addStep, removeStep, moveStep, setTimes, resolveSteps } from './controls/sequence.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
 // Only the robot list, the selected robot's presence/capabilities (read-only, Phase 4
-// step 1) and the global Stop (V2 hold) can use it, and only after the
+// step 1), the Status → Positions servo read (read-only, Phase 4 step 2) and the
+// global Stop (V2 hold) can use it, and only after the
 // user signs in from Settings (browser session) or a host supplies a credential provider.
 import { v2Host } from './v2/host.mjs';
 import { createV2Bridge, selectedRobotUpdate } from './v2/bridge.mjs';
@@ -253,13 +254,21 @@ $('#recovery-dialog').addEventListener('close', () => recoveryMonitor.dismiss())
 // Read-only. One request at a time; stops while hidden, away from Status → Positions,
 // disconnected or busy with a write.
 const robotPath = suffix => `/api/robots/${encodeURIComponent(state.robot.id)}/${suffix}`;
+// Phase 4 step 2: the read goes through the V2 bridge, which uses V2 only in mode
+// 'v2' and otherwise sends the same V1 request as before (at most one V1 fallback
+// read after a failed V2 read, and only while a read is still wanted).
+const servoReadWanted = () => state.page === 'status' && state.statusTab === 'positions' && active() && !document.hidden && !state.busy && !busQuiet();
 const servoPoller = createServoStatusPoller({
   state,
-  wanted: () => state.page === 'status' && state.statusTab === 'positions' && active() && !document.hidden && !state.busy && !busQuiet(),
+  wanted: servoReadWanted,
   read: async ids => {
     if (state.demo) { await new Promise(resolve => setTimeout(resolve, 200)); return state.demoClient.servoStatus(ids); }
     if (!hasCommand(state.catalog, 'GetBusServosStatus', state.hardware)) throw Object.assign(new Error('This gateway does not provide GetBusServosStatus.'), { code: 'GATEWAY_UNSUPPORTED' });
-    return requestApi(robotPath('servo-status'), { method: 'POST', timeout: 30000, body: JSON.stringify({ ids }) });
+    const path = robotPath('servo-status');
+    return v2.readServoStatus({
+      robotId: state.robot.id, ids, canFallback: servoReadWanted,
+      v1Read: ids => requestApi(path, { method: 'POST', timeout: 30000, body: JSON.stringify({ ids }) })
+    });
   },
   changed: () => { if (state.page === 'status' && state.statusTab === 'positions' && !root.contains(document.activeElement?.closest?.('input,select,textarea'))) render(); }
 });
@@ -548,8 +557,9 @@ const apiSession = createSessionController({
   }
 });
 state.apiSession = apiSession.view();
-// Robot list (registry), the selected robot's presence (selector/Overview) and the
-// global Stop may use API V2; nothing else does.
+// Robot list (registry), the selected robot's presence (selector/Overview), the
+// Status → Positions servo read and the global Stop may use API V2; nothing else
+// does (Set ID, servo count, setup and every write stay V1).
 const v2 = createV2Bridge({
   host: v2Host,
   v1ListRobots: async () => (await requestApi('/api/robots')).robots || [],

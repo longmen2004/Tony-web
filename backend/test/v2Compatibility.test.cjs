@@ -17,11 +17,11 @@ async function start(t, enabled = true, overrides = {}) {
     }),
     discover: async () => overrides.robots || [robot],
     ...(overrides.controlService ? { controlService: overrides.controlService } : {}),
-    callRobot: async (_ip, method) => {
+    callRobot: overrides.callRobot || (async (_ip, method) => {
       calls.push(method);
       if (method === 'GetHardwareConfig') return hardware;
       return [true, {}, method];
-    }
+    })
   });
   const address = await app.start();
   if (!overrides.manualClose) t.after(() => app.close());
@@ -84,6 +84,51 @@ test('V2 validation and method failures are problem documents', async t => {
   const wrongMethod = await fetch(base + '/api/v2/robots', { method: 'POST', headers: auth });
   assert.equal(wrongMethod.status, 405);
   assert.equal((await wrongMethod.json()).code, 'invalid_request');
+});
+
+test('V2 servo status reads reuse the safe batched service and return the contracted envelope', async t => {
+  const robotCalls = [];
+  const { base } = await start(t, true, {
+    callRobot: async (_ip, method, params) => {
+      robotCalls.push([method, params]);
+      if (method !== 'GetBusServosStatus') return [true, {}, method];
+      return [true, {
+        servos: [
+          { id: 1, responding: true, position_ticks: 501, sampled_at: 100 },
+          { id: 2, responding: false, error: 'timeout waiting for reply', sampled_at: 101 }
+        ]
+      }, method];
+    }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const response = await fetch(base + `/api/v2/robots/${robot.id}/servos/status-reads`, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [1, 2] })
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { data: [
+    { id: 1, responding: true, position_ticks: 501, error: null },
+    { id: 2, responding: false, error: 'timeout waiting for reply' }
+  ] });
+  assert.deepEqual(robotCalls, [['GetBusServosStatus', [[1, 2]]]]);
+});
+
+test('V2 servo status validation refuses unsafe IDs and wrong methods before the robot', async t => {
+  let robotCalls = 0;
+  const { base } = await start(t, true, {
+    callRobot: async () => { robotCalls++; return [true, {}, 'unexpected']; }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/servos/status-reads`;
+  const headers = { ...auth, 'Content-Type': 'application/json' };
+  for (const body of [{}, { ids: [] }, { ids: [0] }, { ids: [254] }, { ids: [1, 1] }, { ids: [1], extra: true }]) {
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).outcome, 'not_executed');
+  }
+  const wrongMethod = await fetch(url, { headers: auth });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get('allow'), 'POST');
+  assert.equal(robotCalls, 0);
 });
 
 async function waitForCommand(url, headers) {
