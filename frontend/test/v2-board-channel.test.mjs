@@ -324,8 +324,8 @@ test('app.js: one confirmed write via the bridge, source/ETag kept beside the da
   const load = app.slice(app.indexOf('async function loadBoard()'), app.indexOf('async function loadServoCount()'));
   assert.match(load, /v2\.readBoard\(\{ robotId, v1Read: \(\) => command\('GetBoardCommunication'\) \}\)/);
   assert.match(load, /source: read\.source, etag: read\.etag, robotId/);
-  // Set ID keeps reading the board through V1.
+  // Set ID keeps reading the board through V1 (only its write may use V2, Phase 4 step 4).
   const setup = app.slice(app.indexOf('const servoSetup = createServoSetup'), app.indexOf('// ---- Actions & dance'));
   assert.match(setup, /readBoard: \(\) => command\('GetBoardCommunication'\)/);
-  assert.doesNotMatch(setup, /v2\./);
+  assert.deepEqual([...setup.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId']);
 });

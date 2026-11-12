@@ -255,13 +255,14 @@ test('v1ServoStatusFromV2 keeps only requested IDs in request order', () => {
   assert.deepEqual(mapped.servos.map(s => [s.id, s.state, s.error]), [[2, 'no_response', 'No position reply'], [1, 'not_read', 'Not read']]);
 });
 
-test('app.js routes only Status -> Positions through the bridge; Set ID, count and setup stay V1', () => {
+test('app.js routes only Status -> Positions servo reads through the bridge; Set ID diagnostic and count stay V1', () => {
   const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   const poller = app.slice(app.indexOf('const servoPoller = createServoStatusPoller'), app.indexOf('// ---- Status → Set ID'));
   assert.match(poller, /v2\.readServoStatus\(\{/);
   assert.match(poller, /canFallback: servoReadWanted/);
   assert.match(poller, /robotPath\('servo-status'\)/, 'the V1 request is unchanged');
   const setup = app.slice(app.indexOf('const servoSetup = createServoSetup'), app.indexOf('// ---- Actions & dance'));
-  assert.doesNotMatch(setup, /v2\./);
+  // Only the Set ID write may use V2 (Phase 4 step 4); no servo read through V2 there.
+  assert.deepEqual([...setup.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId']);
   assert.doesNotMatch(app, /SetServoCount[^\n]*v2\.|v2\.[^\n]*SetBusServoID/);
 });

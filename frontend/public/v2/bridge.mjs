@@ -11,7 +11,10 @@
 // Positions servo read (Phase 4 step 2, safe read; falls back to one V1 read),
 // and readBoard(...)/saveBoard(...), Settings -> Board connection (Phase 4
 // step 3: GET with one V1 fallback; PUT with If-Match, never followed by a V1
-// write once the PUT may have left the browser).
+// write once the PUT may have left the browser), and changeServoId(...), the
+// Status -> Set ID write only (Phase 4 step 4: one POST /servos/id-changes
+// reconciled by GET /commands/{id}; never followed by a V1 write once the POST
+// may have left the browser). The Set ID diagnostic and board check stay V1.
 // Everything else on the page stays on V1.
 //
 // Routing:
@@ -227,6 +230,22 @@ export function v1BoardFromV2(data) {
 
 const boardError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
 
+// ---------- Status -> Set ID write (Phase 4 step 4) ----------
+// Command problem codes after which the gateway or Pi certainly did not write
+// the ID (refused before or instead of SetBusServoID). Every other failure code
+// - robot timeout/unreachable, invalid robot response, internal error, any
+// unknown code - is treated as "the ID may have changed", as V1 does.
+const ID_CHANGE_CERTAIN = new Set([
+  'robot_busy', 'usb_required', 'confirmation_required', 'invalid_params', 'invalid_request',
+  'robot_rejected', 'motion_active', 'robot_stale', 'presence_stale', 'permission_denied',
+  'robot_method_missing', 'not_connected', 'robot_not_found', 'identity_conflict',
+  'capability_unavailable', 'unsupported_hardware'
+]);
+export const SERVO_ID_POLL_BUDGET_MS = 60000;
+const idNotApplied = reason => Object.assign(new Error(reason), { code: 'V2_ID_NOT_APPLIED', details: { reason, outcomeUnknown: false } });
+const idUnknown = reason => Object.assign(new Error(reason), { code: 'V2_ID_OUTCOME_UNKNOWN', details: { reason, outcomeUnknown: true } });
+const ID_UNKNOWN_TEXT = 'API V2 did not confirm the ID change';
+
 export function createV2Bridge({
   host,
   v1ListRobots,
@@ -247,6 +266,7 @@ export function createV2Bridge({
   statePollMs = 10000,
   commandPollMs = 1000,
   commandPollBudgetMs = 150000,
+  servoIdPollBudgetMs = SERVO_ID_POLL_BUDGET_MS,
   onChange = () => {}
 } = {}) {
   if (!host || typeof host.get !== 'function') throw new TypeError('A V2 host is required');
@@ -261,6 +281,7 @@ export function createV2Bridge({
   let selectedId = null;
   let lastStop = null;         // internal attempt record (includes the key; never exposed)
   let stopSeq = 0;
+  let idChangeInFlight = false; // one Set ID write at a time
   let disposed = false;
 
   const sessionMode = () => host.get().auth === 'session';
@@ -497,6 +518,97 @@ export function createV2Bridge({
     return { data, source: 'v2', etag: board.etag };
   }
 
+  // Status -> Set ID: waits for the admitted ID change to become terminal by
+  // polling GET /commands/{id} (the Location of the 202). Reading is safe and
+  // may be repeated with backoff; the write itself never is. A refused session,
+  // a vanished command (404), a switch away from V2 or the time budget running
+  // out all end in "the ID may have changed".
+  async function awaitIdCommand(robotId, commandId, first) {
+    let command = first;
+    const deadline = now() + servoIdPollBudgetMs;
+    let failures = 0;
+    while (!(command && command.id === commandId && TERMINAL.includes(command.state))) {
+      const delay = failures ? Math.min(10000, commandPollMs * 2 ** Math.min(failures, 4)) : commandPollMs;
+      await new Promise(resolve => setTimer(resolve, delay));
+      if (disposed) throw idUnknown(`${ID_UNKNOWN_TEXT}: the page stopped checking it`);
+      if (now() >= deadline) throw idUnknown(`${ID_UNKNOWN_TEXT} in time`);
+      const current = route().mode === 'v2' ? getClient() : null;
+      if (!current) throw idUnknown(`${ID_UNKNOWN_TEXT}: API V2 is no longer in use on this page`);
+      try {
+        const next = await current.getCommand(robotId, commandId);
+        if (next && next.id === commandId) { command = next; failures = 0; } else failures++;
+      } catch (error) {
+        if (noteAuthFailure(error)) { emit(); throw idUnknown(`${ID_UNKNOWN_TEXT}: the API V2 session was refused while checking it`); }
+        if (error?.status === 404) throw idUnknown(`${ID_UNKNOWN_TEXT}: the gateway no longer knows the command`);
+        failures++;
+      }
+    }
+    return command;
+  }
+
+  // Terminal command -> result, or a classified error.
+  function idChangeResult(command, newId) {
+    if (command.state === 'succeeded') {
+      const result = command.result;
+      if (command.outcome === 'executed' && result && result.verified === true && result.observed_id === newId) {
+        return { data: { verified: true, observed_id: newId }, source: 'v2', commandId: command.id };
+      }
+      throw idUnknown(`${ID_UNKNOWN_TEXT}: the robot did not report the new ID`);
+    }
+    const code = safeCode(command.problem?.code);
+    const title = safeText(command.problem?.title);
+    if (command.state !== 'outcome_unknown' && (command.outcome === 'not_executed' || command.outcome === 'rejected') && ID_CHANGE_CERTAIN.has(code)) {
+      throw idNotApplied(`${title || 'API V2 refused the ID change'} (${code})`);
+    }
+    throw idUnknown(`${ID_UNKNOWN_TEXT}${title ? `: ${title}` : ''} (${code})`);
+  }
+
+  // Status -> Set ID write. Called by the page only after the existing V1 Get
+  // Status reached `ready` (USB, isolation confirmation, V1 diagnostic). Exactly
+  // one write per call, never retried:
+  // - V1 (one v1Write()) when the route is not 'v2', the robot ID is not
+  //   addressable, or no V2 request could be built (no credential / CSRF token).
+  // - Otherwise one POST /servos/id-changes with a fresh Idempotency-Key, then
+  //   GET /commands/{id} until terminal. Once the POST may have left the
+  //   browser no V1 write follows, ever:
+  //   `V2_ID_NOT_APPLIED`     certain: refused before writing (4xx incl.
+  //                           401/403, which also block later V2 requests, or a
+  //                           terminal command with a known refusal code).
+  //   `V2_ID_OUTCOME_UNKNOWN` network error, timeout, 5xx, unreadable 202,
+  //                           vanished command, poll budget, outcome_unknown,
+  //                           unverified success or any other failure code.
+  // The Idempotency-Key and the credential never appear in results or errors.
+  async function changeServoId({ robotId, currentId, newId, v1Write } = {}) {
+    if (typeof v1Write !== 'function') throw new TypeError('v1Write must be a function');
+    const v1 = async () => ({ data: await v1Write(), source: 'v1' });
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return v1();
+    if (idChangeInFlight) {
+      const reason = 'An ID change is already being written';
+      throw Object.assign(new Error(reason), { code: 'V2_ID_BUSY', details: { reason, outcomeUnknown: false } });
+    }
+    idChangeInFlight = true;
+    try {
+      let admitted;
+      try {
+        admitted = await client.changeServoId(robotId, { currentId, newId, idempotencyKey: randomUUID() });
+      } catch (error) {
+        // Thrown before the POST was built: nothing left the browser.
+        if (error?.status === 0 && error?.code === 'credential_unavailable') return v1();
+        if (error?.status === 0 && error?.code === 'invalid_request') throw idNotApplied(`${safeText(error.message) || 'Invalid ID change'} Nothing was sent`);
+        if (noteAuthFailure(error)) {
+          emit();
+          throw idNotApplied(`API V2 refused the session (${error.status}). Nothing was written and it was not sent through V1`);
+        }
+        if (error?.status === 0 || error?.status >= 500 || error?.outcome === 'unknown' || error?.outcome === 'partial') throw idUnknown(ID_UNKNOWN_TEXT);
+        throw idNotApplied(`API V2 refused the ID change (${safeCode(error?.code)})${safeText(error?.message) ? `: ${safeText(error.message)}` : ''}`);
+      }
+      return idChangeResult(await awaitIdCommand(robotId, admitted.commandId, admitted.command), newId);
+    } finally {
+      idChangeInFlight = false;
+    }
+  }
+
   function teardownSelection() {
     if (!selected) return;
     selected.unsubscribe();
@@ -677,6 +789,7 @@ export function createV2Bridge({
     readServoStatus,
     readBoard,
     saveBoard,
+    changeServoId,
     stop,
     dispose() {
       disposed = true;

@@ -285,11 +285,23 @@ function confirmIsolation() {
     dialog.addEventListener('close', () => { if (!answered) resolve(false); }, { once: true });
   });
 }
+// Get Status (board check, confirmation, diagnose) is always V1: V2 has no
+// equivalent of the unaddressed single-servo diagnostic. Phase 4 step 4: only
+// the ID write itself may go through V2 (bridge changeServoId), and only after
+// that V1 Get Status reached `ready`. It is never followed by a V1 write once
+// the V2 POST may have been sent.
+const servoSetupRequest = (action, body) => state.demo ? Promise.resolve().then(() => state.demoClient.servoSetup(action, body))
+  : requestApi(robotPath('servo-setup'), { method: 'POST', timeout: 30000, body: JSON.stringify({ action, ...body }) });
 const servoSetup = createServoSetup({
   state, confirmIsolation,
   readBoard: () => command('GetBoardCommunication'),
-  setupRequest: (action, body) => state.demo ? Promise.resolve().then(() => state.demoClient.servoSetup(action, body))
-    : requestApi(robotPath('servo-setup'), { method: 'POST', timeout: 30000, body: JSON.stringify({ action, ...body }) }),
+  setupRequest: servoSetupRequest,
+  writeId: async (oldId, newId) => {
+    const v1Write = () => servoSetupRequest('set-id', { oldId, newId, confirmSingleServo: true });
+    if (state.demo) return { result: await v1Write(), source: 'v1' };
+    const written = await v2.changeServoId({ robotId: state.robot?.id, currentId: oldId, newId, v1Write });
+    return { result: written.data, source: written.source };
+  },
   changed: () => { if (state.page === 'status') render(); }
 });
 // ---- Actions & dance → Pose Designer (controls/pose-designer.mjs) ----
@@ -559,9 +571,9 @@ const apiSession = createSessionController({
 });
 state.apiSession = apiSession.view();
 // Robot list (registry), the selected robot's presence (selector/Overview), the
-// Status → Positions servo read, Settings → Board connection and the global Stop
-// may use API V2; nothing else does (Set ID, servo count, setup and every other
-// write stay V1).
+// Status → Positions servo read, Settings → Board connection, the Status → Set ID
+// write and the global Stop may use API V2; nothing else does (the Set ID Get
+// Status/diagnostic, servo count and every other write stay V1).
 const v2 = createV2Bridge({
   host: v2Host,
   v1ListRobots: async () => (await requestApi('/api/robots')).robots || [],

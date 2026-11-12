@@ -453,7 +453,7 @@ test('the bridge only ever sends the allowed V2 reads and POST /stop', async () 
   const allowed = [/^GET \/api\/v2\/robots$/, /^GET \/api\/v2\/robots\/R1\/(state|capabilities)$/, /^GET \/api\/v2\/robots\/R1\/commands\/[0-9a-f-]{36}$/, /^POST \/api\/v2\/robots\/R1\/stop$/];
   for (const call of t.net.calls) assert.ok(allowed.some(re => re.test(`${call.method} ${call.path}`)), `unexpected ${call.method} ${call.path}`);
   for (const call of t.net.calls.filter(c => c.method === 'POST')) assert.deepEqual(JSON.parse(call.init.body), { finish_behavior: 'hold' }, 'never stand_slow');
-  assert.deepEqual(Object.keys(t.bridge).sort(), ['dispose', 'listRobots', 'readBoard', 'readServoStatus', 'saveBoard', 'selectRobot', 'selectedRobot', 'status', 'stop']);
+  assert.deepEqual(Object.keys(t.bridge).sort(), ['changeServoId', 'dispose','listRobots', 'readBoard', 'readServoStatus', 'saveBoard', 'selectRobot', 'selectedRobot', 'status', 'stop']);
 });
 
 test('the new V2 modules never use storage, cookies, console, globals or a WebSocket', () => {
@@ -475,7 +475,7 @@ test('only app.js and the bridge use V2; every other control, page and component
   assert.deepEqual(users.sort(), ['app.js']);
   const app = readFileSync(new URL('app.js', root), 'utf8');
   const uses = [...new Set([...app.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]))].sort();
-  assert.deepEqual(uses, ['dispose', 'listRobots', 'readBoard', 'readServoStatus', 'saveBoard', 'selectRobot', 'selectedRobot', 'status'], 'Stop reaches V2 only through controls/global-stop.mjs');
+  assert.deepEqual(uses, ['changeServoId', 'dispose','listRobots', 'readBoard', 'readServoStatus', 'saveBoard', 'selectRobot', 'selectedRobot', 'status'], 'Stop reaches V2 only through controls/global-stop.mjs');
   assert.equal([...app.matchAll(/\bv2\.readServoStatus\(/g)].length, 1, 'only Status -> Positions reads servos through V2');
   assert.ok(!app.includes('/api/v2'), 'app.js builds no V2 URL itself');
   assert.ok(!/localStorage[^\n]*(v2|credential|token)/i.test(app) && !/sessionStorage|document\.cookie/.test(app), 'nothing V2 is stored');

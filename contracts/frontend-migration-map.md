@@ -7,7 +7,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 |---|---|---|
 | Robot selector/overview | discovery, hardware, health, telemetry RPC | `GET /robots`, `GET /robots/{id}/state`, state snapshot events |
 | Status positions | `GetBusServosStatus` | `POST /servos/status-reads` (Phase 4 step 2, read behind the flag), `servo.status` event not used |
-| Set servo ID | board communication, single status, `SetBusServoID` | `POST /servos/status-reads`, `POST /servos/id-changes` |
+| Set servo ID | board communication, single status, `SetBusServoID` | `POST /servos/id-changes` for the write only (Phase 4 step 4, behind the flag); board check and isolated-servo diagnostic stay V1 (no V0.1 equivalent; `status-reads` is not one) |
 | Servo count | `Get/SetServoCount` | **Deferred:** `/hardware/servo-configuration` is not in V0.1 |
 | Board transport | `Get/SetBoardCommunication` | `GET/PUT /hardware/board-channel` (Phase 4 step 3, behind the flag; PUT with `If-Match`) |
 | Camera settings | camera config/status/preview RPC | `GET/PUT /camera/config`, camera events; **preview deferred** |
@@ -201,6 +201,84 @@ A conditional PUT wrote the same `uart` value back and returned 200 with the
 same state, so the robot's configured transport was not changed. A second PUT
 with a deliberately stale ETag returned 412 and did not write. No movement,
 program restart, or Pi reboot was requested.
+
+## Phase 4 step 4 status: Status -> Set ID write (frontend half)
+
+Still behind the same flag; **the default stays V1**. Only the ID **write** is
+migrated. **Get Status stays entirely V1**: the board check
+(`GetBoardCommunication`), the exactly-one-servo confirmation dialog and the
+isolated-servo diagnostic (V1 `servo-setup` action `diagnose`). V0.1 has no
+equivalent of that diagnostic: it discovers an unknown ID and returns
+temperature, voltage, limits and other data, while `POST /servos/status-reads`
+only reads positions of IDs already known. The two are not treated as
+equivalent and status-reads is not used on this page.
+
+Backend half: `POST /robots/{robotId}/servos/id-changes` with body exactly
+`{ current_id, new_id, isolated_single_servo_confirmed: true }`, `202` command
+envelope plus `Location`, `Idempotency-Key` supported. The gateway repeats the
+USB and confirmation checks and the Pi re-reads the ID before writing.
+
+Migrated (only `app.js` Set ID `writeId`, used by `controls/servo-setup.mjs`):
+
+- Client: `changeServoId(robotId, { currentId, newId, idempotencyKey })`.
+  Different IDs 0-253 (never 254) and a 16-128 character key are checked
+  before sending (status 0, nothing sent), as is the session CSRF token. The
+  POST is a mutation, never retried. Only a `202` with a valid command ID (and,
+  if present, the exact `Location` of that command) is accepted; anything else
+  is outcome `unknown`. The key is not returned to callers.
+- Bridge: `changeServoId({ robotId, currentId, newId, v1Write })`, one write
+  per call, one in flight at a time (`V2_ID_BUSY`, nothing sent):
+  - One V1 `set-id` (unchanged request) when the route is not `v2`, the robot
+    ID is not addressable, or no V2 request could be built (no credential, no
+    session / CSRF token).
+  - Otherwise one POST with a fresh `Idempotency-Key` per user action, then
+    `GET /commands/{id}` (the `Location`) polled with the Stop backoff until the
+    command is terminal (budget 60 s). Polling is a read and may be repeated;
+    the write never is. **After the POST may have left the browser no V1 write
+    follows, ever.**
+  - `V2_ID_NOT_APPLIED` (certain): a 4xx refusal of the POST (including 401/403,
+    which also switch later requests to V1), or a terminal `failed`/`rejected`
+    command whose problem code is a known pre-write refusal (`usb_required`,
+    `robot_busy`, `confirmation_required`, `robot_rejected`, `motion_active`,
+    ...).
+  - `V2_ID_OUTCOME_UNKNOWN` (the ID may have changed): network error, timeout,
+    any 5xx, an unreadable 202, a foreign `Location`, outcome `unknown`/
+    `partial`, the command vanishing (404), a refused session or V2 switched off
+    while polling, the poll budget running out, terminal `outcome_unknown`, a
+    success without `verified: true` and the requested `observed_id`, and any
+    other failure code (for example `robot_timeout`). This is deliberately
+    conservative and matches V1, where a robot timeout is also uncertain.
+  - Success only for `succeeded` + `executed` + `verified: true` +
+    `observed_id === new_id`.
+- Page: the write is still reachable only from `ready` after the V1 Get Status
+  (USB active, confirmation, valid diagnostic, actual ID prefilled, current/new
+  validated locally, one write per submit). A write that went through V2 locks
+  the setup after **every** outcome (verified, not applied, uncertain): Get
+  Status is required again before another change. A V1 write behaves exactly
+  as before (a verified V1 write keeps the setup ready with the new ID), so the
+  flag remains a full rollback. Demo mode always uses V1.
+- No credential, CSRF token or idempotency key is put in page state, results,
+  errors, the activity log or storage.
+
+Not migrated (still V1): Get Status / the isolated-servo diagnostic, the Set ID
+board check, servo count, program restart and every other write.
+
+Tests: `frontend/test/v2-servo-id.test.mjs` (V1 default, no-send V1 fallback
+for no provider / no CSRF / no credential / unaddressable ID, bearer and session
+success with polling, exact body, fresh keys, idempotent replay, no duplicate
+writes, retried polls but never a retried write, uncertain outcomes including
+timeout and poll budget, certain refusals, 401/403, client pre-send validation,
+unchanged V1 diagnostic, V1 controller behaviour, lock after every V2 outcome
+and page wiring). Wiring assertions in `v2-bridge`, `v2-board-channel` and
+`v2-servo-status` tests now allow exactly `v2.changeServoId` in the Set ID
+wiring.
+
+Hardware validation (2026-11-12): a temporary V2 gateway discovered the real
+`RCSABOTPRO` at `192.168.0.205` while its active board channel was UART/GPIO.
+A request to change ID 17 to 18 was admitted once, then reached terminal state
+`failed` with outcome `not_executed` and problem code `usb_required`. This
+confirms the server-side active-USB interlock runs before `SetBusServoID`; no
+servo ID was written, no motor moved, and no restart or reboot was requested.
 
 ## Per-page exit criteria
 

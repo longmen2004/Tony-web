@@ -236,6 +236,50 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
         });
         return true;
       }
+      const servoIdMatch = /^\/api\/v2\/robots\/([^/]+)\/servos\/id-changes$/.exec(url.pathname);
+      if (servoIdMatch) {
+        if (request.method !== 'POST') {
+          response.setHeader('Allow', 'POST');
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        let robotId;
+        try { robotId = decodeURIComponent(servoIdMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        repository.requireRobot(robotId);
+        const body = await readJson(request, config.maxBodyBytes);
+        const expected = ['current_id', 'new_id', 'isolated_single_servo_confirmed'];
+        if (Object.keys(body).length !== expected.length || expected.some(key => !Object.hasOwn(body, key)) ||
+          !Number.isInteger(body.current_id) || body.current_id < 0 || body.current_id > 253 ||
+          !Number.isInteger(body.new_id) || body.new_id < 0 || body.new_id > 253 ||
+          body.current_id === body.new_id || body.isolated_single_servo_confirmed !== true) {
+          throw new AppError('INVALID_REQUEST', 'Body must contain different current_id and new_id values from 0 to 253 and isolated_single_servo_confirmed=true');
+        }
+        const idempotencyKey = request.headers['idempotency-key'];
+        if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || idempotencyKey.length < 16 || idempotencyKey.length > 128)) {
+          throw new AppError('INVALID_REQUEST', 'Idempotency-Key must contain 16 to 128 characters');
+        }
+        const canonical = {
+          current_id: body.current_id,
+          new_id: body.new_id,
+          isolated_single_servo_confirmed: true
+        };
+        const path = `/api/v2/robots/${robotId}/servos/id-changes`;
+        const admitted = commandStore.admit({
+          principal, idempotencyKey, fingerprint: `POST\n${path}\n${JSON.stringify(canonical)}`,
+          robotId, kind: 'servo_id_change',
+          work: () => servoStatus.setId(robotId, {
+            oldId: body.current_id,
+            newId: body.new_id,
+            confirmSingleServo: true
+          })
+        });
+        const commandId = admitted.command.data.id;
+        json(202, admitted.command, {
+          Location: `/api/v2/robots/${encodeURIComponent(robotId)}/commands/${commandId}`,
+          ...(admitted.reused ? { 'Idempotency-Replayed': 'true' } : {})
+        });
+        return true;
+      }
       const stopMatch = /^\/api\/v2\/robots\/([^/]+)\/stop$/.exec(url.pathname);
       if (stopMatch) {
         if (request.method !== 'POST') {

@@ -1,8 +1,9 @@
 // V2 HTTP client (Phase 2, step 1). Contract: contracts/openapi-v0.1.yaml.
 //
 // Used only through bridge.mjs (robot list, state, capabilities, command status,
-// the global Stop, the read-only Status -> Positions servo read and the
-// Settings -> Board connection GET/PUT with ETag/If-Match), and only
+// the global Stop, the read-only Status -> Positions servo read, the
+// Settings -> Board connection GET/PUT with ETag/If-Match and the Status ->
+// Set ID write POST /servos/id-changes), and only
 // when the host enables V2 (host.mjs). All other
 // V1 calls (ui-core.mjs requestApi) are unchanged.
 //
@@ -23,7 +24,7 @@
 // - `referrerPolicy: 'same-origin'`, because 'no-referrer' makes browsers send
 //   `Origin: null` on a POST and the gateway requires the exact Origin.
 // - Every POST/PUT (Stop, the read-only servo status read, the board channel
-//   save) carries X-CSRF-Token. The token comes from GET /auth/session,
+//   save, the servo ID change) carries X-CSRF-Token. The token comes from GET /auth/session,
 //   is kept only in this closure and is forgotten after any 401/403. If it
 //   cannot be obtained, Stop fails with `credential_unavailable` *before* the
 //   POST is built (status 0), so the caller may still send its V1 Stop.
@@ -364,6 +365,36 @@ export function createV2Client({
       const result = await request('PUT', path, { body: { channel }, signal, mutation: true, csrf, ifMatch });
       // 200 means saved; a body we cannot read means we do not know what was saved.
       return boardChannelFrom(result, 'unknown');
+    },
+    // Status -> Set ID write (Phase 4 step 4). Admits ONE isolated-servo ID
+    // change; does not wait for it. Body is exactly { current_id, new_id,
+    // isolated_single_servo_confirmed: true }. Anything refused before the POST
+    // is built (bad IDs, same ID, bad key, no CSRF token / credential) has
+    // status 0. It is a mutation: a lost reply, timeout, 5xx or unreadable 202
+    // is outcome `unknown`. Only a 202 with a command ID (and, when present, the
+    // exact Location of that command) is accepted. Never retried here; the key
+    // is not returned, so it cannot end up in page state.
+    async changeServoId(robotId, { currentId, newId, idempotencyKey, signal } = {}) {
+      const path = robotPath(robotId) + '/servos/id-changes';
+      const busId = value => Number.isInteger(value) && value >= 0 && value <= SERVO_ID_MAX;
+      if (!busId(currentId) || !busId(newId) || currentId === newId) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'current_id and new_id must be different servo IDs from 0 to 253.', outcome: 'not_executed' });
+      }
+      if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 16 || idempotencyKey.length > 128 || !/^[\x21-\x7e]+$/.test(idempotencyKey)) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'Idempotency-Key must contain 16 to 128 visible characters.', outcome: 'not_executed' });
+      }
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('POST', path, {
+        body: { current_id: currentId, new_id: newId, isolated_single_servo_confirmed: true },
+        idempotencyKey, signal, mutation: true, csrf
+      });
+      const unreadable = () => new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway did not return a readable ID change command.', outcome: 'unknown' });
+      const command = result.data;
+      if (result.status !== 202 || !command || typeof command !== 'object' || typeof command.id !== 'string' || !COMMAND_ID_PATTERN.test(command.id)) throw unreadable();
+      const expected = `${V2_BASE_PATH}${robotPath(robotId)}/commands/${command.id}`;
+      const location = result.headers.get('location');
+      if (location !== null && location !== expected) throw unreadable();
+      return { command, commandId: command.id, location: expected, replayed: result.headers.get('idempotency-replayed') === 'true' };
     },
     // Admits a Stop; does not wait for it to finish. The returned key is what a
     // caller must reuse if it decides to repeat the request after an unknown

@@ -13,6 +13,12 @@
 // The board cannot count connected servos, so Get Status does NOT prove there is one:
 // that is what the confirmation is for.
 // A write is sent once. An uncertain result is never retried: read the status again.
+//
+// The write may go through API V2 (Phase 4 step 4, ctx.writeId -> bridge
+// changeServoId). Get Status (USB check, confirmation, diagnostic) is always
+// V1. A write that went through V2 locks the setup after EVERY outcome
+// (verified, not applied, uncertain): Get Status is required before the next
+// change. A V1 write behaves exactly as before.
 
 export const CHECKS = [
   ['usb', 'Active board connection is USB'],
@@ -33,11 +39,18 @@ export function checkBusId(value, name) {
 // Read a number field: '' -> NaN so it fails the check above.
 export const idFromInput = text => (String(text ?? '').trim() === '' ? NaN : Number(text));
 
-const nothingSent = error => ['ROBOT_BUSY', 'INVALID_PARAMS', 'CONFIRMATION_REQUIRED', 'USB_REQUIRED', 'ROBOT_METHOD_MISSING'].includes(error?.code);
+// V2_ID_BUSY: the bridge refused because another ID change is still in flight; nothing was sent.
+const nothingSent = error => ['ROBOT_BUSY', 'INVALID_PARAMS', 'CONFIRMATION_REQUIRED', 'USB_REQUIRED', 'ROBOT_METHOD_MISSING', 'V2_ID_BUSY'].includes(error?.code);
 
-// ctx: { state, readBoard(), confirmIsolation() -> Promise<boolean>, setupRequest(action, body), changed() }
+// V2 write outcomes (bridge.mjs changeServoId). Never retried, never sent through V1.
+const V2_NOT_APPLIED = 'V2_ID_NOT_APPLIED', V2_UNKNOWN = 'V2_ID_OUTCOME_UNKNOWN';
+const AGAIN = 'Press Get Status again before another ID change.';
+
+// ctx: { state, readBoard(), confirmIsolation() -> Promise<boolean>, setupRequest(action, body), changed(),
+//        writeId(currentId, newId) -> Promise<{ result, source: 'v1'|'v2' }> (optional; default: V1 set-id) }
 export function createServoSetup(ctx) {
   const { state, readBoard, confirmIsolation, setupRequest, changed = () => {} } = ctx;
+  const writeId = ctx.writeId || (async (oldId, newId) => ({ result: await setupRequest('set-id', { oldId, newId, confirmSingleServo: true }), source: 'v1' }));
   if (!state.servoSetup) state.servoSetup = freshSetup();
   const setup = () => state.servoSetup;
 
@@ -93,13 +106,22 @@ export function createServoSetup(ctx) {
     Object.assign(s, { phase: 'writing', error: '', result: null, newId });
     changed();
     try {
-      const result = await setupRequest('set-id', { oldId: currentId, newId, confirmSingleServo: true });
+      const { result, source } = await writeId(currentId, newId);
       // Verified by a fresh read on the Pi: the same isolated servo now has the new ID.
       s.result = { kind: 'verified', text: `Verified: the servo now reports ID ${result.observed_id}. Other settings were preserved.` };
-      Object.assign(s, { phase: 'ready', currentId: result.observed_id, newId: null, diag: { ...s.diag, id: result.observed_id } });
+      if (source === 'v2') lock('', AGAIN);
+      else Object.assign(s, { phase: 'ready', currentId: result.observed_id, newId: null, diag: { ...s.diag, id: result.observed_id } });
+      setup().result = s.result;
     } catch (failure) {
       const reason = failure.details?.reason || failure.message || 'The request failed.';
-      if (nothingSent(failure)) {
+      if (failure?.code === V2_NOT_APPLIED) {
+        // Certain: API V2 (or the Pi behind it) refused before writing.
+        s.result = { kind: 'refused', text: `Not changed: ${reason}` };
+        lock('', AGAIN);
+      } else if (failure?.code === V2_UNKNOWN) {
+        s.result = { kind: 'uncertain', text: `Outcome uncertain: ${reason}. The ID may already have changed. It was not sent again.` };
+        lock('', 'Press Get Status to read the actual ID before trying again.');
+      } else if (nothingSent(failure)) {
         // Certain: the gateway or Pi refused before writing. The setup stays as it was.
         s.phase = 'ready'; s.error = reason; s.result = { kind: 'blocked', text: `Not sent: ${reason}` };
       } else if (failure.code === 'ROBOT_REJECTED') {

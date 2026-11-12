@@ -131,6 +131,69 @@ test('V2 servo status validation refuses unsafe IDs and wrong methods before the
   assert.equal(robotCalls, 0);
 });
 
+test('V2 servo ID change is admitted once and preserves the existing USB single-servo interlocks', async t => {
+  const calls = [];
+  const { base } = await start(t, true, {
+    callRobot: async (_ip, method, params) => {
+      calls.push([method, params]);
+      if (method === 'GetBoardCommunication') return [true, {
+        active: { channel: 'usb', transport: 'usb_hid', port: '/dev/hiwonder-bus' },
+        configured: { channel: 'usb' }, restart_required: false
+      }, method];
+      if (method === 'SetBusServoID') return [true, { verified: true, observed_id: params[1] }, method];
+      return [true, {}, method];
+    }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/servos/id-changes`;
+  const headers = { ...auth, 'Content-Type': 'application/json', 'Idempotency-Key': 'servo-id-change-key-0001' };
+  const body = JSON.stringify({ current_id: 17, new_id: 18, isolated_single_servo_confirmed: true });
+  const first = await fetch(url, { method: 'POST', headers, body });
+  const replay = await fetch(url, { method: 'POST', headers, body });
+  assert.equal(first.status, 202);
+  assert.equal(replay.status, 202);
+  assert.equal(replay.headers.get('idempotency-replayed'), 'true');
+  assert.equal((await first.clone().json()).data.id, (await replay.json()).data.id);
+  const command = await waitForCommand(base + first.headers.get('location'), auth);
+  assert.equal(command.state, 'succeeded');
+  assert.equal(command.outcome, 'executed');
+  assert.deepEqual(calls, [
+    ['GetBoardCommunication', []],
+    ['SetBusServoID', [17, 18, true]]
+  ]);
+});
+
+test('V2 servo ID change rejects unsafe input before a command or robot request', async t => {
+  let calls = 0;
+  const { base } = await start(t, true, { callRobot: async () => { calls++; return [true, {}, 'unexpected']; } });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/servos/id-changes`;
+  const headers = { ...auth, 'Content-Type': 'application/json' };
+  const invalid = [
+    {},
+    { current_id: 17, new_id: 18 },
+    { current_id: 17, new_id: 18, isolated_single_servo_confirmed: false },
+    { current_id: 17, new_id: 17, isolated_single_servo_confirmed: true },
+    { current_id: -1, new_id: 18, isolated_single_servo_confirmed: true },
+    { current_id: 17, new_id: 254, isolated_single_servo_confirmed: true },
+    { current_id: 17, new_id: 18, isolated_single_servo_confirmed: true, extra: true }
+  ];
+  for (const value of invalid) {
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(value) });
+    assert.equal(response.status, 400, JSON.stringify(value));
+    assert.equal((await response.json()).outcome, 'not_executed');
+  }
+  const badKey = await fetch(url, {
+    method: 'POST', headers: { ...headers, 'Idempotency-Key': 'short' },
+    body: JSON.stringify({ current_id: 17, new_id: 18, isolated_single_servo_confirmed: true })
+  });
+  assert.equal(badKey.status, 400);
+  const wrongMethod = await fetch(url, { headers: auth });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get('allow'), 'POST');
+  assert.equal(calls, 0);
+});
+
 test('V2 board channel reads and conditionally saves through the existing Pi RPC', async t => {
   const calls = [];
   let configured = 'usb';
