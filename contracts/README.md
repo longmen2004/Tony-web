@@ -62,6 +62,7 @@ Nothing here changes robot runtime behavior.
   HttpOnly session cookie and CSRF for the V2 HTTP API (WebSocket unchanged)
 
 - `phase4-closure.md` — completed migrations, live verification and deferred dependencies
+- `phase5-pi-foundations.md` — authoritative Pi mode lifecycle and later ownership prerequisites
 
 ## Validation status
 

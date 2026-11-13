@@ -41,6 +41,12 @@ module.exports = {
     category: "modes",
     parameters: [],
     resultFormat: "vendor-array",
-    notes: "Placeholder in the current robot API: always reports mode 0."
+    notes: "Compatibility read of the currently loaded mode ID."
+  },
+  GetModeSession: {
+    category: "modes",
+    parameters: [],
+    resultFormat: "vendor-array",
+    notes: "Authoritative Pi lifecycle: loaded_mode_id, running, phase, last_error, revision and updated_at."
   }
 };

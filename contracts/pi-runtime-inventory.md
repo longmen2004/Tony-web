@@ -54,8 +54,10 @@ Fall recovery is currently configured with `supported_modes=(1, 2, 3, 4)`.
 
 ## Confirmed runtime defects/debt
 
-1. `GetRunningFunc()` returns `(True, (0,))` unconditionally even though
-   `Running.RunningFunc` is authoritative in-process state.
+1. Resolved 2026-11-13: `GetRunningFunc()` now reports
+   `Running.RunningFunc`, and `GetModeSession()` reports the observed lifecycle
+   (`idle/loading/ready/starting/active/stopping/failed`). A supervised,
+   non-motion Mode 1 test passed `idle -> ready -> active -> ready -> idle`.
 2. Mode lifecycle calls are sent through `runbymainth`, which can return a
    timeout while the main-thread operation may still complete later.
 3. Safety/admission rules are distributed across `_pc_movement_idle`,
@@ -68,6 +70,10 @@ Fall recovery is currently configured with `supported_modes=(1, 2, 3, 4)`.
 6. Importing the current server creates hardware objects and may perform startup
    behavior, preventing safe host-side import tests without adapters.
 7. The JSON-RPC server listens on the LAN and V1 has no application authentication.
+
+The Mode Session installation backup is
+`/home/pi/TonyPi/backups/mode-session-20261113-105714`. The final live state was
+idle (`loaded_mode_id=null`, `running=false`) and `joystick.service` was active.
 
 ## V1 functional groups
 

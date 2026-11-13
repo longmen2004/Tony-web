@@ -31,7 +31,8 @@ the rollback path.
 
 ## Explicitly deferred
 
-- Authoritative mode sessions and mode events.
+- The V2 mode-session adapter and mode events. The Pi lifecycle prerequisite
+  (`GetModeSession`) was installed and live-tested after Phase 4 closed.
 - Motion leases/arbiter for Manual PC and Gamepad.
 - Action playback and pose-preview completion state.
 - Full IMU calibration job lifecycle.
