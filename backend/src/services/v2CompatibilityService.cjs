@@ -229,7 +229,53 @@ function createV2CompatibilityService({ repository, commandService, now = Date.n
       duration_ms: body.frames.reduce((sum, frame) => sum + frame.duration_ms, 0), result } };
   }
 
-  return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel, getCameraConfig, setCameraConfig, listActions, createUserAction };
+  const recoveryIdPattern = /^[0-9a-f]{32}$/;
+  const recoveryPhase = status => {
+    if (status?.enabled === false) return 'disabled';
+    return ({ pausing: 'fallen', preparing: 'preparing', retrying: 'preparing', standing_up: 'standing',
+      verifying: 'verifying', awaiting_approval: 'awaiting_approval', resuming: 'completed',
+      failed: 'failed', cancelled: 'failed', monitoring: 'monitoring' })[status?.phase] || 'monitoring';
+  };
+  function recoveryView(status) {
+    if (!status || typeof status !== 'object' || Array.isArray(status) || typeof status.enabled !== 'boolean') {
+      throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot returned an invalid recovery status', 502);
+    }
+    const recoveryId = typeof status.recovery_id === 'string' && recoveryIdPattern.test(status.recovery_id) ? status.recovery_id : null;
+    return { enabled: status.enabled, supported: Array.isArray(status.supported_modes) && status.supported_modes.length > 0,
+      phase: recoveryPhase(status), recovery_id: recoveryId, attempt: Number.isInteger(status.attempt) && status.attempt >= 0 ? status.attempt : 0,
+      max_attempts: Number.isInteger(status.max_attempts) ? status.max_attempts : null,
+      recovering: status.recovering === true, awaiting_approval: status.awaiting_approval === true,
+      controls_held: status.controls_held === true, requires_fresh_input: status.requires_fresh_input === true,
+      resume_requires_fresh_target: status.resume_requires_fresh_target === true,
+      supported_modes: Array.isArray(status.supported_modes) ? status.supported_modes.filter(id => Number.isInteger(id)) : [],
+      last_error: status.last_error == null ? null : String(status.last_error).slice(0, 300),
+      last_decision: status.last_decision && typeof status.last_decision === 'object' ? status.last_decision : null,
+      source_phase: typeof status.phase === 'string' ? status.phase : null };
+  }
+  async function getRecovery(robotId) {
+    repository.requireRobot(robotId);
+    return { data: recoveryView(await commandService.sendCommand(robotId, 'GetAutoStandUpStatus', [])) };
+  }
+  async function decideRecovery(robotId, recoveryId, decision) {
+    if (!recoveryIdPattern.test(recoveryId)) throw new AppError('INVALID_REQUEST', 'Invalid recovery ID');
+    if (!['approve', 'decline'].includes(decision)) throw new AppError('INVALID_REQUEST', 'decision must be approve or decline');
+    const method = decision === 'approve' ? 'ApproveRecovery' : 'DeclineRecovery';
+    try {
+      return recoveryView(await commandService.sendCommand(robotId, method, [recoveryId]));
+    } catch (error) {
+      // These methods only change approval state after the Pi has matched the
+      // recovery ID. An explicit Pi rejection (normally a stale/duplicate ID)
+      // therefore confirms that no decision was applied; it is not an uncertain
+      // motor write and must not invite a retry.
+      if (error?.code === 'ROBOT_REJECTED') {
+        throw new AppError('ROBOT_REJECTED', error.message, 422, { reason: error.details?.reason });
+      }
+      throw error;
+    }
+  }
+
+  return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel, getCameraConfig, setCameraConfig,
+    listActions, createUserAction, getRecovery, decideRecovery };
 }
 
 module.exports = { createV2CompatibilityService };

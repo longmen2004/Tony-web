@@ -226,6 +226,37 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
         json(200, { data: result.data }, { ETag: result.etag });
         return true;
       }
+      const recoveryMatch = /^\/api\/v2\/robots\/([^/]+)\/recovery$/.exec(url.pathname);
+      if (recoveryMatch) {
+        getOnly();
+        let robotId;
+        try { robotId = decodeURIComponent(recoveryMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        json(200, await compatibility.getRecovery(robotId));
+        return true;
+      }
+      const recoveryDecisionMatch = /^\/api\/v2\/robots\/([^/]+)\/recovery\/([0-9a-f]{32})\/decisions$/.exec(url.pathname);
+      if (recoveryDecisionMatch) {
+        if (request.method !== 'POST') {
+          response.setHeader('Allow', 'POST');
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        let robotId;
+        try { robotId = decodeURIComponent(recoveryDecisionMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        repository.requireRobot(robotId);
+        const body = await readJson(request, config.maxBodyBytes);
+        if (Object.keys(body).length !== 1 || !['approve', 'decline'].includes(body.decision)) {
+          throw new AppError('INVALID_REQUEST', 'Body must be {"decision":"approve"} or {"decision":"decline"}');
+        }
+        const path = `/api/v2/robots/${robotId}/recovery/${recoveryDecisionMatch[2]}/decisions`;
+        const admitted = commandStore.admit({ principal, idempotencyKey: undefined,
+          fingerprint: `POST\n${path}\n${JSON.stringify(body)}`, robotId, kind: 'recovery_decision',
+          work: () => compatibility.decideRecovery(robotId, recoveryDecisionMatch[2], body.decision) });
+        const commandId = admitted.command.data.id;
+        json(202, admitted.command, { Location: `/api/v2/robots/${encodeURIComponent(robotId)}/commands/${commandId}` });
+        return true;
+      }
       const actionsMatch = /^\/api\/v2\/robots\/([^/]+)\/actions$/.exec(url.pathname);
       if (actionsMatch) {
         let robotId;

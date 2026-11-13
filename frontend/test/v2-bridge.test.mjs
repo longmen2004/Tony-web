@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createV2Host, v2Host, V2_FLAG_DEFAULT } from '../public/v2/host.mjs';
-import { createV2Bridge, v1RobotFromV2 } from '../public/v2/bridge.mjs';
+import { createV2Bridge, v1RobotFromV2, v1RecoveryFromV2 } from '../public/v2/bridge.mjs';
 import { createGlobalStop, v2StopEligibility } from '../public/controls/global-stop.mjs';
 import { apiStatusView } from '../public/components/v2-status.mjs';
 
@@ -40,6 +40,51 @@ const defaultRoutes = () => ({
   'GET /api/v2/robots/R1/capabilities': () => json(200, { data: { api_version: '2.0-compat-v1', modes: [] } }),
   'POST /api/v2/robots/R1/stop': () => json(202, { data: command('accepted') }, { Location: `/api/v2/robots/R1/commands/${CMD}` }),
   [`GET /api/v2/robots/R1/commands/${CMD}`]: () => json(200, { data: command('succeeded', { outcome: 'executed' }) })
+});
+
+test('recovery V2 mapping preserves the detailed Pi phase and normalizes decisions', () => {
+  assert.deepEqual(v1RecoveryFromV2({ enabled: true, phase: 'standing', source_phase: 'standing_up', recovery_id: '0123456789abcdef0123456789abcdef',
+    attempt: 1, max_attempts: 3, recovering: true, awaiting_approval: false, controls_held: true,
+    requires_fresh_input: true, resume_requires_fresh_target: false, supported_modes: [1, 2], last_error: null,
+    last_decision: { recovery_id: '0123456789abcdef0123456789abcdef', decision: 'approve' } }), {
+    enabled: true, phase: 'standing_up', recovery_id: '0123456789abcdef0123456789abcdef', attempt: 1, max_attempts: 3,
+    recovering: true, awaiting_approval: false, controls_held: true, requires_fresh_input: true,
+    resume_requires_fresh_target: false, supported_modes: [1, 2], last_error: null,
+    last_decision: { recovery_id: '0123456789abcdef0123456789abcdef', decision: 'approved' }
+  });
+});
+
+test('recovery uses V2 reads and a single successful decision POST', async () => {
+  const id = '0123456789abcdef0123456789abcdef';
+  const status = { enabled: true, phase: 'awaiting_approval', source_phase: 'awaiting_approval', recovery_id: id,
+    attempt: 1, max_attempts: 3, recovering: false, awaiting_approval: true, controls_held: true,
+    requires_fresh_input: true, resume_requires_fresh_target: false, supported_modes: [1] };
+  const routes = { ...defaultRoutes(),
+    'GET /api/v2/robots/R1/recovery': () => json(200, { data: status }),
+    [`POST /api/v2/robots/R1/recovery/${id}/decisions`]: () => json(202, { data: command('succeeded', { kind: 'recovery_decision', outcome: 'executed', result: { ...status, phase: 'resuming', source_phase: 'resuming', awaiting_approval: false, controls_held: false, last_decision: { recovery_id: id, decision: 'approve' } } }) }, { Location: `/api/v2/robots/R1/commands/${CMD}` })
+  };
+  const t = setup({ routes });
+  let v1Reads = 0, v1Writes = 0;
+  assert.equal((await t.bridge.readRecovery({ robotId: 'R1', v1Read: async () => { v1Reads++; } })).phase, 'awaiting_approval');
+  const decided = await t.bridge.decideRecovery({ robotId: 'R1', recoveryId: id, decision: 'approve', v1Decide: async () => { v1Writes++; } });
+  assert.equal(decided.last_decision.decision, 'approved');
+  assert.equal(t.net.count('POST', `/api/v2/robots/R1/recovery/${id}/decisions`), 1);
+  assert.equal(v1Reads, 0); assert.equal(v1Writes, 0);
+});
+
+test('recovery read may fall back, but an uncertain decision never sends V1', async () => {
+  const id = '0123456789abcdef0123456789abcdef';
+  const routes = { ...defaultRoutes(),
+    'GET /api/v2/robots/R1/recovery': () => { throw new Error('offline'); },
+    [`POST /api/v2/robots/R1/recovery/${id}/decisions`]: () => { throw new Error('lost'); }
+  };
+  const t = setup({ routes });
+  let reads = 0, writes = 0;
+  const fallback = await t.bridge.readRecovery({ robotId: 'R1', v1Read: async () => { reads++; return { enabled: true, phase: 'monitoring' }; } });
+  assert.equal(fallback.phase, 'monitoring'); assert.equal(reads, 1);
+  await assert.rejects(() => t.bridge.decideRecovery({ robotId: 'R1', recoveryId: id, decision: 'approve', v1Decide: async () => { writes++; } }), /could not be reached|not confirm|failed/i);
+  assert.equal(t.net.count('POST', `/api/v2/robots/R1/recovery/${id}/decisions`), 1);
+  assert.equal(writes, 0);
 });
 
 function manualTimers() {
@@ -453,7 +498,7 @@ test('the bridge only ever sends the allowed V2 reads and POST /stop', async () 
   const allowed = [/^GET \/api\/v2\/robots$/, /^GET \/api\/v2\/robots\/R1\/(state|capabilities)$/, /^GET \/api\/v2\/robots\/R1\/commands\/[0-9a-f-]{36}$/, /^POST \/api\/v2\/robots\/R1\/stop$/];
   for (const call of t.net.calls) assert.ok(allowed.some(re => re.test(`${call.method} ${call.path}`)), `unexpected ${call.method} ${call.path}`);
   for (const call of t.net.calls.filter(c => c.method === 'POST')) assert.deepEqual(JSON.parse(call.init.body), { finish_behavior: 'hold' }, 'never stand_slow');
-  assert.deepEqual(Object.keys(t.bridge).sort(), ['changeServoId', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'status', 'stop']);
+  assert.deepEqual(Object.keys(t.bridge).sort(), ['changeServoId', 'decideRecovery', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readRecovery', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'status', 'stop']);
 });
 
 test('the new V2 modules never use storage, cookies, console, globals or a WebSocket', () => {
@@ -475,7 +520,7 @@ test('only app.js and the bridge use V2; every other control, page and component
   assert.deepEqual(users.sort(), ['app.js']);
   const app = readFileSync(new URL('app.js', root), 'utf8');
   const uses = [...new Set([...app.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]))].sort();
-  assert.deepEqual(uses, ['changeServoId', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'status'], 'Stop reaches V2 only through controls/global-stop.mjs');
+  assert.deepEqual(uses, ['changeServoId', 'decideRecovery', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readRecovery', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'status'], 'Stop reaches V2 only through controls/global-stop.mjs');
   assert.equal([...app.matchAll(/\bv2\.readServoStatus\(/g)].length, 1, 'only Status -> Positions reads servos through V2');
   assert.ok(!app.includes('/api/v2'), 'app.js builds no V2 URL itself');
   assert.ok(!/localStorage[^\n]*(v2|credential|token)/i.test(app) && !/sessionStorage|document\.cookie/.test(app), 'nothing V2 is stored');

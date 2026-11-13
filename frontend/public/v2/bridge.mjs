@@ -271,6 +271,30 @@ const cameraError = (code, reason, outcomeUnknown = false) => Object.assign(new 
 // play, preview, release/hold/capture and both stops stay V1.
 const actionError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
 
+// Recovery V2 keeps the existing monitor's Pi/V1 shape. source_phase carries
+// the detailed Pi phase; the standardized phase is only a fallback.
+export function v1RecoveryFromV2(data) {
+  if (!data || typeof data !== 'object' || typeof data.enabled !== 'boolean') return null;
+  const phases = new Set(['pausing', 'preparing', 'standing_up', 'verifying', 'retrying', 'awaiting_approval', 'failed', 'cancelled', 'resuming', 'monitoring']);
+  const standard = { fallen: 'pausing', standing: 'standing_up', completed: 'resuming', disabled: 'monitoring' };
+  const phase = phases.has(data.source_phase) ? data.source_phase : (phases.has(data.phase) ? data.phase : standard[data.phase] || 'monitoring');
+  let lastDecision = data.last_decision && typeof data.last_decision === 'object' ? { ...data.last_decision } : null;
+  if (lastDecision?.decision === 'approve') lastDecision.decision = 'approved';
+  if (lastDecision?.decision === 'decline') lastDecision.decision = 'declined';
+  return {
+    enabled: data.enabled, phase,
+    recovery_id: typeof data.recovery_id === 'string' ? data.recovery_id : null,
+    attempt: Number.isInteger(data.attempt) ? data.attempt : 0,
+    max_attempts: Number.isInteger(data.max_attempts) ? data.max_attempts : null,
+    recovering: data.recovering === true, awaiting_approval: data.awaiting_approval === true,
+    controls_held: data.controls_held === true, requires_fresh_input: data.requires_fresh_input === true,
+    resume_requires_fresh_target: data.resume_requires_fresh_target === true,
+    supported_modes: Array.isArray(data.supported_modes) ? data.supported_modes.filter(Number.isInteger) : [],
+    last_error: data.last_error == null ? null : safeText(String(data.last_error), 300), last_decision: lastDecision
+  };
+}
+const recoveryError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
+
 export function createV2Bridge({
   host,
   v1ListRobots,
@@ -761,6 +785,54 @@ export function createV2Bridge({
     return { action, source: 'v2' };
   }
 
+  async function readRecovery({ robotId, v1Read } = {}) {
+    if (typeof v1Read !== 'function') throw new TypeError('v1Read must be a function');
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return v1Read();
+    try {
+      const status = v1RecoveryFromV2(await client.getRecovery(robotId));
+      if (!status) throw new Error('Unreadable recovery status');
+      return status;
+    } catch (error) {
+      if (noteAuthFailure(error)) emit();
+      return v1Read();
+    }
+  }
+
+  // One decision only. V1 is allowed solely when V2 could not build the POST.
+  // After admission, command polling and later recovery reads reconcile it.
+  async function decideRecovery({ robotId, recoveryId, decision, v1Decide } = {}) {
+    if (typeof v1Decide !== 'function') throw new TypeError('v1Decide must be a function');
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return v1Decide();
+    let admitted;
+    try { admitted = await client.decideRecovery(robotId, recoveryId, decision); }
+    catch (error) {
+      if (error?.status === 0 && error?.code === 'credential_unavailable') return v1Decide();
+      if (noteAuthFailure(error)) emit();
+      const unknown = error?.outcome === 'unknown' || error?.outcome === 'partial' || error?.status === 0 || error?.status >= 500;
+      throw recoveryError(unknown ? 'V2_RECOVERY_OUTCOME_UNKNOWN' : 'V2_RECOVERY_REFUSED', safeText(error?.message) || 'Recovery decision failed.', unknown);
+    }
+    let current = admitted.command;
+    const deadline = now() + commandPollBudgetMs;
+    while (!TERMINAL.includes(current?.state) && now() < deadline) {
+      await new Promise(resolve => setTimer(resolve, commandPollMs));
+      try { current = await client.getCommand(robotId, admitted.commandId); }
+      catch (error) {
+        if (noteAuthFailure(error)) emit();
+        throw recoveryError('V2_RECOVERY_OUTCOME_UNKNOWN', 'The recovery decision was sent but its result could not be confirmed. It was not sent again.', true);
+      }
+    }
+    if (!TERMINAL.includes(current?.state)) throw recoveryError('V2_RECOVERY_OUTCOME_UNKNOWN', 'The recovery decision was sent but is still unconfirmed. It was not sent again.', true);
+    if (current.state !== 'succeeded' || current.outcome !== 'executed') {
+      const unknown = current.state === 'outcome_unknown' || current.outcome === 'unknown';
+      throw recoveryError(unknown ? 'V2_RECOVERY_OUTCOME_UNKNOWN' : 'ROBOT_REJECTED', safeText(current.problem?.title) || 'The robot did not accept the recovery decision.', unknown);
+    }
+    const status = v1RecoveryFromV2(current.result);
+    if (!status) throw recoveryError('V2_RECOVERY_OUTCOME_UNKNOWN', 'The recovery decision completed but its status was unreadable. It was not sent again.', true);
+    return status;
+  }
+
   function teardownSelection() {
     if (!selected) return;
     selected.unsubscribe();
@@ -945,6 +1017,8 @@ export function createV2Bridge({
     saveCameraConfig,
     listUserActions,
     saveUserAction,
+    readRecovery,
+    decideRecovery,
     changeServoId,
     stop,
     dispose() {

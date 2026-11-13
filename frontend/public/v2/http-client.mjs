@@ -69,6 +69,7 @@ export const ACTION_MAX_FRAMES = 64;
 export const ACTION_LIBRARY = 'UserActions';
 // The gateway forwards one SaveUserAction to the Pi (file write on the Pi).
 export const ACTION_SAVE_TIMEOUT_MS = 30000;
+export const RECOVERY_ID_PATTERN = /^[0-9a-f]{32}$/;
 // An entity tag as sent in ETag / If-Match: quoted visible ASCII (no `"` inside).
 const ETAG_PATTERN = /^(W\/)?"[\x21\x23-\x7e]{1,254}"$/;
 
@@ -370,6 +371,23 @@ export function createV2Client({
         throw new V2Problem({ code: 'invalid_request', title: 'Invalid command ID.', outcome: 'not_executed' });
       }
       return objectData(await request('GET', `${robotPath(robotId)}/commands/${commandId}`, { signal }));
+    },
+    async getRecovery(robotId, { signal } = {}) {
+      return objectData(await request('GET', robotPath(robotId) + '/recovery', { signal }));
+    },
+    async decideRecovery(robotId, recoveryId, decision, { signal } = {}) {
+      if (typeof recoveryId !== 'string' || !RECOVERY_ID_PATTERN.test(recoveryId) || !['approve', 'decline'].includes(decision)) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'A valid recovery ID and decision are required.', outcome: 'not_executed' });
+      }
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('POST', `${robotPath(robotId)}/recovery/${recoveryId}/decisions`, {
+        body: { decision }, signal, mutation: true, csrf
+      });
+      const command = result.data;
+      if (result.status !== 202 || !command || typeof command.id !== 'string' || !COMMAND_ID_PATTERN.test(command.id)) {
+        throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway did not return a recovery command ID.', outcome: 'unknown' });
+      }
+      return { command, commandId: command.id };
     },
     // Read-only servo position read (Phase 4 step 2, Status -> Positions).
     // It is a POST, so session mode sends the CSRF token (fetched first if

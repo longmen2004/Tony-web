@@ -18,8 +18,14 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Gamepad | control start/stop plus program status | `/motion/leases` owner `gamepad`; program capability |
 | Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | `GET/PUT/DELETE /mode-session`; authoritative mode events |
 | Mode targets | `SetPoint`, `SetThreshold`, LAB/RGB methods | **Deferred:** mode-specific target/settings resources are not in V0.1 |
-| Recovery | auto-stand/recovery status and decisions | `/recovery`, `/recovery/{id}/decisions`, recovery events |
+| Recovery | auto-stand/recovery status and decisions | `GET /recovery` and `POST /recovery/{id}/decisions` are behind the V2 flag; AUTO stand-up setting writes stay V1; recovery events are deferred |
 | Restart/reboot | gateway control/SSH | **Deferred:** resources are not in V0.1; advertise separate capability flags only |
+
+## Phase 4 recovery status and decisions
+
+- Recovery polling uses `GET /recovery` in V2 mode and maps `source_phase` back to the existing detailed Pi phases used by the UI. A failed read may fall back once to the read-only V1 status call.
+- Continue / Stay stopped sends one `POST /recovery/{id}/decisions` and reconciles its command result. Once that POST may have left the browser, it is never repeated and no V1 decision is sent; later status polling and `last_decision` remain authoritative.
+- `SetAutoStandUp` remains V1 because the V0.1 contract has no recovery-setting PUT. Recovery events are not used yet.
 
 ## Phase 2 status
 

@@ -225,8 +225,17 @@ const modeController = createModeController({
 });
 // Fall recovery (Modes 1, 2, 3 and 4, as reported by the robot): pauses inputs while the robot
 // recovers and asks "Continue?" only when the robot and gateway support approval.
+const recoveryCommand = (method, params = []) => {
+  if (state.demo) return command(method, params);
+  if (method === 'GetAutoStandUpStatus') return v2.readRecovery({ robotId: state.robot?.id, v1Read: () => command(method, params) });
+  if (method === 'ApproveRecovery' || method === 'DeclineRecovery') {
+    return v2.decideRecovery({ robotId: state.robot?.id, recoveryId: params[0],
+      decision: method === 'ApproveRecovery' ? 'approve' : 'decline', v1Decide: () => command(method, params) });
+  }
+  return command(method, params);
+};
 const recoveryMonitor = createRecoveryMonitor({
-  state, command, render, toast,
+  state, command: recoveryCommand, render, toast,
   releaseInputs: () => { releaseMovement(); },        // clears held keys/pointer, stops renewals
   approved: mode => { if (mode === 2) ballSelection.invalidate(); if (mode === 4) lineSelection.recoveryContinued(); },
   // "Stay stopped" confirmed: the robot marked Control stopped, so the page does the same.
@@ -349,7 +358,7 @@ async function recoveryTick() {
   if (recoveryPolling || !recoveryOwned(state)) return;
   recoveryPolling = true; const epoch = state.epoch;
   try {
-    const status = await command('GetAutoStandUpStatus');
+    const status = await recoveryCommand('GetAutoStandUpStatus');
     if (epoch !== state.epoch) return;                  // robot or workspace changed meanwhile
     state.recovery = status;
     if (recoveryMonitor.apply(status)) render(); else updateSensorDom();
@@ -527,7 +536,9 @@ async function telemetry({ rerender = false } = {}) {
   try {
     // On the Status page the bus is read by the Status poller instead (one reader at a time).
     const skip = m => m === 'GetBusServosPulse' && state.page === 'status';
-    const results = await Promise.allSettled(methods.map(m => skip(m) ? Promise.resolve(null) : hasCommand(state.catalog, m, state.hardware) ? command(m, m === 'GetBusServosPulse' ? ['angularReadback'] : []) : Promise.reject(new Error('Unsupported'))));
+    const results = await Promise.allSettled(methods.map(m => skip(m) ? Promise.resolve(null) : hasCommand(state.catalog, m, state.hardware)
+      ? (m === 'GetAutoStandUpStatus' ? recoveryCommand(m) : command(m, m === 'GetBusServosPulse' ? ['angularReadback'] : []))
+      : Promise.reject(new Error('Unsupported'))));
     if (epoch !== state.epoch) return;
     const hadPositions = state.positions.length > 0, hadImu = !!state.imu;
     if (skip('GetBusServosPulse')) { /* keep the last overview positions */ }

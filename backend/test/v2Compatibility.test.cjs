@@ -453,6 +453,109 @@ async function waitForCommand(url, headers) {
   assert.fail('command did not reach a terminal state');
 }
 
+test('V2 recovery maps the Pi recovery state without losing UI reconciliation details', async t => {
+  const calls = [];
+  const recoveryId = '0123456789abcdef0123456789abcdef';
+  const { base } = await start(t, true, {
+    callRobot: async (_ip, method, params) => {
+      calls.push([method, params]);
+      return [true, {
+        enabled: true, phase: 'standing_up', recovery_id: recoveryId,
+        attempt: 2, max_attempts: 3, recovering: true, awaiting_approval: false,
+        controls_held: true, requires_fresh_input: true,
+        resume_requires_fresh_target: true, supported_modes: [1, 2, 3, 4],
+        last_error: null, last_decision: null
+      }, method];
+    }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const response = await fetch(base + `/api/v2/robots/${robot.id}/recovery`, { headers: auth });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).data, {
+    enabled: true, supported: true, phase: 'standing', recovery_id: recoveryId,
+    attempt: 2, max_attempts: 3, recovering: true, awaiting_approval: false,
+    controls_held: true, requires_fresh_input: true,
+    resume_requires_fresh_target: true, supported_modes: [1, 2, 3, 4],
+    last_error: null, last_decision: null, source_phase: 'standing_up'
+  });
+  assert.deepEqual(calls, [['GetAutoStandUpStatus', []]]);
+});
+
+test('V2 recovery decisions execute exactly once and remain reconcilable as commands', async t => {
+  const calls = [];
+  const ids = ['0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210'];
+  const { base } = await start(t, true, {
+    callRobot: async (_ip, method, params) => {
+      calls.push([method, params]);
+      return [true, {
+        enabled: true, phase: method === 'ApproveRecovery' ? 'resuming' : 'cancelled',
+        recovery_id: params[0], attempt: 1, max_attempts: 3,
+        recovering: false, awaiting_approval: false, controls_held: false,
+        requires_fresh_input: true, resume_requires_fresh_target: false,
+        supported_modes: [1, 2, 3, 4],
+        last_decision: { recovery_id: params[0], decision: method === 'ApproveRecovery' ? 'approve' : 'decline' }
+      }, method];
+    }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  for (const [index, decision] of ['approve', 'decline'].entries()) {
+    const response = await fetch(base + `/api/v2/robots/${robot.id}/recovery/${ids[index]}/decisions`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision })
+    });
+    assert.equal(response.status, 202);
+    const command = await waitForCommand(base + response.headers.get('location'), auth);
+    assert.equal(command.state, 'succeeded');
+    assert.equal(command.outcome, 'executed');
+    assert.equal(command.result.last_decision.decision, decision);
+  }
+  assert.deepEqual(calls, [
+    ['ApproveRecovery', [ids[0]]],
+    ['DeclineRecovery', [ids[1]]]
+  ]);
+});
+
+test('V2 recovery rejects malformed decisions and methods before reaching the Pi', async t => {
+  let calls = 0;
+  const recoveryId = '0123456789abcdef0123456789abcdef';
+  const { base } = await start(t, true, {
+    callRobot: async () => { calls++; return [true, {}, 'unexpected']; }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/recovery/${recoveryId}/decisions`;
+  const headers = { ...auth, 'Content-Type': 'application/json' };
+  for (const body of [{}, { decision: 'continue' }, { decision: 'approve', extra: true }]) {
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).outcome, 'not_executed');
+  }
+  const wrongMethod = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({ decision: 'approve' }) });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get('allow'), 'POST');
+  assert.equal(calls, 0);
+});
+
+test('V2 stale recovery refusal becomes a terminal failed command and is not retried', async t => {
+  let calls = 0;
+  const recoveryId = '0123456789abcdef0123456789abcdef';
+  const { base } = await start(t, true, {
+    callRobot: async () => {
+      calls++;
+      return [false, { error: 'Recovery request is no longer current' }, 'ApproveRecovery'];
+    }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const response = await fetch(base + `/api/v2/robots/${robot.id}/recovery/${recoveryId}/decisions`, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision: 'approve' })
+  });
+  assert.equal(response.status, 202);
+  const command = await waitForCommand(base + response.headers.get('location'), auth);
+  assert.equal(command.state, 'rejected');
+  assert.equal(command.outcome, 'rejected');
+  assert.equal(calls, 1);
+});
+
 test('V2 Stop admits without a key, records a command, and can be reconciled', async t => {
   const stops = [];
   const controlService = { async handle(id, body) { stops.push([id, body]); return { stopped: true }; } };
