@@ -216,6 +216,11 @@ const modeController = createModeController({
   releaseBody: () => { heldCode = null; return heldMovement.stop(); },
   stopHead: () => { heldHeadKey = null; return headControl.stop(); }, stopHeartbeat, startHeartbeat,
   invalidateRecovery: () => recoveryMonitor.invalidate(),
+  // Phase 5 step 3: Start and the stop before a mode switch may use API V2
+  // (PUT / DELETE /mode-session). The bridge `v2` is created below; these run on
+  // user actions, after it exists. The controller itself keeps demo on V1.
+  startSession: ({ mode, method, v1Start }) => v2.startModeSession({ robotId: state.robot?.id, mode, method, v1Start }),
+  stopSession: ({ v1Stop }) => v2.stopModeSession({ robotId: state.robot?.id, v1Stop }),
   restarted: () => {
     if (state.demo) state.demoClient.restartProgram();
     state.board = { ...state.board, data: null, source: null, etag: null, robotId: null, epoch: null, error: 'The robot program is restarting. Press Refresh when it is ready.' };
@@ -591,7 +596,8 @@ state.apiSession = apiSession.view();
 // Robot list (registry), the selected robot's presence (selector/Overview), the
 // Status → Positions servo read, Settings → Board connection, the Status → Set ID
 // write, Settings → Camera config (not the preview or live status), the Pose Designer
-// saved actions list and Save / Save as, and the global Stop may use API V2; nothing
+// saved actions list and Save / Save as, Control mode Start and the stop before a
+// mode switch, and the global Stop may use API V2; nothing
 // else does (the Set ID Get Status/diagnostic, servo count, camera preview, Pose
 // Designer open/rename/delete/play/preview/torque/stops and every other write stay V1).
 const v2 = createV2Bridge({

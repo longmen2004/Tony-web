@@ -4,8 +4,9 @@
 // the global Stop, the read-only Status -> Positions servo read, the
 // Settings -> Board connection GET/PUT with ETag/If-Match, the Status ->
 // Set ID write POST /servos/id-changes, the Settings -> Camera config
-// GET/PUT with ETag/If-Match and the Pose Designer actions list/save
-// GET/POST /actions), and only
+// GET/PUT with ETag/If-Match, the Pose Designer actions list/save
+// GET/POST /actions and the Control mode session GET/PUT/DELETE
+// /mode-session), and only
 // when the host enables V2 (host.mjs). All other
 // V1 calls (ui-core.mjs requestApi) are unchanged.
 //
@@ -25,8 +26,9 @@
 //   browser (`credentials: 'include'`) to the one configured origin only.
 // - `referrerPolicy: 'same-origin'`, because 'no-referrer' makes browsers send
 //   `Origin: null` on a POST and the gateway requires the exact Origin.
-// - Every POST/PUT (Stop, the read-only servo status read, the board channel
-//   save, the servo ID change, the camera config save, the user action save) carries X-CSRF-Token. The token comes from GET /auth/session,
+// - Every POST/PUT/DELETE (Stop, the read-only servo status read, the board channel
+//   save, the servo ID change, the camera config save, the user action save,
+//   the mode session start/stop) carries X-CSRF-Token. The token comes from GET /auth/session,
 //   is kept only in this closure and is forgotten after any 401/403. If it
 //   cannot be obtained, Stop fails with `credential_unavailable` *before* the
 //   POST is built (status 0), so the caller may still send its V1 Stop.
@@ -70,6 +72,24 @@ export const ACTION_LIBRARY = 'UserActions';
 // The gateway forwards one SaveUserAction to the Pi (file write on the Pi).
 export const ACTION_SAVE_TIMEOUT_MS = 30000;
 export const RECOVERY_ID_PATTERN = /^[0-9a-f]{32}$/;
+// Control -> Mode Session (Phase 5 step 3). Mode 1 is driven by a person
+// (manual_pc or gamepad); modes 2-18 run by themselves (automatic).
+export const MODE_SESSION_PHASES = Object.freeze(['idle', 'loading', 'ready', 'starting', 'active', 'stopping', 'failed']);
+export const MODE_INPUT_METHODS = Object.freeze(['automatic', 'manual_pc', 'gamepad']);
+export const validModeTarget = (modeId, inputMethod) => Number.isInteger(modeId) && modeId >= 1 && modeId <= 18
+  && (modeId === 1 ? ['manual_pc', 'gamepad'].includes(inputMethod) : inputMethod === 'automatic');
+// { loaded_mode_id, running, phase, last_error } -> frozen copy, or null when
+// the shape is wrong. Used for GET /mode-session and for command results.
+export function modeSessionFrom(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const mode = value.loaded_mode_id;
+  if (!(mode === null || (Number.isInteger(mode) && mode >= 1 && mode <= 18))
+    || typeof value.running !== 'boolean' || !MODE_SESSION_PHASES.includes(value.phase)) return null;
+  return Object.freeze({
+    loaded_mode_id: mode, running: value.running, phase: value.phase,
+    last_error: typeof value.last_error === 'string' ? value.last_error.slice(0, 300) : null
+  });
+}
 // An entity tag as sent in ETag / If-Match: quoted visible ASCII (no `"` inside).
 const ETAG_PATTERN = /^(W\/)?"[\x21\x23-\x7e]{1,254}"$/;
 
@@ -291,6 +311,21 @@ export function createV2Client({
     }
     servos.sort((a, b) => a[0] - b[0]);
     return { duration_ms: frame.duration_ms, servos: Object.fromEntries(servos.map(([id, pulse]) => [String(id), pulse])) };
+  }
+
+  // A 202 command envelope -> { command, commandId, location, replayed }. Only a
+  // 202 with a command ID (and, when present, the exact Location of that
+  // command) is accepted; anything else means we cannot follow the command, so
+  // it is outcome `unknown`.
+  function acceptedCommand(result, robotId, what) {
+    const command = result.data;
+    const expected = command && typeof command.id === 'string' && COMMAND_ID_PATTERN.test(command.id)
+      ? `${V2_BASE_PATH}${robotPath(robotId)}/commands/${command.id}` : null;
+    const location = result.headers.get('location');
+    if (result.status !== 202 || !expected || (location !== null && location !== expected)) {
+      throw new V2Problem({ status: result.status, code: 'invalid_response', title: `The gateway did not return a readable ${what} command.`, outcome: 'unknown' });
+    }
+    return { command, commandId: command.id, location: expected, replayed: result.headers.get('idempotency-replayed') === 'true' };
   }
 
   function objectData(result) {
@@ -546,6 +581,39 @@ export function createV2Client({
       const location = result.headers.get('location');
       if (location !== null && location !== expected) throw unreadable();
       return { command, commandId: command.id, location: expected, replayed: result.headers.get('idempotency-replayed') === 'true' };
+    },
+    // Control -> Mode Session (Phase 5 step 3). Safe read of the Pi's own
+    // loaded/running/phase state. Returns the frozen modeSessionFrom() copy.
+    async getModeSession(robotId, { signal } = {}) {
+      const result = await request('GET', robotPath(robotId) + '/mode-session', { signal });
+      const session = modeSessionFrom(result.data);
+      if (!session) throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable mode session.', outcome: 'not_executed' });
+      return session;
+    },
+    // Start: ONE PUT /mode-session with { mode_id, input_method } and the
+    // caller's Idempotency-Key. Admits the command; does not wait for it.
+    // Anything refused before the PUT is built (bad mode/method, bad key, no CSRF
+    // token / credential) has status 0. A lost reply, timeout, 5xx or unreadable
+    // 202 is outcome `unknown`. Never retried here.
+    async startModeSession(robotId, { modeId, inputMethod, idempotencyKey, signal } = {}) {
+      const path = robotPath(robotId) + '/mode-session';
+      if (!validModeTarget(modeId, inputMethod)) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'Mode 1 needs manual_pc or gamepad; modes 2-18 need automatic.', outcome: 'not_executed' });
+      }
+      if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 16 || idempotencyKey.length > 128 || !/^[\x21-\x7e]+$/.test(idempotencyKey)) {
+        throw new V2Problem({ status: 0, code: 'invalid_request', title: 'Idempotency-Key must contain 16 to 128 visible characters.', outcome: 'not_executed' });
+      }
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('PUT', path, { body: { mode_id: modeId, input_method: inputMethod }, idempotencyKey, signal, mutation: true, csrf });
+      return acceptedCommand(result, robotId, 'mode start');
+    },
+    // Stop: ONE DELETE /mode-session (the contract has no Idempotency-Key here).
+    // Same outcome rules as the start. Never retried here.
+    async stopModeSession(robotId, { signal } = {}) {
+      const path = robotPath(robotId) + '/mode-session';
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('DELETE', path, { signal, mutation: true, csrf });
+      return acceptedCommand(result, robotId, 'mode stop');
     },
     // Admits a Stop; does not wait for it to finish. The returned key is what a
     // caller must reuse if it decides to repeat the request after an unknown

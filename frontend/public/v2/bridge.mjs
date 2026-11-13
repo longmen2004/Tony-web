@@ -21,6 +21,11 @@
 // and Save / Save as (Phase 4 step 6: GET with one V1 fallback; one POST, never
 // followed by a V1 save or a retry once it may have left the browser). Open,
 // rename, delete, play, preview, torque and stops stay V1.
+// startModeSession(...)/stopModeSession(...), Control mode Start and the stop
+// before a mode switch (Phase 5 step 3: one PUT/DELETE /mode-session reconciled
+// by GET /commands/{id}; never followed by a V1 request or a retry once it may
+// have left the browser). Stop Task / Reset (stand_slow), Restart, Reboot, the
+// heartbeat and mode settings stay V1.
 // Everything else on the page stays on V1.
 //
 // Routing:
@@ -57,7 +62,7 @@
 //
 // The credential is requested from the host provider for each request by the
 // HTTP client and never passes through, or is kept by, this module.
-import { createV2Client, ROBOT_ID_PATTERN, OUTCOMES, ACTION_NAME_PATTERN } from './http-client.mjs';
+import { createV2Client, ROBOT_ID_PATTERN, OUTCOMES, ACTION_NAME_PATTERN, modeSessionFrom } from './http-client.mjs';
 import { browserEventStreamSupport, createPollingTransport, createSessionEventTransport, connectTransportToStore } from './event-transport.mjs';
 import { createRobotStore } from './robot-store.mjs';
 
@@ -271,6 +276,33 @@ const cameraError = (code, reason, outcomeUnknown = false) => Object.assign(new 
 // play, preview, release/hold/capture and both stops stay V1.
 const actionError = (code, reason, outcomeUnknown = false) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
 
+// ---------- Control -> Mode Session start/stop (Phase 5 step 3) ----------
+// The Control page keeps its own names: robotMode 1-18 and controlMethod
+// 'pc' | 'gamepad'. V2 wants { mode_id, input_method }:
+//   Mode 1 + 'pc'      -> manual_pc
+//   Mode 1 + 'gamepad' -> gamepad
+//   Modes 2-18         -> automatic (the method tab only matters for Mode 1)
+// Anything else -> null (nothing may be sent).
+export function modeSessionTarget(mode, method) {
+  if (!Number.isInteger(mode) || mode < 1 || mode > 18) return null;
+  if (mode !== 1) return { mode_id: mode, input_method: 'automatic' };
+  if (method === 'pc') return { mode_id: 1, input_method: 'manual_pc' };
+  if (method === 'gamepad') return { mode_id: 1, input_method: 'gamepad' };
+  return null;
+}
+// Command problem codes the gateway raises before it touches the robot for a
+// mode start/stop (busy, invalid body, no gamepad connected). Any other failure
+// - including a start that failed or was cancelled half-way, or a robot that
+// did not confirm the state - is treated as "outcome unknown".
+const MODE_SESSION_CERTAIN = new Set(['robot_busy', 'invalid_params', 'invalid_request', 'gamepad_disconnected']);
+export const MODE_SESSION_POLL_BUDGET_MS = 150000; // same as the V1 /control request timeout
+const modeError = (code, reason, outcomeUnknown) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
+// "<headline><why>. <advice>" - the poller adds the why (": ...", " in time").
+const MODE_START_UNKNOWN = mode => [`API V2 did not confirm that Mode ${mode} started`,
+  'It may be running: press Stop and check the robot before starting again. It was not sent again.'];
+const MODE_STOP_UNKNOWN = ['API V2 did not confirm that the previous mode stopped',
+  'It may still be running, so the selection was not changed. Press Stop and check the robot. It was not sent again.'];
+
 // Recovery V2 keeps the existing monitor's Pi/V1 shape. source_phase carries
 // the detailed Pi phase; the standardized phase is only a fallback.
 export function v1RecoveryFromV2(data) {
@@ -316,6 +348,7 @@ export function createV2Bridge({
   commandPollMs = 1000,
   commandPollBudgetMs = 150000,
   servoIdPollBudgetMs = SERVO_ID_POLL_BUDGET_MS,
+  modeSessionPollBudgetMs = MODE_SESSION_POLL_BUDGET_MS,
   onChange = () => {}
 } = {}) {
   if (!host || typeof host.get !== 'function') throw new TypeError('A V2 host is required');
@@ -567,33 +600,36 @@ export function createV2Bridge({
     return { data, source: 'v2', etag: board.etag };
   }
 
-  // Status -> Set ID: waits for the admitted ID change to become terminal by
-  // polling GET /commands/{id} (the Location of the 202). Reading is safe and
-  // may be repeated with backoff; the write itself never is. A refused session,
-  // a vanished command (404), a switch away from V2 or the time budget running
-  // out all end in "the ID may have changed".
-  async function awaitIdCommand(robotId, commandId, first) {
+  // Waits for an admitted command to become terminal by polling
+  // GET /commands/{id} (the Location of the 202). Reading is safe and may be
+  // repeated with backoff; the write itself never is. A refused session, a
+  // vanished command (404), a switch away from V2 or the time budget running
+  // out all end in unknown(suffix): "the outcome is not known".
+  // Used by Status -> Set ID and Control -> Mode Session.
+  async function awaitCommand(robotId, commandId, first, budgetMs, unknown) {
     let command = first;
-    const deadline = now() + servoIdPollBudgetMs;
+    const deadline = now() + budgetMs;
     let failures = 0;
     while (!(command && command.id === commandId && TERMINAL.includes(command.state))) {
       const delay = failures ? Math.min(10000, commandPollMs * 2 ** Math.min(failures, 4)) : commandPollMs;
       await new Promise(resolve => setTimer(resolve, delay));
-      if (disposed) throw idUnknown(`${ID_UNKNOWN_TEXT}: the page stopped checking it`);
-      if (now() >= deadline) throw idUnknown(`${ID_UNKNOWN_TEXT} in time`);
+      if (disposed) throw unknown(': the page stopped checking it');
+      if (now() >= deadline) throw unknown(' in time');
       const current = route().mode === 'v2' ? getClient() : null;
-      if (!current) throw idUnknown(`${ID_UNKNOWN_TEXT}: API V2 is no longer in use on this page`);
+      if (!current) throw unknown(': API V2 is no longer in use on this page');
       try {
         const next = await current.getCommand(robotId, commandId);
         if (next && next.id === commandId) { command = next; failures = 0; } else failures++;
       } catch (error) {
-        if (noteAuthFailure(error)) { emit(); throw idUnknown(`${ID_UNKNOWN_TEXT}: the API V2 session was refused while checking it`); }
-        if (error?.status === 404) throw idUnknown(`${ID_UNKNOWN_TEXT}: the gateway no longer knows the command`);
+        if (noteAuthFailure(error)) { emit(); throw unknown(': the API V2 session was refused while checking it'); }
+        if (error?.status === 404) throw unknown(': the gateway no longer knows the command');
         failures++;
       }
     }
     return command;
   }
+  const awaitIdCommand = (robotId, commandId, first) =>
+    awaitCommand(robotId, commandId, first, servoIdPollBudgetMs, suffix => idUnknown(ID_UNKNOWN_TEXT + suffix));
 
   // Terminal command -> result, or a classified error.
   function idChangeResult(command, newId) {
@@ -783,6 +819,80 @@ export function createV2Bridge({
       throw actionError('V2_ACTION_REFUSED', `${label} was not saved: ${safeText(error?.message) || safeCode(error?.code)}`);
     }
     return { action, source: 'v2' };
+  }
+
+  // Control -> Mode Session. One user action = one write, never retried:
+  // - V1 (one v1(), the unchanged /control request) only when the route is not
+  //   'v2', the robot ID is not addressable, or no V2 request could be built
+  //   (no credential / session CSRF token: status 0 credential_unavailable).
+  // - Otherwise one PUT/DELETE, then GET /commands/{id} until terminal. Once the
+  //   request may have left the browser no V1 request follows, ever:
+  //   success              only `succeeded` + `executed` + a result showing the
+  //                        expected session (matches(session) is true).
+  //   `V2_MODE_REFUSED`    certain: a 4xx refusal (401/403 also switch later
+  //                        requests to V1), or a terminal command with a known
+  //                        pre-work refusal code (MODE_SESSION_CERTAIN).
+  //   `V2_MODE_OUTCOME_UNKNOWN` everything else: network error, timeout, 5xx,
+  //                        unreadable 202, vanished command, poll budget,
+  //                        outcome_unknown, any other failure, or a success
+  //                        whose result does not match.
+  async function runModeCommand({ robotId, v1, send, matches, unknownText, refusedText }) {
+    if (typeof v1 !== 'function') throw new TypeError('A V1 request function is required');
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return { data: await v1(), source: 'v1' };
+    const [headline, advice] = unknownText;
+    const unknown = why => modeError('V2_MODE_OUTCOME_UNKNOWN', `${headline}${why || ''}. ${advice}`, true);
+    let admitted;
+    try {
+      admitted = await send(client);
+    } catch (error) {
+      // Thrown before the request was built: nothing left the browser.
+      if (error?.status === 0 && error?.code === 'credential_unavailable') return { data: await v1(), source: 'v1' };
+      if (error?.status === 0 && error?.code === 'invalid_request') throw modeError('V2_MODE_REFUSED', `${refusedText}: ${safeText(error.message) || 'invalid request'} Nothing was sent.`, false);
+      if (noteAuthFailure(error)) {
+        emit();
+        throw modeError('V2_MODE_REFUSED', `${refusedText}: API V2 refused the session (${error.status}). It was not sent through V1.`, false);
+      }
+      if (error?.status === 0 || error?.status >= 500 || error?.outcome === 'unknown' || error?.outcome === 'partial') throw unknown();
+      throw modeError('V2_MODE_REFUSED', `${refusedText}: ${safeText(error?.message) || safeCode(error?.code)}`, false);
+    }
+    const command = await awaitCommand(robotId, admitted.commandId, admitted.command, modeSessionPollBudgetMs, unknown);
+    if (command.state === 'succeeded' && command.outcome === 'executed') {
+      const session = modeSessionFrom(command.result);
+      if (session && matches(session)) return { data: session, source: 'v2', commandId: command.id };
+      throw unknown(': the robot did not report the expected mode state');
+    }
+    const code = safeCode(command.problem?.code);
+    const title = safeText(command.problem?.title);
+    if (command.state !== 'outcome_unknown' && (command.outcome === 'not_executed' || command.outcome === 'rejected') && MODE_SESSION_CERTAIN.has(code)) {
+      throw modeError('V2_MODE_REFUSED', `${refusedText}: ${title || code}`, false);
+    }
+    throw unknown(title ? `: ${title} (${code})` : ` (${code})`);
+  }
+
+  // Start the selected mode. `mode`/`method` use the page's names (see
+  // modeSessionTarget). A fresh Idempotency-Key per call.
+  function startModeSession({ robotId, mode, method, v1Start } = {}) {
+    const target = modeSessionTarget(mode, method);
+    return runModeCommand({
+      robotId, v1: v1Start,
+      send: current => {
+        if (!target) throw Object.assign(new Error('Choose one of the 18 modes and Manual PC or Gamepad.'), { status: 0, code: 'invalid_request' });
+        return current.startModeSession(robotId, { modeId: target.mode_id, inputMethod: target.input_method, idempotencyKey: randomUUID() });
+      },
+      matches: session => session.loaded_mode_id === target.mode_id && session.running === true && session.phase === 'active',
+      unknownText: MODE_START_UNKNOWN(mode), refusedText: `Mode ${mode} did not start`
+    });
+  }
+
+  // Stop the running mode (used when another mode is selected).
+  function stopModeSession({ robotId, v1Stop } = {}) {
+    return runModeCommand({
+      robotId, v1: v1Stop,
+      send: current => current.stopModeSession(robotId),
+      matches: session => session.loaded_mode_id === null && session.running === false && session.phase === 'idle',
+      unknownText: MODE_STOP_UNKNOWN, refusedText: 'The previous mode was not stopped'
+    });
   }
 
   async function readRecovery({ robotId, v1Read } = {}) {
@@ -1020,6 +1130,8 @@ export function createV2Bridge({
     readRecovery,
     decideRecovery,
     changeServoId,
+    startModeSession,
+    stopModeSession,
     stop,
     dispose() {
       disposed = true;

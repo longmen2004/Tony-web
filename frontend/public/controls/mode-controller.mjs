@@ -30,6 +30,13 @@ export function createModeController(ctx) {
     // Mode 4 line selection (controls/line-selection.mjs): forget the draft point and the
     // applied line colour whenever the running session ends or changes.
     invalidateLine = () => {},
+    // Optional API V2 Mode Session hooks (app.js wires them to the V2 bridge).
+    // startSession({ mode, method, v1Start }) starts the selected mode;
+    // stopSession({ v1Stop }) stops the running mode before a mode switch.
+    // Each resolves only after the robot confirmed the new state, and calls the
+    // given V1 function itself when V2 cannot be used. Left out (tests, demo):
+    // the V1 /control request is sent directly, exactly as before.
+    startSession = null, stopSession = null,
     now = () => Date.now(),
     readNumber = id => Number(document.querySelector(`#${id}`)?.value),
     api = requestApi
@@ -48,6 +55,18 @@ export function createModeController(ctx) {
     return api(`/api/robots/${encodeURIComponent(state.robot.id)}/control`, {
       method: 'POST', timeout: 150000, body: JSON.stringify({ action, ...extra })
     });
+  }
+
+  // Start the selected mode, and stop the running mode before a mode switch.
+  // These two (and only these) may go through API V2. Demo mode always uses V1.
+  // Stop Task / Reset (stand_slow), Restart and Reboot always use V1 /control.
+  function startRequest(mode, method) {
+    const v1Start = () => controlRequest('start', { mode, method });
+    return state.demo || !startSession ? v1Start() : startSession({ mode, method, v1Start });
+  }
+  function switchStopRequest() {
+    const v1Stop = () => controlRequest('stop');
+    return state.demo || !stopSession ? v1Stop() : stopSession({ v1Stop });
   }
 
   // Stop local activity immediately (keys, head buttons, heartbeat). This does not
@@ -113,7 +132,7 @@ export function createModeController(ctx) {
       switching = true;
       pause();
       try {
-        await runWrite('Switch mode', async () => { await controlRequest('stop'); change(); },
+        await runWrite('Switch mode', async () => { await switchStopRequest(); change(); },
           { stop: true, message: 'Previous task stopped. Press Start to run the selected mode.' });
       } finally { switching = false; }
     }
@@ -125,7 +144,7 @@ export function createModeController(ctx) {
     pause();
     await runWrite('Start mode', async guard => {
       const mode = state.robotMode, method = state.controlMethod;
-      await controlRequest('start', { mode, method }); guard();
+      await startRequest(mode, method); guard();
       state.controlRunning = true; state.modeOwned = true; state.behaviorMode = mode;
       startHeartbeat(); // the robot stops a function that receives no heartbeat
       // The mode is running now. The steps below only improve the view, so a

@@ -38,6 +38,16 @@ PUT and DELETE, with `active` after PUT and `idle` after DELETE. No walking
 command was sent; joystick service was restored and the temporary gateway was
 closed.
 
-The next step is the rollback-safe frontend Start/Stop migration. Mode-specific
-physical health/events remain separate; lifecycle state does not claim that
-motion or vision output completed.
+Mode-specific physical health/events remain separate; lifecycle state does not
+claim that motion or vision output completed.
+
+## Step 3: frontend Start / mode-switch stop
+
+Implemented behind the V2 flag (default V1, demo always V1); details in
+`frontend-migration-map.md` ("Phase 5 step 3 status"). Start uses
+`PUT /mode-session` and the stop before selecting another mode uses
+`DELETE /mode-session`; each reports success only after a terminal command
+whose result matches `active` / `idle`, falls back to V1 only before anything
+was sent, and is never resent. Stop Task (V1 `reset`, which adds `stand_slow`),
+Reset, Restart, Reboot and the heartbeat stay V1. Not yet validated on
+hardware.

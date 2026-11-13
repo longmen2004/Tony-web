@@ -16,7 +16,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Pose Designer | user-action and preview RPC family | `GET/POST /actions` for the saved actions list and Save / Save as only (Phase 4 step 6, behind the flag); open, rename, delete, play, preview, release/hold/capture and both stops **stay V1** (the Pi reports acceptance only, no completion status, so `/pose-previews` and playbacks are deferred) |
 | Manual keyboard | PC movement start/renew/stop/status | `/motion/leases`, `/motion/walk`, motion events |
 | Gamepad | control start/stop plus program status | `/motion/leases` owner `gamepad`; program capability |
-| Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | Backend `GET/PUT/DELETE /mode-session` is implemented and live-verified against Pi `GetModeSession`; frontend control workflow remains V1 until its migration step |
+| Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | Start (`PUT /mode-session`) and the stop before a mode switch (`DELETE /mode-session`) are behind the V2 flag (Phase 5 step 3); Stop Task / Reset (`stand_slow`), Restart, Reboot and the heartbeat **stay V1** |
 | Mode targets | `SetPoint`, `SetThreshold`, LAB/RGB methods | **Deferred:** mode-specific target/settings resources are not in V0.1 |
 | Recovery | auto-stand/recovery status and decisions | `GET /recovery` and `POST /recovery/{id}/decisions` are behind the V2 flag; AUTO stand-up setting writes stay V1; recovery events are deferred |
 | Restart/reboot | gateway control/SSH | **Deferred:** resources are not in V0.1; advertise separate capability flags only |
@@ -33,8 +33,79 @@ The Pi now exposes authoritative `GetModeSession`, and the compatibility gateway
 implements `GET/PUT/DELETE /mode-session`. PUT uses the existing control service
 (including mode switching, gamepad checks, cancellation and cleanup), requires an
 idempotency key, then confirms `active` from the Pi. DELETE uses the existing Stop
-interlocks and confirms `idle`. The frontend still uses V1 `/control`; migration
-of its Start/Stop wiring is a separate, rollback-safe step.
+interlocks and confirms `idle`. The frontend migration is Phase 5 step 3, below.
+
+## Phase 5 step 3 status: Control -> mode Start / mode-switch stop
+
+Still behind the same flag; **the default stays V1**, and demo mode always uses
+V1. In mode `v1`, in any pre-send fallback, in demo mode, or for a robot ID V2
+cannot address, the page sends the unchanged V1 `POST /control` and no V2
+request.
+
+Migrated (only `controls/mode-controller.mjs` `start()` and the stop inside
+`select()`, through two injected hooks `startSession` / `stopSession` wired in
+`app.js`; the controller imports nothing V2):
+
+- Mapping (`bridge.mjs` `modeSessionTarget`): Mode 1 + Manual PC ->
+  `{ mode_id: 1, input_method: 'manual_pc' }`; Mode 1 + Gamepad ->
+  `gamepad`; Modes 2-18 -> `automatic` (the method tab only matters for
+  Mode 1). Anything else is refused before sending.
+- Client: `getModeSession(robotId)` (sanitized `{ loaded_mode_id, running,
+  phase, last_error }`, not used by the page yet), `startModeSession(robotId,
+  { modeId, inputMethod, idempotencyKey })` (PUT, key required) and
+  `stopModeSession(robotId)` (DELETE, the contract has no key here). Session
+  mode sends `X-CSRF-Token` on both. Mutations, never retried; only a `202`
+  with a command ID (and, if present, the exact `Location`) is accepted.
+- Bridge `startModeSession` / `stopModeSession`, one write per user action:
+  - One V1 request only when the route is not `v2`, the robot ID is not
+    addressable, or no V2 request could be built (no credential / session
+    CSRF token, status 0).
+  - Otherwise one PUT (fresh `Idempotency-Key`) or DELETE, then
+    `GET /commands/{id}` polled until terminal (budget 150 s, like the V1
+    `/control` timeout; polling is a read and may be repeated).
+    **After the request may have left the browser no V1 request follows and
+    nothing is resent.**
+  - Success only for `succeeded` + `executed` and a result that shows the
+    requested mode `active` and `running` (PUT) or `idle` with no loaded mode
+    (DELETE).
+  - `V2_MODE_REFUSED` (certain): a 4xx refusal (401/403 also switch later
+    requests to V1), or a terminal command with `robot_busy`,
+    `invalid_params`, `invalid_request` or `gamepad_disconnected`.
+  - `V2_MODE_OUTCOME_UNKNOWN`: network error, timeout, 5xx, unreadable 202,
+    vanished command, poll budget, `outcome_unknown`, any other failure code
+    (including a start cancelled half-way or `invalid_robot_response`), or a
+    success whose result does not match. The message says the mode may be
+    running and asks the user to press Stop and check the robot.
+- Page: Start shows the mode running (and starts the heartbeat) only after
+  confirmation; an uncertain start is not shown as running. Selecting another
+  mode while one runs still stops it first; the new selection is applied only
+  after `idle` is confirmed, otherwise the old selection is kept.
+
+Not migrated (still V1), deliberately:
+
+- **Stop Task** (the Control-page Stop, also used by the global Stop on the
+  Control page, by leaving the page and by a lost heartbeat) sends V1
+  `reset`: stop **plus `stand_slow`**. `DELETE /mode-session` runs a plain
+  stop without the posture move, so moving it would change robot behaviour.
+  It stays V1 until V2 has an equivalent (for example `POST /stop` with
+  `stand_slow`, which the gateway does not implement yet).
+- Reset, Restart program, Reboot system, AUTO stand-up, the mode heartbeat
+  (`Heartbeat`), program/gamepad status, camera, movement, recovery and every
+  mode-specific setting (`SetPoint`, `SetThreshold`, LAB/RGB).
+- The page does not read `GET /mode-session` yet: its running indicator is
+  still its own state, and an uncertain outcome is not resolved by a
+  readback.
+
+Tests: `frontend/test/v2-mode-session.test.mjs` (mapping, sanitized GET, V1
+default, pre-send V1 fallback for no CSRF / no credential / unaddressable ID,
+invalid target sends nothing, exact PUT body and fresh keys, Mode 1 PC and
+Gamepad mapping, session DELETE with CSRF, no resend and no V1 after a send
+for network error / 5xx / unreadable 202 / 4xx, 401 switch, poll retries
+without a write retry, uncertain terminal outcomes and mismatched results,
+certain refusals, the real controller wired to the bridge for Start, uncertain
+Start, mode switch and uncertain switch, Stop Task / Reset still V1, demo, and
+`app.js` wiring). `v2-bridge` wiring assertions now allow `startModeSession`
+and `stopModeSession`.
 
 ## Phase 2 status
 
