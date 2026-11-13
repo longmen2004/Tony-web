@@ -418,7 +418,13 @@ errors, the controller wired to the real bridge: new name, confirmed replace,
 declined replace sends nothing, uncertain and refused saves, V1 default and
 demo, open / delete / play / preview / stops still V1, and `app.js` wiring).
 `v2-bridge` wiring assertions now allow `listUserActions` and `saveUserAction`.
-No hardware validation was run for this step.
+
+Hardware validation (2026-11-13): a temporary V2 gateway discovered the real
+`RCSABOTPRO` at `192.168.0.205`. One read-only `GET /actions` returned four
+saved `UserActions` (`move_foward`, `move_left_leg`, `move_right_leg`, and
+`stand_reset`) with their measured frame counts and summed frame durations.
+No action was played, previewed, created, overwritten, renamed or deleted, and
+no servo, mode, camera, restart or reboot command was sent.
 
 ## Per-page exit criteria
 
