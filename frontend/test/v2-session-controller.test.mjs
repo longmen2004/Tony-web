@@ -434,7 +434,7 @@ test('app.js probes the session only through the controller start() and never st
   const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   assert.ok(!app.includes('/auth/'), 'app.js builds no session URL');
   assert.ok(!/loadSession|\.login\(\s*\$|createV2Client/.test(app), 'the client is used only inside the controller');
-  assert.match(app, /await apiSession\.start\(\)/);
+  assert.match(app, /await apiSession\.start\([^)]*\)/);
   const start = app.indexOf("form.id === 'api-session-form'");
   const submit = app.slice(start, app.indexOf("if (!['servo-count-form'", start));
   assert.ok(start > 0 && submit.length > 0);

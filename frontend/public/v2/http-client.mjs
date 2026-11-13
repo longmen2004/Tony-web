@@ -37,6 +37,9 @@
 //   put in an error. Login and logout always forget the previous CSRF token.
 //   Logout sends the session's CSRF token; a missing session is reported as
 //   `credential_unavailable` with status 0 (nothing was sent).
+// - autoSession() (localhost only): POST /auth/auto-session with the fixed
+//   header X-RCSA-Auto-Session: 1 and no body. Used by session-controller.mjs
+//   only when the same-origin gateway advertises it in /api/health.
 //
 // Outcome rules (contracts/problem-types.md):
 // - Nothing is retried automatically. A mutation (Stop) whose response was lost
@@ -184,7 +187,7 @@ export function createV2Client({
     return value;
   }
 
-  async function request(method, path, { body, idempotencyKey, ifMatch, signal, mutation = false, csrf, allowEmpty = false, timeoutMs: requestTimeoutMs = timeoutMs } = {}) {
+  async function request(method, path, { body, idempotencyKey, ifMatch, signal, mutation = false, csrf, autoSession = false, allowEmpty = false, timeoutMs: requestTimeoutMs = timeoutMs } = {}) {
     const url = new URL(V2_BASE_PATH + path, expectedOrigin);
     if (url.origin !== expectedOrigin || !url.pathname.startsWith(V2_BASE_PATH + '/')) {
       throw new V2Problem({ code: 'invalid_request', title: 'Refusing to send the credential outside the V2 API.', outcome: 'not_executed' });
@@ -195,6 +198,7 @@ export function createV2Client({
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (idempotencyKey !== undefined) headers['Idempotency-Key'] = idempotencyKey;
     if (ifMatch !== undefined) headers['If-Match'] = ifMatch;
+    if (autoSession) headers['X-RCSA-Auto-Session'] = '1'; // fixed marker, not a secret
 
     const controller = new AbortController();
     let timedOut = false;
@@ -363,6 +367,15 @@ export function createV2Client({
     return acceptSession(await request('POST', '/auth/login', { body: { password }, signal }));
   }
 
+  // Localhost auto-session (V2_BROWSER_AUTO_LOCALHOST). One POST with no body
+  // and the fixed X-RCSA-Auto-Session marker; the gateway answers with the same
+  // HttpOnly cookie and session body as a login. Nothing secret is sent.
+  async function autoSession({ signal } = {}) {
+    if (!session) throw new TypeError('autoSession is only available in browser session mode');
+    csrfToken = null;
+    return acceptSession(await request('POST', '/auth/auto-session', { signal, autoSession: true }));
+  }
+
   // Revokes the current session on the gateway. The CSRF token is forgotten
   // whatever happens, so a later write must read the session again.
   async function logout({ signal } = {}) {
@@ -389,7 +402,7 @@ export function createV2Client({
 
   return Object.freeze({
     mode: session ? 'session' : 'bearer',
-    ...(session ? { loadSession, login, logout } : {}),
+    ...(session ? { loadSession, login, logout, autoSession } : {}),
     async listRobots({ signal } = {}) {
       const result = await request('GET', '/robots', { signal });
       if (!Array.isArray(result.data)) throw new V2Problem({ status: result.status, code: 'invalid_response', title: 'The gateway sent an unreadable response.', outcome: 'not_executed' });

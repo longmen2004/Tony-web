@@ -74,6 +74,24 @@ function loadConfig(env = process.env) {
       }
     }
   }
+  // Localhost-only automatic browser session (POST /api/v2/auth/auto-session).
+  // Off by default. Each rule below is checked on its own so the startup error
+  // says exactly which one is missing. It never changes what the session is:
+  // the same HttpOnly SameSite=Strict cookie that a manual login would issue.
+  const v2BrowserAutoLocalhost = boolean('V2_BROWSER_AUTO_LOCALHOST', false);
+  if (v2BrowserAutoLocalhost) {
+    const why = 'V2_BROWSER_AUTO_LOCALHOST=true requires ';
+    if (!v2Enabled) throw new Error(why + 'V2_ENABLED=true');
+    if (!v2BrowserSessionsEnabled) throw new Error(why + 'V2_BROWSER_SESSIONS_ENABLED=true');
+    if (!['127.0.0.1', '::1', 'localhost'].includes(env.HOST || '127.0.0.1')) throw new Error(why + 'HOST to be a loopback address');
+    if (!v2SessionInsecureLocalhostDev) throw new Error(why + 'V2_SESSION_INSECURE_LOCALHOST_DEV=true');
+    if (env.NODE_ENV === 'production') throw new Error('V2_BROWSER_AUTO_LOCALHOST is not allowed when NODE_ENV=production');
+    // Already enforced by the insecure localhost option above; repeated here
+    // so this rule does not silently depend on that one.
+    if (v2BrowserOrigins.some(origin => !['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname))) {
+      throw new Error(why + 'every V2_BROWSER_ORIGINS entry to be localhost, 127.0.0.1 or [::1]');
+    }
+  }
   // Durable V2 command/idempotency store. ":memory:" is for tests only: it loses
   // command state and idempotency on restart.
   const v2DatabasePath = env.V2_DB_PATH === ':memory:'
@@ -119,6 +137,7 @@ function loadConfig(env = process.env) {
     v2BrowserLoginSecret,
     v2BrowserOrigins,
     v2SessionInsecureLocalhostDev,
+    v2BrowserAutoLocalhost,
     v2SessionTtlMs,
     v2SessionIdleMs,
     v2SessionMax: integer('V2_SESSION_MAX', 16, 1, 256),

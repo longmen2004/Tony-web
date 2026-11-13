@@ -178,7 +178,12 @@ function createRoutes({ config, repository, robotService, commandService, manual
       }
       if (pathname === "/api/health") {
         allow(["GET"]);
-        json(200, { status: "ok", uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), commands: Object.keys(commands).length });
+        json(200, {
+          status: "ok", uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), commands: Object.keys(commands).length,
+          // Present only with V2_BROWSER_AUTO_LOCALHOST=true: tells the page it may
+          // ask for a localhost browser session. A boolean only, never a credential.
+          ...(v2BrowserSessions?.autoLocalhost ? { v2BrowserAutoSession: true } : {})
+        });
         return;
       }
       if (pathname === "/api/commands") {

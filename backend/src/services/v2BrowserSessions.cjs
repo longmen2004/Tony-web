@@ -200,6 +200,9 @@ function createV2BrowserSessions({ config, now = Date.now }) {
   });
   const verifySecret = createSecretVerifier(config.v2BrowserLoginSecret);
   const origins = new Set(config.v2BrowserOrigins);
+  // Host header values (host:port) of the allowed origins. Used only by the
+  // localhost auto-session, as a DNS-rebinding guard.
+  const hosts = new Set(config.v2BrowserOrigins.map(origin => new URL(origin).host));
 
   // All values of our cookie name in the Cookie header (duplicates are an
   // ambiguity the caller rejects). Other cookies are ignored.
@@ -226,6 +229,10 @@ function createV2BrowserSessions({ config, now = Date.now }) {
     setCookie,
     clearCookie,
     originAllowed: origin => typeof origin === 'string' && origins.has(origin),
+    hostAllowed: host => typeof host === 'string' && hosts.has(host.toLowerCase()),
+    // POST /api/v2/auth/auto-session exists only when this is true (config.cjs
+    // allows it only for a loopback, non-production, localhost-origin gateway).
+    autoLocalhost: config.v2BrowserAutoLocalhost === true,
     verifySecret,
     csrfValid: (session, supplied) => safeEqual(supplied, session.csrfToken),
     sessions: store,

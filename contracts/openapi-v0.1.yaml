@@ -75,6 +75,35 @@ paths:
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
+  /auth/auto-session:
+    post:
+      tags: [Session]
+      operationId: createLocalhostBrowserSession
+      security: []
+      description: >-
+        Exists only when V2_BROWSER_AUTO_LOCALHOST=true (startup refuses it
+        unless the gateway is loopback-only, non-production and has only
+        localhost origins). Issues the same session as /auth/login without a
+        password, only for a loopback TCP peer with X-RCSA-Auto-Session: 1,
+        Sec-Fetch-Site same-origin (when sent), an exact allowed Origin (when
+        sent) and the Host of an allowed origin. No request body. A presented
+        session cookie is revoked and a new ID is issued.
+      parameters:
+        - name: X-RCSA-Auto-Session
+          in: header
+          required: true
+          schema: {type: string, enum: ['1']}
+      responses:
+        '200':
+          description: Session created (Set-Cookie as for /auth/login)
+          headers:
+            Set-Cookie: {schema: {type: string}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BrowserSessionEnvelope'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
   /auth/session:
     get:
       tags: [Session]

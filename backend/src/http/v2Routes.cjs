@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const net = require('node:net');
 const { AppError } = require('../domain/errors.cjs');
 
 const problemCodes = {
@@ -44,12 +45,41 @@ function authenticationRequired(response, title = 'Missing or invalid V2 credent
   return new AppError('AUTHENTICATION_REQUIRED', title, 401);
 }
 
+// ---------- Localhost auto-session (V2_BROWSER_AUTO_LOCALHOST) ----------
+// The page sends this fixed header. A custom header cannot be added to a
+// cross-site "simple" request (form post, image, plain fetch), and adding it
+// cross-origin needs a CORS preflight that this gateway never approves.
+const AUTO_SESSION_HEADER = 'x-rcsa-auto-session';
+
+// 127.0.0.0/8, ::1 and the IPv4-mapped form ::ffff:127.x.x.x.
+function isLoopbackPeer(address) {
+  if (typeof address !== 'string') return false;
+  if (address === '::1') return true;
+  const ipv4 = address.toLowerCase().startsWith('::ffff:') ? address.slice(7) : address;
+  return net.isIPv4(ipv4) && ipv4.startsWith('127.');
+}
+
+// Every check must pass; each failure is a fixed 403 that names no secret.
+function requireLocalAutoSession(request, browser) {
+  const refuse = title => new AppError('PERMISSION_DENIED', title, 403);
+  if (!isLoopbackPeer(request.socket.remoteAddress)) throw refuse('Automatic sessions are available only on this computer');
+  if (request.headers[AUTO_SESSION_HEADER] !== '1') throw refuse('Automatic session header missing');
+  // Fetch Metadata: browsers that send it must say the request is same-origin.
+  const site = request.headers['sec-fetch-site'];
+  if (site !== undefined && site !== 'same-origin') throw refuse('Cross-site request refused');
+  const origin = request.headers.origin;
+  if (origin !== undefined && !browser.originAllowed(origin)) throw refuse('Origin is not allowed');
+  // DNS rebinding guard: the page must have been loaded from an allowed origin.
+  if (!browser.hostAllowed(request.headers.host)) throw refuse('Host is not allowed');
+}
+
 // Browser session endpoints (/api/v2/auth/*). Only reached when browser
 // sessions are enabled. Problem titles are fixed strings: they never echo a
 // password, cookie, CSRF token or URL.
 async function handleAuthRoute({ request, response, url, browser, readJson, json, cookies }) {
   const route = url.pathname.slice('/api/v2/auth/'.length);
-  if (!['login', 'session', 'logout'].includes(route)) throw new AppError('NOT_FOUND', 'V2 route not found', 404);
+  const routes = ['login', 'session', 'logout', ...(browser.autoLocalhost ? ['auto-session'] : [])];
+  if (!routes.includes(route)) throw new AppError('NOT_FOUND', 'V2 route not found', 404);
   if (url.search) throw new AppError('INVALID_REQUEST', 'Session endpoints accept no query parameters');
   if (request.headers.authorization !== undefined) {
     throw new AppError('INVALID_REQUEST', 'Session endpoints do not accept an Authorization header');
@@ -87,6 +117,18 @@ async function handleAuthRoute({ request, response, url, browser, readJson, json
     // Fixation prevention: a presented session is never reused or upgraded;
     // it is revoked and a fresh server-generated ID is issued.
     for (const value of cookies) browser.sessions.revoke(value);
+    const session = browser.sessions.create();
+    json(200, sessionView(session), { 'Set-Cookie': browser.setCookie(session.id) });
+    return;
+  }
+
+  // Same session as a login, without the password: allowed only for a
+  // same-origin page on this computer (requireLocalAutoSession). Body: none.
+  if (route === 'auto-session') {
+    requireLocalAutoSession(request, browser);
+    const body = await readJson(request, LOGIN_BODY_LIMIT, true);
+    if (Object.keys(body).length) throw new AppError('INVALID_REQUEST', 'Automatic session requests have no body');
+    for (const value of cookies) browser.sessions.revoke(value); // never reuse a presented ID
     const session = browser.sessions.create();
     json(200, sessionView(session), { 'Set-Cookie': browser.setCookie(session.id) });
     return;
@@ -477,4 +519,4 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
   };
 }
 
-module.exports = { createV2Routes, authorized, problemFor, ROBOT_ID_PATTERN };
+module.exports = { createV2Routes, authorized, problemFor, isLoopbackPeer, ROBOT_ID_PATTERN };

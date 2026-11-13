@@ -1599,10 +1599,15 @@ async function init() {
   const current = pathFor(state.page, currentTab(state.page));
   if (location.pathname !== current && location.pathname !== '/index.html') history.replaceState({}, '', current);
   render();
-  // Session recovery only if the user opened the API V2 session controls before;
-  // otherwise this sends nothing and the page stays on V1.
-  await apiSession.start().catch(() => {});
-  const results = await Promise.allSettled([requestApi('/api/health'), requestApi('/api/commands'), v2.listRobots()]);
+  // The same-origin gateway says in /api/health whether it offers the localhost
+  // automatic browser session (V2_BROWSER_AUTO_LOCALHOST). If it does, the page
+  // signs in to API V2 by itself; if not (default), session recovery runs only
+  // when the user opened the API V2 session controls before, otherwise this
+  // sends nothing and the page stays on V1.
+  const health = requestApi('/api/health');
+  const autoSession = await health.then(value => value?.v2BrowserAutoSession === true, () => false);
+  await apiSession.start({ autoSession }).catch(() => {});
+  const results = await Promise.allSettled([health, requestApi('/api/commands'), v2.listRobots()]);
   state.gateway = results[0].status === 'fulfilled';
   if (results[1].status === 'fulfilled') state.catalog = results[1].value.commands || [];
   if (results[2].status === 'fulfilled') state.robots = results[2].value.robots || [];

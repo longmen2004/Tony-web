@@ -29,7 +29,8 @@ const REASON_TEXT = {
   network_error: 'The gateway could not be reached.',
   timeout: 'The gateway did not answer in time.',
   logout_unconfirmed: 'Sign-out could not be confirmed. The page uses V1; the gateway session ends when it expires.',
-  session_ended: 'The gateway refused the session (logged out, expired or revoked).'
+  session_ended: 'The gateway refused the session (logged out, expired or revoked).',
+  auto_session_failed: 'Automatic localhost sign-in did not work. The page uses V1; you can sign in with the login secret.'
 };
 
 const time = value => {

@@ -40,6 +40,28 @@ a Bearer token) and the secret is not read.
 
 The session endpoints refuse query strings and an `Authorization` header (400).
 
+### Localhost auto-session (`V2_BROWSER_AUTO_LOCALHOST`, off by default)
+
+| Endpoint | Auth | Checks | Result |
+|---|---|---|---|
+| `POST /api/v2/auth/auto-session` (no body) | none | loopback TCP peer, `X-RCSA-Auto-Session: 1`, `Sec-Fetch-Site` = `same-origin` when sent, exact allowed `Origin` when sent, `Host` of an allowed origin, no `Authorization` | 200 + `Set-Cookie` + the login body |
+
+- Exists only when the flag is true; otherwise it is an unknown path (404).
+- Startup refuses the flag unless `V2_ENABLED`, `V2_BROWSER_SESSIONS_ENABLED`,
+  a loopback `HOST`, `V2_SESSION_INSECURE_LOCALHOST_DEV=true`, `NODE_ENV` not
+  `production` and only `localhost` / `127.0.0.1` / `[::1]` origins.
+- It issues exactly the login session (same cookie, CSRF token, TTL, capacity
+  and rotation of a presented cookie). It is not a second credential type.
+- The custom header means a cross-site simple request (form, image, plain
+  fetch) cannot reach it; a cross-origin fetch with the header needs a CORS
+  preflight that the gateway does not approve. The `Host` check stops DNS
+  rebinding. All refusals are fixed 403 problems without `Set-Cookie`.
+- Advertised to the same-origin page as `"v2BrowserAutoSession": true` in
+  `GET /api/health` (absent when off). The page then tries
+  `GET /auth/session` (reload recovery) and, if that fails, one auto-session
+  POST. On failure it stays on V1 with the manual sign-in form. No password
+  is stored or pre-filled and no preference is written.
+
 ## Design
 
 - **Opaque server-side sessions.** ID = 32 random bytes (base64url) from
@@ -140,7 +162,8 @@ rendered.
 
 - Settings -> General -> API V2 session is the only browser entry point.
 - The controls are closed by default, so an ordinary page load makes no V2
-  session request. Opening them is an explicit opt-in and checks once for an
+  session request (exception: the localhost auto-session above, only when
+  `/api/health` advertises it). Opening them is an explicit opt-in and checks once for an
   existing session.
 - The preference stores only the fixed value `1`; it never contains a password,
   cookie, session ID, CSRF token or Bearer credential. If enabled, a later page

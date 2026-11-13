@@ -55,6 +55,24 @@ address, the gateway makes one read-only JSON-RPC call to the robot,
 ID, model and version rules as a UDP reply. A timeout, error or unexpected
 answer counts as "no reply". Broadcast scans never make this call.
 
+### Start in API V2 without a manual login (localhost only)
+
+`V2_BROWSER_AUTO_LOCALHOST=true` lets `npm start` → open
+`http://localhost:3000` use Hybrid/API V2 at once. See the commented example
+in `.env.example` (fictional values). On page load `/api/health` reports
+`v2BrowserAutoSession: true`; the page then reuses its existing session
+(`GET /api/v2/auth/session`) or sends one `POST /api/v2/auth/auto-session`
+with the header `X-RCSA-Auto-Session: 1` and no body. The gateway answers
+only when the TCP peer is loopback, `Sec-Fetch-Site` (if sent) is
+`same-origin`, `Origin` (if sent) and `Host` match `V2_BROWSER_ORIGINS`, and
+no `Authorization` header is present. It issues the ordinary HttpOnly
+SameSite=Strict browser session; `V2_API_TOKEN` and the login secret never
+reach the browser. The startup refuses the flag unless V2, browser sessions,
+a loopback `HOST`, `V2_SESSION_INSECURE_LOCALHOST_DEV=true`, a non-production
+`NODE_ENV` and localhost-only origins are all set. If it is off or fails, the
+page stays on V1 and Settings → API V2 session still offers manual sign-in.
+It sends nothing to the robot.
+
 This gateway has no user login and defaults to localhost. Keep it local unless
 access control is provided by your deployment. API key methods return sensitive
 information; the backend does not log request bodies or robot results.

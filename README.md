@@ -17,6 +17,12 @@ $env:PORT = '3001'
 npm start
 ```
 
+To open straight into Hybrid/API V2 on this computer without typing a login
+secret, set `V2_BROWSER_AUTO_LOCALHOST=true` together with the other localhost
+settings shown in `backend/.env.example` (see "Start in API V2 without a manual
+login" in `backend/README.md`). It is off by default and refused outside
+localhost development; when it is off or fails, the page uses V1 as before.
+
 Stop with Ctrl+C. The backend defaults to localhost. The browser and gateway should run on the PC that can reach the robot's LAN.
 
 Select **Explore demo** to try the complete interface without sending commands to a physical robot. To use hardware, select **Connect robot**, discover devices, then explicitly choose one. The app does not automatically select a robot or start movement.

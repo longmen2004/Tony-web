@@ -13,6 +13,9 @@
 //   preference and only then checks for an existing session (recovery).
 // - disable() signs out (best effort), forgets the preference and returns the
 //   host to V1.
+// - start({ autoSession: true }) is the localhost exception: used only when
+//   the same-origin gateway advertises V2_BROWSER_AUTO_LOCALHOST. It needs no
+//   password and writes no preference (see autoStart below).
 //
 // Secrets:
 // - The password is handed straight to the HTTP client for one POST and is
@@ -147,12 +150,38 @@ export function createSessionController({
   }
 
   // Page start: recovery runs only when the user opened the controls earlier.
-  async function start() {
+  // autoSession: true only when the same-origin gateway advertised the
+  // localhost auto-session (GET /api/health v2BrowserAutoSession). Then the
+  // controls open without a stored preference: an existing session is reused
+  // (page reload), otherwise one POST /auth/auto-session is tried. Any failure
+  // leaves the page on V1 with the manual sign-in form available.
+  async function start({ autoSession = false } = {}) {
+    if (phase !== 'disabled') return view();
+    if (autoSession === true) return autoStart();
     let wanted = false;
     try { wanted = preference.get() === true; } catch { wanted = false; }
-    if (!wanted || phase !== 'disabled') return view();
+    if (!wanted) return view();
     phase = 'signed_out';
     return check();
+  }
+
+  async function autoStart() {
+    phase = 'signed_out';
+    const op = ++seq;
+    set('checking', null);
+    let session;
+    try {
+      session = await getClient().loadSession(); // reload: keep the current session
+    } catch {
+      try {
+        session = await getClient().autoSession();
+      } catch {
+        if (op === seq) signedOut('auto_session_failed');
+        return view();
+      }
+    }
+    if (op === seq) signedIn(session);
+    return view();
   }
 
   // Explicit user action: show the controls and look for an existing session.
