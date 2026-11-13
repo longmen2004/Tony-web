@@ -16,7 +16,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Pose Designer | user-action and preview RPC family | `GET/POST /actions` for the saved actions list and Save / Save as only (Phase 4 step 6, behind the flag); open, rename, delete, play, preview, release/hold/capture and both stops **stay V1** (the Pi reports acceptance only, no completion status, so `/pose-previews` and playbacks are deferred) |
 | Manual keyboard | PC movement start/renew/stop/status | `/motion/leases`, `/motion/walk`, motion events |
 | Gamepad | control start/stop plus program status | `/motion/leases` owner `gamepad`; program capability |
-| Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | **Deferred:** V0.1 requires authoritative `GET/PUT/DELETE /mode-session`, but the current Pi only acknowledges individual RPCs and `GetRunningFunc` is not authoritative |
+| Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | Backend `GET/PUT/DELETE /mode-session` is implemented and live-verified against Pi `GetModeSession`; frontend control workflow remains V1 until its migration step |
 | Mode targets | `SetPoint`, `SetThreshold`, LAB/RGB methods | **Deferred:** mode-specific target/settings resources are not in V0.1 |
 | Recovery | auto-stand/recovery status and decisions | `GET /recovery` and `POST /recovery/{id}/decisions` are behind the V2 flag; AUTO stand-up setting writes stay V1; recovery events are deferred |
 | Restart/reboot | gateway control/SSH | **Deferred:** resources are not in V0.1; advertise separate capability flags only |
@@ -27,15 +27,14 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 - Continue / Stay stopped sends one `POST /recovery/{id}/decisions` and reconciles its command result. Once that POST may have left the browser, it is never repeated and no V1 decision is sent; later status polling and `last_decision` remain authoritative.
 - `SetAutoStandUp` remains V1 because the V0.1 contract has no recovery-setting PUT. Recovery events are not used yet.
 
-## Phase 4 mode-session decision
+## Phase 5 mode-session backend
 
-Mode start/stop remains on the existing V1 `/control` workflow. The compatibility
-gateway cannot truthfully implement `GET /mode-session`: the Pi currently
-acknowledges `LoadFunc`, `StartFunc`, `StopFunc` and `UnloadFunc` separately, while
-`GetRunningFunc` does not provide authoritative loaded/running/phase state. A V2
-adapter would therefore risk reporting a successful active session after a partial
-start or stop. Migration resumes only after the Pi exposes one authoritative mode
-session state (or equivalent events) that can reconcile accepted commands.
+The Pi now exposes authoritative `GetModeSession`, and the compatibility gateway
+implements `GET/PUT/DELETE /mode-session`. PUT uses the existing control service
+(including mode switching, gamepad checks, cancellation and cleanup), requires an
+idempotency key, then confirms `active` from the Pi. DELETE uses the existing Stop
+interlocks and confirms `idle`. The frontend still uses V1 `/control`; migration
+of its Start/Stop wiring is a separate, rollback-safe step.
 
 ## Phase 2 status
 

@@ -21,6 +21,23 @@ walking command) and observed:
 
 Backup: `/home/pi/TonyPi/backups/mode-session-20261113-105714`.
 
-The next step is the gateway V2 `GET/PUT/DELETE /mode-session` adapter and its
-command reconciliation. Mode-specific physical health/events remain separate;
-the lifecycle does not claim that motion or vision output completed.
+## Step 2: gateway mode-session adapter
+
+Implemented and live-verified on 2026-11-13.
+
+- `GET /mode-session` returns the sanitized Pi lifecycle.
+- `PUT /mode-session` requires an idempotency key, runs the existing Control
+  start workflow, and succeeds only after Pi state confirms the requested mode
+  is `active`.
+- `DELETE /mode-session` runs the existing Stop workflow and succeeds only
+  after Pi state confirms `idle`.
+- Invalid mode/input combinations are rejected before any control work.
+
+Live Mode 1 validation produced terminal `succeeded/executed` commands for both
+PUT and DELETE, with `active` after PUT and `idle` after DELETE. No walking
+command was sent; joystick service was restored and the temporary gateway was
+closed.
+
+The next step is the rollback-safe frontend Start/Stop migration. Mode-specific
+physical health/events remain separate; lifecycle state does not claim that
+motion or vision output completed.

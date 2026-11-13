@@ -274,8 +274,33 @@ function createV2CompatibilityService({ repository, commandService, now = Date.n
     }
   }
 
+  function modeSessionView(status) {
+    const phases = ['idle', 'loading', 'ready', 'starting', 'active', 'stopping', 'failed'];
+    if (!status || typeof status !== 'object' || Array.isArray(status) ||
+      !(status.loaded_mode_id === null || (Number.isInteger(status.loaded_mode_id) && status.loaded_mode_id >= 1 && status.loaded_mode_id <= 18)) ||
+      typeof status.running !== 'boolean' || !phases.includes(status.phase)) {
+      throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot returned an invalid mode session', 502);
+    }
+    return { loaded_mode_id: status.loaded_mode_id, running: status.running, phase: status.phase,
+      last_error: status.last_error == null ? null : String(status.last_error).slice(0, 300),
+      revision: Number.isInteger(status.revision) && status.revision >= 0 ? status.revision : null,
+      updated_at: Number.isFinite(status.updated_at) ? status.updated_at : null };
+  }
+  async function getModeSession(robotId) {
+    repository.requireRobot(robotId);
+    return { data: modeSessionView(await commandService.sendCommand(robotId, 'GetModeSession', [])) };
+  }
+  async function confirmModeSession(robotId, expectedMode) {
+    const observed = (await getModeSession(robotId)).data;
+    const matches = expectedMode === null
+      ? observed.loaded_mode_id === null && observed.running === false && observed.phase === 'idle'
+      : observed.loaded_mode_id === expectedMode && observed.running === true && observed.phase === 'active';
+    if (!matches) throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot did not confirm the requested mode session', 502);
+    return observed;
+  }
+
   return { listRobots, getState, getCapabilities, getBoardChannel, setBoardChannel, getCameraConfig, setCameraConfig,
-    listActions, createUserAction, getRecovery, decideRecovery };
+    listActions, createUserAction, getRecovery, decideRecovery, getModeSession, confirmModeSession };
 }
 
 module.exports = { createV2CompatibilityService };

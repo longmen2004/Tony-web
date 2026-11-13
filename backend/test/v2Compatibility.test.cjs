@@ -442,6 +442,78 @@ test('V2 action creation rejects unsafe names, frames and fields before the robo
   assert.equal(calls, 0);
 });
 
+test('V2 mode session reads authoritative Pi state and starts once with idempotency', async t => {
+  let session = { loaded_mode_id: null, running: false, phase: 'idle', last_error: null, revision: 0, updated_at: 100 };
+  const controls = [];
+  const controlService = { async handle(id, body) {
+    controls.push([id, body]);
+    session = { loaded_mode_id: body.mode, running: true, phase: 'active', last_error: null, revision: 4, updated_at: 101 };
+    return { started: true };
+  } };
+  const calls = [];
+  const { base } = await start(t, true, { controlService, callRobot: async (_ip, method, params) => {
+    calls.push([method, params]);
+    if (method === 'GetModeSession') return [true, session, method];
+    return [true, {}, method];
+  } });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/mode-session`;
+  const read = await fetch(url, { headers: auth });
+  assert.equal(read.status, 200);
+  assert.deepEqual((await read.json()).data, session);
+
+  const headers = { ...auth, 'Content-Type': 'application/json', 'Idempotency-Key': 'mode-session-start-key-01' };
+  const body = JSON.stringify({ mode_id: 1, input_method: 'manual_pc' });
+  const first = await fetch(url, { method: 'PUT', headers, body });
+  const replay = await fetch(url, { method: 'PUT', headers, body });
+  assert.equal(first.status, 202); assert.equal(replay.status, 202);
+  assert.equal(replay.headers.get('idempotency-replayed'), 'true');
+  const command = await waitForCommand(base + first.headers.get('location'), auth);
+  assert.equal(command.state, 'succeeded'); assert.equal(command.outcome, 'executed');
+  assert.equal(command.result.phase, 'active');
+  assert.deepEqual(controls, [[robot.id, { action: 'start', mode: 1, method: 'pc' }]]);
+  assert.deepEqual(calls, [['GetModeSession', []], ['GetModeSession', []]]);
+});
+
+test('V2 mode session DELETE stops through the existing control interlocks and confirms idle', async t => {
+  let session = { loaded_mode_id: 4, running: true, phase: 'active', last_error: null, revision: 4, updated_at: 100 };
+  const controls = [];
+  const { base } = await start(t, true, {
+    controlService: { async handle(id, body) { controls.push([id, body]); session = { loaded_mode_id: null, running: false, phase: 'idle', last_error: null, revision: 8, updated_at: 102 }; } },
+    callRobot: async (_ip, method) => method === 'GetModeSession' ? [true, session, method] : [true, {}, method]
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const response = await fetch(base + `/api/v2/robots/${robot.id}/mode-session`, { method: 'DELETE', headers: auth });
+  assert.equal(response.status, 202);
+  const command = await waitForCommand(base + response.headers.get('location'), auth);
+  assert.equal(command.state, 'succeeded'); assert.equal(command.result.phase, 'idle');
+  assert.deepEqual(controls, [[robot.id, { action: 'stop' }]]);
+});
+
+test('V2 mode session validates method, body and required idempotency before control work', async t => {
+  let controls = 0, robotCalls = 0;
+  const { base } = await start(t, true, {
+    controlService: { async handle() { controls++; } },
+    callRobot: async () => { robotCalls++; return [true, {}, 'unexpected']; }
+  });
+  await fetch(base + '/api/discover', { method: 'POST' });
+  const url = base + `/api/v2/robots/${robot.id}/mode-session`;
+  const headers = { ...auth, 'Content-Type': 'application/json' };
+  for (const [body, key] of [
+    [{ mode_id: 1, input_method: 'automatic' }, 'mode-session-key-0001'],
+    [{ mode_id: 4, input_method: 'gamepad' }, 'mode-session-key-0002'],
+    [{ mode_id: 19, input_method: 'automatic' }, 'mode-session-key-0003'],
+    [{ mode_id: 4, input_method: 'automatic', extra: true }, 'mode-session-key-0004'],
+    [{ mode_id: 4, input_method: 'automatic' }, undefined]
+  ]) {
+    const response = await fetch(url, { method: 'PUT', headers: { ...headers, ...(key ? { 'Idempotency-Key': key } : {}) }, body: JSON.stringify(body) });
+    assert.equal(response.status, 400, JSON.stringify(body));
+  }
+  const wrong = await fetch(url, { method: 'POST', headers, body: '{}' });
+  assert.equal(wrong.status, 405); assert.equal(wrong.headers.get('allow'), 'GET, HEAD, PUT, DELETE');
+  assert.equal(controls, 0); assert.equal(robotCalls, 0);
+});
+
 async function waitForCommand(url, headers) {
   for (let attempt = 0; attempt < 30; attempt++) {
     const response = await fetch(url, { headers });

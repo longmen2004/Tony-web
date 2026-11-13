@@ -226,6 +226,59 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
         json(200, { data: result.data }, { ETag: result.etag });
         return true;
       }
+      const modeSessionMatch = /^\/api\/v2\/robots\/([^/]+)\/mode-session$/.exec(url.pathname);
+      if (modeSessionMatch) {
+        let robotId;
+        try { robotId = decodeURIComponent(modeSessionMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        repository.requireRobot(robotId);
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          json(200, await compatibility.getModeSession(robotId));
+          return true;
+        }
+        if (request.method === 'PUT') {
+          const body = await readJson(request, config.maxBodyBytes);
+          const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+          const method = body.input_method === undefined ? 'automatic' : body.input_method;
+          if (!keys.includes('mode_id') || keys.some(key => !['mode_id', 'input_method'].includes(key)) ||
+            !Number.isInteger(body.mode_id) || body.mode_id < 1 || body.mode_id > 18 ||
+            !['automatic', 'manual_pc', 'gamepad'].includes(method) ||
+            (body.mode_id === 1 && !['manual_pc', 'gamepad'].includes(method)) ||
+            (body.mode_id !== 1 && method !== 'automatic')) {
+            throw new AppError('INVALID_REQUEST', 'Body must select mode 1 with manual_pc|gamepad, or mode 2-18 with automatic');
+          }
+          const idempotencyKey = request.headers['idempotency-key'];
+          if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 16 || idempotencyKey.length > 128) {
+            throw new AppError('INVALID_REQUEST', 'Idempotency-Key must contain 16 to 128 characters');
+          }
+          const canonical = { mode_id: body.mode_id, input_method: method };
+          const path = `/api/v2/robots/${robotId}/mode-session`;
+          const admitted = commandStore.admit({ principal, idempotencyKey,
+            fingerprint: `PUT\n${path}\n${JSON.stringify(canonical)}`, robotId, kind: 'mode_session_start',
+            work: async () => {
+              await controlService.handle(robotId, { action: 'start', mode: body.mode_id,
+                ...(body.mode_id === 1 ? { method: method === 'manual_pc' ? 'pc' : 'gamepad' } : {}) });
+              return compatibility.confirmModeSession(robotId, body.mode_id);
+            } });
+          const commandId = admitted.command.data.id;
+          json(202, admitted.command, { Location: `/api/v2/robots/${encodeURIComponent(robotId)}/commands/${commandId}`,
+            ...(admitted.reused ? { 'Idempotency-Replayed': 'true' } : {}) });
+          return true;
+        }
+        if (request.method === 'DELETE') {
+          const admitted = commandStore.admit({ principal, idempotencyKey: undefined,
+            fingerprint: `DELETE\n/api/v2/robots/${robotId}/mode-session\n`, robotId, kind: 'mode_session_stop',
+            work: async () => {
+              await controlService.handle(robotId, { action: 'stop' });
+              return compatibility.confirmModeSession(robotId, null);
+            } });
+          const commandId = admitted.command.data.id;
+          json(202, admitted.command, { Location: `/api/v2/robots/${encodeURIComponent(robotId)}/commands/${commandId}` });
+          return true;
+        }
+        response.setHeader('Allow', 'GET, HEAD, PUT, DELETE');
+        throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+      }
       const recoveryMatch = /^\/api\/v2\/robots\/([^/]+)\/recovery$/.exec(url.pathname);
       if (recoveryMatch) {
         getOnly();
