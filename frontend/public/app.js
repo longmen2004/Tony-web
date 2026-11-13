@@ -66,6 +66,8 @@ const state = {
   sequence: savedSequence(), records: savedRecords(), actionSearch: '', actionFilter: 'All', repeats: 1, catalogSearch: '',
   logs: [], lastAction: null, preview: false, streamUrl: null, behaviorMode: 5,
   modeOwned: false, robotMode:1, controlMethod:'pc', controlRunning:false,
+  // true while the robot reports Mode 1 running but not its input method (Phase 5 step 4).
+  modeInputUnknown: false,
   // Head targets start at the robot's calibrated centers (GetHardwareConfig.head_centers).
   headPan:null, headTilt:null, programStatus:null,
   // Keyboard timing of the current key press (from the gateway's start reply; see
@@ -154,7 +156,8 @@ const bodyMoving = () => motionQuiet.quiet(heldMovement.active || !!activeAction
 // Gamepad control: joystick.service walks the robot by itself, so the page cannot see
 // when the body moves. Joint reads use the same servo bus as its gait frames, so they
 // wait for the whole time Gamepad control runs (also when another tab started it).
-const gamepadRunning = () => ((state.robotMode || 1) === 1 && state.controlMethod === 'gamepad' && !!state.controlRunning)
+// A running Mode 1 whose input method is unknown may be the gamepad, so it counts too.
+const gamepadRunning = () => ((state.robotMode || 1) === 1 && (state.controlMethod === 'gamepad' || state.modeInputUnknown) && !!state.controlRunning)
   || state.programStatus?.gamepadService === 'active';
 const busQuiet = () => bodyMoving() || gamepadRunning();
 const directionLabels = { forward: 'forward', backward: 'backward', rotate_left: 'rotate left', rotate_right: 'rotate right', shift_left: 'shift left', shift_right: 'shift right' };
@@ -221,6 +224,9 @@ const modeController = createModeController({
   // user actions, after it exists. The controller itself keeps demo on V1.
   startSession: ({ mode, method, v1Start }) => v2.startModeSession({ robotId: state.robot?.id, mode, method, v1Start }),
   stopSession: ({ v1Stop }) => v2.stopModeSession({ robotId: state.robot?.id, v1Stop }),
+  // Phase 5 step 4: read-only sync with the robot's own mode lifecycle
+  // (GET /mode-session). With V1 (default) it reads nothing and returns no session.
+  readSession: () => v2.readModeSession({ robotId: state.robot?.id }),
   restarted: () => {
     if (state.demo) state.demoClient.restartProgram();
     state.board = { ...state.board, data: null, source: null, etag: null, robotId: null, epoch: null, error: 'The robot program is restarting. Press Refresh when it is ready.' };
@@ -498,7 +504,8 @@ function currentTab(page) { return page === 'status' ? state.statusTab : page ==
 // for Status it is 'positions', 'set-id' or 'servo-count'.
 function navigate(id, push = true, tab = null) {
   const page = pages.find(p => p.id === id); if (!page) return;
-  if (id !== state.page) {
+  const entering = id !== state.page;
+  if (entering) {
     releaseMovement();
     if (state.page==='control' && state.controlRunning) modeController.stop().catch(failure);
   }
@@ -509,6 +516,13 @@ function navigate(id, push = true, tab = null) {
   const path = pathFor(id, currentTab(id));
   if (push && location.pathname !== path) history.pushState({}, '', path);
   render(); window.scrollTo({ top: 0, behavior: 'instant' });
+  if (id === 'control' && entering && active()) syncModeSession();
+}
+// Control page: read the robot's own mode lifecycle once (controls/mode-controller.mjs
+// sync()). Read-only, at most one GET /mode-session per call; nothing with V1 or demo.
+// Called when a robot is selected, when Control is opened and on Refresh controller status.
+function syncModeSession() {
+  modeController.sync().then(changed => { if (changed && state.page === 'control' && !state.busy) render(); }).catch(() => {});
 }
 function updateSensorDom() {
   const axes = imuAxes(state.imu);
@@ -597,7 +611,7 @@ state.apiSession = apiSession.view();
 // Status → Positions servo read, Settings → Board connection, the Status → Set ID
 // write, Settings → Camera config (not the preview or live status), the Pose Designer
 // saved actions list and Save / Save as, Control mode Start and the stop before a
-// mode switch, and the global Stop may use API V2; nothing
+// mode switch (plus the read-only Control mode-session sync), and the global Stop may use API V2; nothing
 // else does (the Set ID Get Status/diagnostic, servo count, camera preview, Pose
 // Designer open/rename/delete/play/preview/torque/stops and every other write stay V1).
 const v2 = createV2Bridge({
@@ -980,7 +994,7 @@ async function selectRobot(id) {
   try {
     const hardware = await command('GetHardwareConfig');
     if (epoch !== state.epoch) return;
-    state.hardware = hardware; state.controlRunning = false; state.programStatus = null; state.headPan = hardware.head_centers?.servo2 ?? null; state.headTilt = hardware.head_centers?.servo1 ?? null;
+    state.hardware = hardware; state.controlRunning = false; state.modeInputUnknown = false; state.programStatus = null; state.headPan = hardware.head_centers?.servo2 ?? null; state.headTilt = hardware.head_centers?.servo1 ?? null;
     // Reconnect to an existing session after a page reload; never start/cancel it.
     if (hasCommand(state.catalog, 'GetIMUCalibrationStatus', state.hardware)) {
       try {
@@ -992,6 +1006,7 @@ async function selectRobot(id) {
     if (epoch !== state.epoch) return;
     state.selectedServo = 1; log('Robot connected', robot.ip); render(); await telemetry({ rerender: true });
     modeController.status().catch(() => {});
+    if (epoch === state.epoch) syncModeSession(); // the robot may already run a mode (page reload)
   } catch (error) { failure(error); render(); }
 }
 async function toggleDemo() {
@@ -1005,7 +1020,7 @@ async function toggleDemo() {
   if (state.demo) { state.demoClient = createDemo(); state.hardware = structuredClone(state.demoClient.hardware); state.robot = state.demoClient.robot; }
   else { state.robot = null; state.hardware = null; }
   v2.selectRobot(null); // demo, or no robot: nothing for V2 to poll
-  state.controlRunning = false; state.programStatus = null;
+  state.controlRunning = false; state.modeInputUnknown = false; state.programStatus = null;
   state.headPan = state.hardware?.head_centers?.servo2 ?? null; state.headTilt = state.hardware?.head_centers?.servo1 ?? null;
   state.keyTiming = null;
   render(); if (state.demo) { await telemetry({ rerender: true }); await modeController.status(); }

@@ -51,3 +51,17 @@ whose result matches `active` / `idle`, falls back to V1 only before anything
 was sent, and is never resent. Stop Task (V1 `reset`, which adds `stand_slow`),
 Reset, Restart, Reboot and the heartbeat stay V1. Not yet validated on
 hardware.
+
+## Step 4: frontend mode-session sync and readback
+
+Implemented behind the V2 flag (default V1, demo never reads it); details in
+`frontend-migration-map.md` ("Phase 5 step 4 status"). The Control page reads
+`GET /mode-session` once when a robot is selected, when Control is opened and
+on "Refresh controller status" (no polling, no new write). `active` shows that
+mode running without taking heartbeat ownership; for Mode 1 the input method
+is not reported, so manual controls stay off until the user stops the mode
+(unless the page started that run itself). `idle` clears stale local running
+state without sending Stop. Other phases and failed reads change nothing. An
+uncertain PUT/DELETE gets one readback: only an exact `active`/`idle` match
+confirms it; otherwise it stays outcome-unknown, is never resent and never
+falls back to V1. Not yet validated on hardware.

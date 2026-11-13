@@ -16,7 +16,7 @@ and a development-only `?api=v1` switch provide rollback until V1 retirement.
 | Pose Designer | user-action and preview RPC family | `GET/POST /actions` for the saved actions list and Save / Save as only (Phase 4 step 6, behind the flag); open, rename, delete, play, preview, release/hold/capture and both stops **stay V1** (the Pi reports acceptance only, no completion status, so `/pose-previews` and playbacks are deferred) |
 | Manual keyboard | PC movement start/renew/stop/status | `/motion/leases`, `/motion/walk`, motion events |
 | Gamepad | control start/stop plus program status | `/motion/leases` owner `gamepad`; program capability |
-| Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | Start (`PUT /mode-session`) and the stop before a mode switch (`DELETE /mode-session`) are behind the V2 flag (Phase 5 step 3); Stop Task / Reset (`stand_slow`), Restart, Reboot and the heartbeat **stay V1** |
+| Modes | `LoadFunc`, `StartFunc`, `StopFunc`, `UnloadFunc` | Start (`PUT /mode-session`) and the stop before a mode switch (`DELETE /mode-session`) are behind the V2 flag (Phase 5 step 3); the Control page syncs with `GET /mode-session` and uses it as the single readback for an uncertain Start/stop (Phase 5 step 4); Stop Task / Reset (`stand_slow`), Restart, Reboot and the heartbeat **stay V1** |
 | Mode targets | `SetPoint`, `SetThreshold`, LAB/RGB methods | **Deferred:** mode-specific target/settings resources are not in V0.1 |
 | Recovery | auto-stand/recovery status and decisions | `GET /recovery` and `POST /recovery/{id}/decisions` are behind the V2 flag; AUTO stand-up setting writes stay V1; recovery events are deferred |
 | Restart/reboot | gateway control/SSH | **Deferred:** resources are not in V0.1; advertise separate capability flags only |
@@ -51,7 +51,7 @@ Migrated (only `controls/mode-controller.mjs` `start()` and the stop inside
   `gamepad`; Modes 2-18 -> `automatic` (the method tab only matters for
   Mode 1). Anything else is refused before sending.
 - Client: `getModeSession(robotId)` (sanitized `{ loaded_mode_id, running,
-  phase, last_error }`, not used by the page yet), `startModeSession(robotId,
+  phase, last_error }`, used by the page since step 4), `startModeSession(robotId,
   { modeId, inputMethod, idempotencyKey })` (PUT, key required) and
   `stopModeSession(robotId)` (DELETE, the contract has no key here). Session
   mode sends `X-CSRF-Token` on both. Mutations, never retried; only a `202`
@@ -92,9 +92,8 @@ Not migrated (still V1), deliberately:
 - Reset, Restart program, Reboot system, AUTO stand-up, the mode heartbeat
   (`Heartbeat`), program/gamepad status, camera, movement, recovery and every
   mode-specific setting (`SetPoint`, `SetThreshold`, LAB/RGB).
-- The page does not read `GET /mode-session` yet: its running indicator is
-  still its own state, and an uncertain outcome is not resolved by a
-  readback.
+- (Superseded by step 4 below: the page now reads `GET /mode-session` to sync
+  and to check an uncertain outcome once.)
 
 Tests: `frontend/test/v2-mode-session.test.mjs` (mapping, sanitized GET, V1
 default, pre-send V1 fallback for no CSRF / no credential / unaddressable ID,
@@ -106,6 +105,72 @@ certain refusals, the real controller wired to the bridge for Start, uncertain
 Start, mode switch and uncertain switch, Stop Task / Reset still V1, demo, and
 `app.js` wiring). `v2-bridge` wiring assertions now allow `startModeSession`
 and `stopModeSession`.
+
+## Phase 5 step 4 status: Control -> mode-session sync and readback
+
+Still behind the same flag; **the default stays V1**, demo never reads it. No
+new write: only `GET /mode-session`, at most once per trigger, no polling.
+
+- Bridge `readModeSession({ robotId })` -> `{ session, source }`. `session`
+  is the sanitized `{ loaded_mode_id, running, phase, last_error }` or `null`.
+  Not in mode `v2` / unaddressable ID: `source: 'v1'`, nothing sent. A failed
+  or unreadable read (401/403 also switch later requests to V1): `null`,
+  never retried, **no V1 fallback** (V1 has no authoritative lifecycle read;
+  "not known" keeps the page's own state, so a failure never asserts running
+  or idle). Exact-state helpers `modeSessionIsActive(session, mode)` and
+  `modeSessionIsIdle(session)` are shared with the write confirmation.
+- Controller `sync()` (injected hook `readSession`, wired once in `app.js`;
+  the controller still imports nothing V2). Called when a robot is selected
+  (after its hardware read, e.g. after a page reload), when the Control page
+  is opened, and by "Refresh controller status". Skipped in demo, while a
+  request is busy or a mode switch waits; the answer is ignored if a write,
+  switch or robot change happened meanwhile.
+  - `active` + `running` + a mode: the page shows that mode selected and
+    running. It does **not** take heartbeat ownership (`modeOwned` stays false,
+    no heartbeat is started). For Mode 1 the GET has no input method, so the
+    page keeps its method only for the Mode 1 run it started itself; otherwise
+    `state.modeInputUnknown` is set: Manual PC keyboard/body/head controls are
+    off, neither tab is shown as selected, the camera says "Input method
+    unknown", gamepad-style bus quiet applies, and a notice asks the user to
+    press Stop before choosing Manual PC or Gamepad (choosing a tab stops the
+    running mode first, as any selection change does).
+  - `idle` + not running + no mode: a stale local "running"/ownership is
+    cleared (heartbeat timer stopped, Mode 2/4 drafts and pending recovery
+    approval forgotten). **No Stop is sent.**
+  - Any other phase (`loading`, `ready`, `starting`, `stopping`, `failed`),
+    an inexact combination, or no session: nothing changes.
+  - Because a mode found running is shown as running, the existing page rules
+    for a running mode apply to it (leaving Control sends the V1 Stop Task;
+    selecting another mode stops it first).
+- Uncertain Start/stop reconciliation (`runModeCommand`): every
+  `V2_MODE_OUTCOME_UNKNOWN` after the PUT/DELETE may have been sent (lost
+  reply, 5xx, unreadable 202, vanished command, poll budget, terminal
+  `outcome_unknown` or unknown failure, success with a mismatching result) is
+  followed by **one** `GET /mode-session`:
+  - PUT: success (`reconciled: true`) only if it shows the requested mode
+    `active` and `running`.
+  - DELETE: success only if it shows `idle`, not running, no loaded mode.
+  - Otherwise it stays `V2_MODE_OUTCOME_UNKNOWN` with `details.readback`
+    `'mismatch'` or `'unavailable'` (read failed, or V2 no longer in use, e.g.
+    the session was refused while polling).
+  - The PUT/DELETE is never resent and no V1 request follows. Certain
+    refusals and confirmed successes do not read back.
+- Unchanged: Stop Task / Reset (`stand_slow`), Restart, Reboot, the heartbeat,
+  camera, movement, recovery, AUTO stand-up and mode settings.
+
+Tests: `frontend/test/v2-mode-session-sync.test.mjs` (bridge read: V1 sends
+nothing, sanitized V2 read, failed read is null with one GET and no V1;
+exact-state helpers; initial active and idle sync; active Mode 1 with unknown
+input method including the rendered notice and stop-first tab choice; a
+page-started Mode 1 keeps its method; another active mode replaces the local
+one; stale running cleared by idle with no Stop; transitional / failed /
+unreadable reads change nothing; late answers and busy are ignored;
+uncertain PUT resolved by a matching GET; uncertain DELETE resolved by idle;
+mismatched or failed readback stays unknown with one write, one read and no
+V1; certain refusals do not read back; a refused session while polling
+reads nothing back; V1 and demo unchanged; `app.js` wiring). `v2-bridge`
+wiring assertions now allow `readModeSession`. Not yet validated on
+hardware.
 
 ## Phase 2 status
 

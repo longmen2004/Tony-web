@@ -25,7 +25,10 @@
 // before a mode switch (Phase 5 step 3: one PUT/DELETE /mode-session reconciled
 // by GET /commands/{id}; never followed by a V1 request or a retry once it may
 // have left the browser). Stop Task / Reset (stand_slow), Restart, Reboot, the
-// heartbeat and mode settings stay V1.
+// heartbeat and mode settings stay V1. readModeSession(...), the read-only
+// Control page sync with the Pi's authoritative lifecycle (Phase 5 step 4: one
+// GET /mode-session, no V1 fallback, null when not known); the same single GET
+// is the readback that may confirm an uncertain mode Start/Stop.
 // Everything else on the page stays on V1.
 //
 // Routing:
@@ -302,6 +305,9 @@ const MODE_START_UNKNOWN = mode => [`API V2 did not confirm that Mode ${mode} st
   'It may be running: press Stop and check the robot before starting again. It was not sent again.'];
 const MODE_STOP_UNKNOWN = ['API V2 did not confirm that the previous mode stopped',
   'It may still be running, so the selection was not changed. Press Stop and check the robot. It was not sent again.'];
+// Exact authoritative states (GET /mode-session or a command result).
+export const modeSessionIsActive = (session, mode) => !!session && session.loaded_mode_id === mode && session.running === true && session.phase === 'active';
+export const modeSessionIsIdle = session => !!session && session.loaded_mode_id === null && session.running === false && session.phase === 'idle';
 
 // Recovery V2 keeps the existing monitor's Pi/V1 shape. source_phase carries
 // the detailed Pi phase; the standardized phase is only a fallback.
@@ -836,12 +842,27 @@ export function createV2Bridge({
   //                        unreadable 202, vanished command, poll budget,
   //                        outcome_unknown, any other failure, or a success
   //                        whose result does not match.
+  // Before an outcome-unknown error is reported, the bridge reads
+  // GET /mode-session ONCE (Phase 5 step 4). Only an exact match - matches()
+  // true - turns it into a success (`reconciled: true`). A different state, a
+  // failed read or V2 no longer in use keeps it unknown. The PUT/DELETE itself
+  // is never resent and no V1 request follows.
   async function runModeCommand({ robotId, v1, send, matches, unknownText, refusedText }) {
     if (typeof v1 !== 'function') throw new TypeError('A V1 request function is required');
     const { mode } = route();
     if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return { data: await v1(), source: 'v1' };
     const [headline, advice] = unknownText;
     const unknown = why => modeError('V2_MODE_OUTCOME_UNKNOWN', `${headline}${why || ''}. ${advice}`, true);
+    // One safe readback for an uncertain write; returns a success or throws `uncertain`.
+    async function readBack(uncertain, commandId = null) {
+      const session = await readSessionOnce(robotId);
+      if (session && matches(session)) return { data: session, source: 'v2', commandId, reconciled: true };
+      const readback = session ? 'mismatch' : 'unavailable';
+      const reason = `${uncertain.message} ${session
+        ? 'A mode status read did not show the expected state either.'
+        : 'The mode status could not be read back either.'}`;
+      throw Object.assign(new Error(reason), { code: uncertain.code, details: { reason, outcomeUnknown: true, readback } });
+    }
     let admitted;
     try {
       admitted = await send(client);
@@ -853,21 +874,52 @@ export function createV2Bridge({
         emit();
         throw modeError('V2_MODE_REFUSED', `${refusedText}: API V2 refused the session (${error.status}). It was not sent through V1.`, false);
       }
-      if (error?.status === 0 || error?.status >= 500 || error?.outcome === 'unknown' || error?.outcome === 'partial') throw unknown();
+      if (error?.status === 0 || error?.status >= 500 || error?.outcome === 'unknown' || error?.outcome === 'partial') return readBack(unknown());
       throw modeError('V2_MODE_REFUSED', `${refusedText}: ${safeText(error?.message) || safeCode(error?.code)}`, false);
     }
-    const command = await awaitCommand(robotId, admitted.commandId, admitted.command, modeSessionPollBudgetMs, unknown);
+    let command;
+    try {
+      command = await awaitCommand(robotId, admitted.commandId, admitted.command, modeSessionPollBudgetMs, unknown);
+    } catch (error) {
+      if (error?.code === 'V2_MODE_OUTCOME_UNKNOWN') return readBack(error, admitted.commandId);
+      throw error;
+    }
     if (command.state === 'succeeded' && command.outcome === 'executed') {
       const session = modeSessionFrom(command.result);
       if (session && matches(session)) return { data: session, source: 'v2', commandId: command.id };
-      throw unknown(': the robot did not report the expected mode state');
+      return readBack(unknown(': the robot did not report the expected mode state'), command.id);
     }
     const code = safeCode(command.problem?.code);
     const title = safeText(command.problem?.title);
     if (command.state !== 'outcome_unknown' && (command.outcome === 'not_executed' || command.outcome === 'rejected') && MODE_SESSION_CERTAIN.has(code)) {
       throw modeError('V2_MODE_REFUSED', `${refusedText}: ${title || code}`, false);
     }
-    throw unknown(title ? `: ${title} (${code})` : ` (${code})`);
+    return readBack(unknown(title ? `: ${title} (${code})` : ` (${code})`), command.id);
+  }
+
+  // One GET /mode-session, or null (not in V2, disposed, read failed, or an
+  // unreadable answer). Never retried here and never answered by V1: V1 has no
+  // authoritative lifecycle read, and a guess must never be reported as state.
+  async function readSessionOnce(robotId) {
+    const current = !disposed && route().mode === 'v2' ? getClient() : null;
+    if (!current || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return null;
+    try {
+      return await current.getModeSession(robotId);
+    } catch (error) {
+      if (noteAuthFailure(error)) emit();
+      return null;
+    }
+  }
+
+  // Control page sync (Phase 5 step 4): the Pi's authoritative mode lifecycle.
+  // Read-only. Returns { session, source }: session is the sanitized
+  // { loaded_mode_id, running, phase, last_error } from V2, or null when V2 is
+  // not used for this robot (source 'v1') or the read failed (source 'v2'). A
+  // null session means "not known": the page keeps its own state.
+  async function readModeSession({ robotId } = {}) {
+    const { mode } = route();
+    if (disposed || mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) return { session: null, source: 'v1' };
+    return { session: await readSessionOnce(robotId), source: 'v2' };
   }
 
   // Start the selected mode. `mode`/`method` use the page's names (see
@@ -880,7 +932,7 @@ export function createV2Bridge({
         if (!target) throw Object.assign(new Error('Choose one of the 18 modes and Manual PC or Gamepad.'), { status: 0, code: 'invalid_request' });
         return current.startModeSession(robotId, { modeId: target.mode_id, inputMethod: target.input_method, idempotencyKey: randomUUID() });
       },
-      matches: session => session.loaded_mode_id === target.mode_id && session.running === true && session.phase === 'active',
+      matches: session => modeSessionIsActive(session, target.mode_id),
       unknownText: MODE_START_UNKNOWN(mode), refusedText: `Mode ${mode} did not start`
     });
   }
@@ -890,7 +942,7 @@ export function createV2Bridge({
     return runModeCommand({
       robotId, v1: v1Stop,
       send: current => current.stopModeSession(robotId),
-      matches: session => session.loaded_mode_id === null && session.running === false && session.phase === 'idle',
+      matches: modeSessionIsIdle,
       unknownText: MODE_STOP_UNKNOWN, refusedText: 'The previous mode was not stopped'
     });
   }
@@ -1132,6 +1184,7 @@ export function createV2Bridge({
     changeServoId,
     startModeSession,
     stopModeSession,
+    readModeSession,
     stop,
     dispose() {
       disposed = true;

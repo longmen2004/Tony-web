@@ -1,6 +1,6 @@
 import { esc, icon } from '../ui-core.mjs';
 import { disabled, panelHead } from '../shared/view-helpers.mjs';
-import { selectedMode } from '../controls/modes.mjs';
+import { selectedMode, mode1InputUnknown } from '../controls/modes.mjs';
 import { ballOverlay } from './mode-settings.mjs';
 import { lineOverlay } from './line-following.mjs';
 
@@ -9,7 +9,7 @@ import { lineOverlay } from './line-following.mjs';
 export function controlCamera(state, options = {}) {
   const status = state.preview ? state.demo ? 'SIMULATED CAMERA' : state.cameraError ? 'STREAM UNAVAILABLE' : 'LIVE CAMERA' : 'CAMERA STANDBY';
   const mode = selectedMode(state);
-  const source = mode.id === 1 ? state.controlMethod === 'gamepad' ? 'Physical gamepad' : 'Manual PC' : mode.name;
+  const source = mode.id === 1 ? mode1InputUnknown(state) ? 'Input method unknown' : state.controlMethod === 'gamepad' ? 'Physical gamepad' : 'Manual PC' : mode.name;
   return `<section class="panel control-camera">
     ${panelHead('Robot camera', `${esc(source)} · ${state.controlRunning?'function output':'preview'}`, `<span class="tag">${status}</span>`)}
     <div class="control-camera-view ${(state.robotMode === 2 && state.ballSelection?.armed) || (state.robotMode === 4 && state.lineSelection?.armed) ? 'selecting' : ''}" data-camera-target>

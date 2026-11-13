@@ -37,6 +37,10 @@ export function createModeController(ctx) {
     // given V1 function itself when V2 cannot be used. Left out (tests, demo):
     // the V1 /control request is sent directly, exactly as before.
     startSession = null, stopSession = null,
+    // readSession() reads the robot's own mode lifecycle (read-only) and resolves
+    // { session } where session is { loaded_mode_id, running, phase } or null
+    // ("not known"). Left out (tests, demo, V1): sync() does nothing.
+    readSession = null,
     now = () => Date.now(),
     readNumber = id => Number(document.querySelector(`#${id}`)?.value),
     api = requestApi
@@ -80,6 +84,45 @@ export function createModeController(ctx) {
     stopHeartbeat();
     state.controlRunning = false;
     state.modeOwned = false;
+    state.modeInputUnknown = false;
+  }
+
+  // Match the page to the robot's own mode lifecycle (page opened, robot
+  // selected, Refresh). Read-only: it never sends Start, Stop or a heartbeat.
+  //   active + running -> show that mode running. The read does not say which
+  //     Mode 1 input method is in use, so the page keeps its method only if it
+  //     started this same Mode 1 run itself; otherwise state.modeInputUnknown
+  //     keeps Manual PC / Gamepad controls off until the user stops the mode.
+  //   idle             -> forget a stale local "running" (nothing is sent).
+  //   anything else, a failed read, or no V2 -> the page keeps its own state.
+  // The answer is ignored if anything else happened meanwhile (a write, a mode
+  // switch, another robot).
+  async function sync() {
+    if (state.demo || !readSession || !state.robot || state.busy || switching) return false;
+    const robotId = state.robot.id, revision = state.revision;
+    let session = null;
+    try { session = (await readSession())?.session ?? null; } catch { session = null; }
+    if (!session || state.demo || state.robot?.id !== robotId || state.revision !== revision || state.busy || switching) return false;
+    const idle = session.phase === 'idle' && session.running === false && session.loaded_mode_id === null;
+    const active = session.phase === 'active' && session.running === true && Number.isInteger(session.loaded_mode_id);
+    if (idle) {
+      if (!state.controlRunning && !state.modeOwned && !state.modeInputUnknown) return false;
+      invalidateRecovery(); invalidateSelection(); invalidateLine();
+      stopHeartbeat();
+      state.controlRunning = false; state.modeOwned = false; state.modeInputUnknown = false;
+      return true;
+    }
+    if (!active) return false;
+    const mode = session.loaded_mode_id;
+    // This page's own run of the same mode: nothing new to learn.
+    if (state.controlRunning && state.robotMode === mode) return false;
+    invalidateSelection(); invalidateLine(); // points picked for another selection
+    state.robotMode = mode; state.behaviorMode = mode; state.controlRunning = true;
+    // Not started by this page: no heartbeat ownership, and for Mode 1 the
+    // input method is unknown.
+    stopHeartbeat(); state.modeOwned = false;
+    state.modeInputUnknown = mode === 1;
+    return true;
   }
 
   // While a function runs, the robot's stream shows that function's processed output.
@@ -280,7 +323,7 @@ export function createModeController(ctx) {
       case 'confirm-auto': return confirmAuto();
       case 'confirm-restart': return confirmRestart();
       case 'confirm-reboot': return confirmReboot();
-      case 'program-status': try { await status(); render(); } catch (error) { toast(error.message, 'error'); } return;
+      case 'program-status': try { await sync(); await status(); render(); } catch (error) { toast(error.message, 'error'); } return;
       case 'mode-lab-load': return runWrite('Read LAB profiles', loadLAB);
       case 'mode-target': return applyTarget();
       case 'mode-lab-apply': {
@@ -294,7 +337,7 @@ export function createModeController(ctx) {
     }
   }
 
-  return { operation, select, start, stop, reset, status };
+  return { operation, select, start, stop, reset, status, sync };
 }
 
 // Operations handled by this controller (app.js forwards these data-op values here).

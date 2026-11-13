@@ -34,5 +34,9 @@ export const activeModes = robotModes.filter(mode => ACTIVE_MODE_IDS.includes(mo
 
 export function selectedMode(state) { return robotModes.find(mode => mode.id === state.robotMode) || robotModes[0]; }
 // Manual PC inputs are live: Control page, mode 1, PC tab, started, and NOT paused by
-// a fall recovery (controls/recovery-monitor.mjs sets state.recoveryLock).
-export function manualPC(state) { return state.page === 'control' && (state.robotMode || 1) === 1 && (state.controlMethod || 'pc') === 'pc' && !!state.controlRunning && !state.recoveryLock; }
+// a fall recovery (controls/recovery-monitor.mjs sets state.recoveryLock), and the
+// input method is known (state.modeInputUnknown: Mode 1 found running on the robot
+// without the page knowing whether it is Manual PC or Gamepad).
+export function manualPC(state) { return state.page === 'control' && (state.robotMode || 1) === 1 && (state.controlMethod || 'pc') === 'pc' && !!state.controlRunning && !state.recoveryLock && !state.modeInputUnknown; }
+// Mode 1 runs on the robot, but the page does not know with which input method.
+export function mode1InputUnknown(state) { return (state.robotMode || 1) === 1 && !!state.controlRunning && !!state.modeInputUnknown; }

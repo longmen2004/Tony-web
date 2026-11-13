@@ -10,7 +10,7 @@ import { icon, esc, hasCommand } from '../ui-core.mjs';
 import { ready } from '../shared/view-helpers.mjs';
 import { connectionNotice } from '../shared/connection-notice.mjs';
 import { controlCamera } from '../components/control-camera.mjs';
-import { activeModes, modeGroups, modeIcons, selectedMode } from '../controls/modes.mjs';
+import { activeModes, modeGroups, modeIcons, selectedMode, mode1InputUnknown } from '../controls/modes.mjs';
 import { modeSettings } from '../components/mode-settings.mjs';
 import { lineStepper } from '../components/line-following.mjs';
 import { recoveryStatus } from '../components/recovery-status.mjs';
@@ -28,8 +28,9 @@ const cardHead = (title, note = '') => `<div class="m1-card-head"><h3>${title}</
 
 // Manual PC: body pad (3 × 3). Enabled only after Start and not during a fall recovery.
 function bodyCard(state) {
-  // Paused while the robot recovers from a fall (state.recoveryLock); Stop stays available.
-  const disabled = !state.controlRunning || state.busy || state.recoveryLock ? 'disabled' : '';
+  // Paused while the robot recovers from a fall (state.recoveryLock) or while the
+  // running Mode 1 input method is unknown; Stop stays available.
+  const disabled = !state.controlRunning || state.busy || state.recoveryLock || state.modeInputUnknown ? 'disabled' : '';
   return `<section class="m1-card m1-body">${cardHead('Body', 'hold a key · click = one step')}
     <div class="m1-pad">
       <button data-op="walk" data-direction="rotate_left" aria-label="Rotate left" ${disabled}><span>↶</span><kbd>A</kbd></button>
@@ -49,7 +50,7 @@ function bodyCard(state) {
 
 // Manual PC: head pad. Needs the robot's calibrated head centers (GetHardwareConfig.head_centers).
 function headCard(state) {
-  const disabled = !state.controlRunning || state.busy || state.recoveryLock ? 'disabled' : '';
+  const disabled = !state.controlRunning || state.busy || state.recoveryLock || state.modeInputUnknown ? 'disabled' : '';
   const headDisabled = disabled || !hasCommand(state.catalog, 'set_pwm_servo', state.hardware) || !state.hardware?.head_centers ? 'disabled' : '';
   // Center uses the robot's CenterHead command, which moves to the saved center.
   const centerDisabled = disabled || !hasCommand(state.catalog, 'CenterHead', state.hardware) ? 'disabled' : '';
@@ -86,16 +87,25 @@ function speedCard(state) {
 
 // Mode 1 "Control" has two tabs: Manual PC and Gamepad (a physical controller on the robot).
 // Redesign: the tabs sit in the mode heading, next to Start.
+// When the running method is unknown neither tab is shown as selected; clicking one
+// stops the running mode first (like any selection change), then Start is needed.
 function inputTabs(state) {
-  const gamepad = state.controlMethod === 'gamepad';
+  const unknown = mode1InputUnknown(state);
+  const gamepad = !unknown && state.controlMethod === 'gamepad', pc = !unknown && !gamepad;
   return `<div class="input-methods" role="group" aria-label="Control method">
-    <button data-control-method="pc" aria-pressed="${!gamepad}" class="${!gamepad ? 'selected' : ''}">Manual PC</button>
+    <button data-control-method="pc" aria-pressed="${pc}" class="${pc ? 'selected' : ''}">Manual PC</button>
     <button data-control-method="gamepad" aria-pressed="${gamepad}" class="${gamepad ? 'selected' : ''}">Gamepad</button>
   </div>`;
+}
+// Shown when the robot reports Mode 1 running but not its input method.
+function inputUnknownNotice(state) {
+  if (!mode1InputUnknown(state)) return '';
+  return `<p class="kick-ball-warning" role="status" id="mode-input-unknown"><strong>Mode 1 is running on the robot, but the page does not know whether it uses Manual PC or Gamepad.</strong> Keyboard and on-screen movement controls are off. Press <strong>■ Stop</strong>, then choose Manual PC or Gamepad and press Start.</p>`;
 }
 // Camera overlay for Mode 1: key hints (Manual PC) and the live movement status,
 // which app.js keeps up to date (#held-movement-status, updateHeldStatus).
 function mode1Overlay(state) {
+  if (mode1InputUnknown(state)) return '<div class="m1-overlay"><span class="m1-chip accent">Input method unknown · controls off</span></div>';
   if (state.controlMethod === 'gamepad') return '<div class="m1-overlay"><span class="m1-chip accent">Gamepad in control · keyboard disabled</span></div>';
   return `<div class="m1-overlay"><span class="m1-keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk · <kbd>Shift</kbd> sideways · <kbd>←↑→↓</kbd> head</span><span id="held-movement-status" class="m1-chip accent" aria-live="polite"></span></div>`;
 }
@@ -252,6 +262,7 @@ export function control(state) {
           <span class="mode-status ${state.controlRunning?'running':''}" id="mode-status">${state.controlRunning?'Started':'Ready'}</span>
           <button class="button primary" data-op="mode-start" ${!connected||busy||state.controlRunning?'disabled':''}>${icon('play')} Start</button>
         </div>
+        ${inputUnknownNotice(state)}
         ${RECOVERY_MODES.includes(mode.id) ? recoveryStatus(state, { supported: canApprove(state) }) : ''}
         ${mode.id===1 ? mode1Stage(state) : mode.id===2 ? mode2Stage(state) : mode.id===4 ? mode4Stage(state) : mode.id===5 ? cameraFirstStage(state, colorTrackingPanel(state), colorTrackingStepper(state)) : [3,6,7].includes(mode.id) ? cameraFirstStage(state, modeSettings(state)) : `<div class="mode-stage">
           ${controlCamera(state)}
