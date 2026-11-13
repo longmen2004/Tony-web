@@ -4,6 +4,7 @@ const { loadConfig } = require("./config.cjs");
 const createWebServer = require("./server.cjs");
 const { createRobotApi } = require("./clients/robotApi.cjs");
 const { discoverRobots } = require("./clients/discovery.cjs");
+const { withIdentityFallback } = require("./clients/identityProbe.cjs");
 const { createRobotRepository } = require("./repositories/robotRepository.cjs");
 const { createRobotService } = require("./services/robotService.cjs");
 const { createCommandService } = require("./services/commandService.cjs");
@@ -22,12 +23,21 @@ function createApplication(options = {}) {
   const callRobot = options.callRobot || createRobotApi({ port: config.robotApiPort, timeoutMs: config.rpcTimeoutMs });
   // "Add by address" (Connect page) sends the same discovery packet to one private IPv4
   // address instead of the LAN broadcast; the robot's own reply identifies it.
-  const discover = options.discover || ((scan = {}) => discoverRobots({
+  // When UDP gets no reply from that address, the read-only GetRobotIdentity
+  // JSON-RPC call is tried instead (see clients/identityProbe.cjs).
+  // options.discover replaces the whole discovery step (fallback included);
+  // options.discoverUdp replaces only the UDP part, so tests keep the real fallback.
+  const discoverUdp = options.discoverUdp || ((scan = {}) => discoverRobots({
     port: config.discoveryPort,
     timeoutMs: config.discoveryTimeoutMs,
     broadcastAddresses: scan.address ? [scan.address] : config.broadcastAddresses,
     interfaceAddress: scan.address ? undefined : config.interfaceAddress
   }));
+  const discover = options.discover || withIdentityFallback({
+    discoverUdp,
+    callRobot,
+    timeoutMs: config.identityProbeTimeoutMs
+  });
   const robotService = createRobotService({ repository, discover });
   const commandService = createCommandService({ repository, callRobot, rpcTimeoutMs: config.rpcTimeoutMs });
   const traceFile = config.movementTracePath ? fs.createWriteStream(config.movementTracePath, { flags: "a" }) : null;

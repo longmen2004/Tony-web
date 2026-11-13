@@ -94,6 +94,8 @@ function loadConfig(env = process.env) {
     rpcTimeoutMs: integer("RPC_TIMEOUT_MS", 5000, 100, 120000),
     discoveryPort: integer("DISCOVERY_PORT", 9027, 1, 65535),
     discoveryTimeoutMs: integer("DISCOVERY_TIMEOUT_MS", 3000, 100, 30000),
+    // Find by address: time limit for the GetRobotIdentity call made when UDP gets no reply.
+    identityProbeTimeoutMs: integer("IDENTITY_PROBE_TIMEOUT_MS", 2000, 100, 30000),
     broadcastAddresses,
     interfaceAddress,
     scanIntervalMs: integer("SCAN_INTERVAL_MS", 10000, 0, 3600000),

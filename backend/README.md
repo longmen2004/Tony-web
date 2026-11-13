@@ -35,6 +35,7 @@ Copy-Item -LiteralPath .env.example -Destination .env
 | DISCOVERY_TIMEOUT_MS | 3000 | Time to collect discovery replies |
 | DISCOVERY_BROADCAST_ADDRESSES | blank | Comma-separated broadcast targets; blank calculates them from active IPv4 adapters |
 | DISCOVERY_INTERFACE_ADDRESS | blank | Optional local IPv4 adapter address |
+| IDENTITY_PROBE_TIMEOUT_MS | 2000 | Find by address: time limit for the `GetRobotIdentity` fallback call |
 | SCAN_INTERVAL_MS | 10000 | Background discovery interval; 0 disables automatic scans |
 | ROBOT_TTL_MS | 30000 | Time since the last discovery reply before a robot becomes stale |
 | FRONTEND_ORIGIN | blank | Optional exact origin of a separate frontend, such as http://localhost:5173 |
@@ -45,6 +46,14 @@ On the current LAN, an explicit broadcast target is `192.168.0.255`.
 A selected interface and broadcast target must belong to the same subnet.
 Discovery sends `LOBOT_NET_DISCOVER` three times and reads `MODEL_VERSION:ID` replies.
 The sender's address supplies the robot IP. Nothing is installed on the Pi.
+
+Find by address (`POST /api/discover` with `{"address": "<private IPv4>"}`) first
+sends the same packet to that one address. If no UDP reply comes from that
+address, the gateway makes one read-only JSON-RPC call to the robot,
+`GetRobotIdentity([])`, and accepts only
+`[true, {id, model, version, machine_type}, "GetRobotIdentity"]` with the same
+ID, model and version rules as a UDP reply. A timeout, error or unexpected
+answer counts as "no reply". Broadcast scans never make this call.
 
 This gateway has no user login and defaults to localhost. Keep it local unless
 access control is provided by your deployment. API key methods return sensitive
