@@ -21,6 +21,7 @@ import { createBallSelection, freshBallSelection, clearBallSelection, applyBlock
 import { createLineSelection, freshLineSelection, lineApplyBlocker } from './controls/line-selection.mjs';
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale, cameraFromReply } from './controls/camera-settings.mjs';
 import { createPoseDesigner, freshDesigner } from './controls/pose-designer.mjs';
+import { loadBoardChoice, pickBoard, saveBoardChoice, freshBoardChoice } from './controls/board-choice.mjs';
 import { SEQUENCE_KEY, cleanSequence, addStep, removeStep, moveStep, setTimes, resolveSteps } from './controls/sequence.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
 // Only the robot list, the selected robot's presence/capabilities (read-only, Phase 4
@@ -63,6 +64,8 @@ const state = {
   busy: false, polling: false, epoch: 0, revision: 0, latency: null, syncedAt: null,
   selectedServo: 1, servoDraft: null, stepSize: 'small', modelView: 'front',
   // Actions → Sequence (controls/sequence.mjs): action shortcuts played in a row; this browser only.
+  // Settings → Board connection: controller board chosen in this browser (no Pi API yet).
+  boardChoice: loadBoardChoice(),
   sequence: savedSequence(), records: savedRecords(), actionSearch: '', actionFilter: 'All', repeats: 1, catalogSearch: '',
   logs: [], lastAction: null, preview: false, streamUrl: null, behaviorMode: 5,
   modeOwned: false, robotMode:1, controlMethod:'pc', controlRunning:false,
@@ -1309,6 +1312,9 @@ async function perform(op, button) {
     case 'setup-get-status': if (state.busy) return; return servoSetup.getStatus();
     case 'servo-count-load': return runWrite('Read servo count', loadServoCount, { message: 'Servo count read from the robot.' });
     // ---- Settings → Board connection ----
+    case 'board-pick': state.boardChoice = pickBoard(state.boardChoice, button.dataset.board); render(); return;
+    case 'board-choice-discard': state.boardChoice = { ...state.boardChoice, draft: null }; render(); return;
+    case 'board-choice-save': state.boardChoice = saveBoardChoice(state.boardChoice); toast('Board choice saved in this browser. It is not sent to the robot yet.'); render(); return;
     case 'board-load': state.board.epoch = null; await loadBoard(); render(); return;
     case 'board-save': return saveBoard();
     // ---- Settings → Camera ----

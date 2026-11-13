@@ -44,7 +44,7 @@ test("HTTP exposes discovery, robots, catalog, health and command workflow", asy
   assert.ok(!calls.includes("Heartbeat"));
   const legacy = await fetch(base + "/discover");
   assert.deepEqual((await legacy.json()).ips, [robot.ip]);
-  for (const asset of ["/", "/index.html", "/robots.html", "/motion.html", "/controls.html", "/control", "/actions", "/actions/pose-designer", "/pose-designer.css", "/studio.css", "/controls/sequence.mjs", "/components/sequence-panel.mjs", "/vision", "/settings", "/settings/imu-calibration", "/settings/board-connection", "/settings/camera", "/status", "/status/set-id", "/status/servo-count", "/status.css", "/demo-timing.mjs", "/app.js", "/ui-core.mjs", "/views.mjs", "/demo.mjs", "/Style.css", "/tokens.css", "/pageStyle.css", "/robot.svg", "/robot-studio.svg", "/mark.svg"]) {
+  for (const asset of ["/", "/index.html", "/robots.html", "/motion.html", "/controls.html", "/control", "/actions", "/actions/pose-designer", "/pose-designer.css", "/studio.css", "/controls/board-choice.mjs", "/components/board-select.mjs", "/imag/boards/hiwonder-rasadapter.jpg", "/controls/sequence.mjs", "/components/sequence-panel.mjs", "/vision", "/settings", "/settings/imu-calibration", "/settings/board-connection", "/settings/camera", "/status", "/status/set-id", "/status/servo-count", "/status.css", "/demo-timing.mjs", "/app.js", "/ui-core.mjs", "/views.mjs", "/demo.mjs", "/Style.css", "/tokens.css", "/pageStyle.css", "/robot.svg", "/robot-studio.svg", "/mark.svg"]) {
     const response = await fetch(base + asset);
     assert.equal(response.status, 200);
     assert.ok((await response.text()).length > 0);

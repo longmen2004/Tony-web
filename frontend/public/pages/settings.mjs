@@ -12,6 +12,7 @@ import { imuCalibration } from '../components/imu-calibration.mjs';
 import { feedbackPanel } from '../components/feedback-panel.mjs';
 import { boardPanel } from '../components/board-communication.mjs';
 import { cameraPanel } from '../components/camera-settings.mjs';
+import { boardSelectPanel } from '../components/board-select.mjs';
 import { apiSessionPanel } from '../components/api-session.mjs';
 
 // Sections of the General tab, shown under "General" in the Settings menu as jump links.
@@ -28,7 +29,7 @@ export function settings(state) {
   const sections = current === 'general' ? `<div class="settings-subnav-sections">${generalSections.map(([id, label]) => `<a href="#${id}">${esc(label)}</a>`).join('')}</div>` : '';
   const menu = `<nav class="settings-tabs settings-subnav" aria-label="Settings sections">${link(settingsTabs[0])}${sections}${settingsTabs.slice(1).map(link).join('')}</nav>`;
   const body = current === 'imu' ? imuCalibration(state)
-    : current === 'board' ? `<div class="settings-single">${boardPanel(state)}</div>`
+    : current === 'board' ? `<div class="settings-single">${boardSelectPanel(state)}${boardPanel(state)}</div>`
     : current === 'camera' ? `<div class="settings-single">${cameraPanel(state)}</div>`
     : generalSettings(state);
   return `${connectionNotice(state)}<div class="settings-shell">${menu}<div class="settings-body">${body}</div></div>`;

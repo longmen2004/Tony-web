@@ -77,7 +77,11 @@ function createRoutes({ config, repository, robotService, commandService, manual
     "/imag/robot_front.jpg": ["imag/robot_front.jpg", "image/jpeg"],
     "/imag/robot_back.jpg": ["imag/robot_back.jpg", "image/jpeg"],
     "/imag/robot_left.jpg": ["imag/robot_left.jpg", "image/jpeg"],
-    "/imag/robot_right.jpg": ["imag/robot_right.jpg", "image/jpeg"]
+    "/imag/robot_right.jpg": ["imag/robot_right.jpg", "image/jpeg"],
+    // Settings → Board connection: controller board photos.
+    "/imag/boards/hiwonder-bus-servo-controller.jpg": ["imag/boards/hiwonder-bus-servo-controller.jpg", "image/jpeg"],
+    "/imag/boards/hiwonder-rasadapter.jpg": ["imag/boards/hiwonder-rasadapter.jpg", "image/jpeg"],
+    "/imag/boards/waveshare-bus-servo-adapter-a.jpg": ["imag/boards/waveshare-bus-servo-adapter-a.jpg", "image/jpeg"]
   };
   // Explicit module list: serve the frontend's files without exposing other folders.
   const frontendModules = [
@@ -92,6 +96,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'controls/recovery-monitor.mjs', 'components/recovery-status.mjs', 'components/recovery-panel.mjs', 'components/feedback-panel.mjs',
     // Status page, servo setup, board connection and per-action durations.
     'pages/status.mjs', 'components/servo-diagram.mjs', 'components/servo-setup.mjs', 'components/board-communication.mjs',
+    'controls/board-choice.mjs', 'components/board-select.mjs',
     'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs',
     // Settings → Camera source (USB / CSI) and preview close.
     'components/camera-settings.mjs', 'controls/camera-settings.mjs',

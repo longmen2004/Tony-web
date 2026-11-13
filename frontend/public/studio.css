@@ -416,3 +416,29 @@ input[readonly], input:disabled, select:disabled { background: var(--surface-3);
 .m2-guide .gesture-limits, .m2-guide .face-limits, .m2-guide .tag-limits { margin: 0; font-size: 12px; color: var(--text-3); }
 .m5-guide .kick-ball-fields { grid-template-columns: 1fr 1fr; }
 .m5-guide [aria-label="Apply"] .kick-ball-fields { grid-template-columns: 1fr; }
+
+/* ---------- Settings → Board connection: choose the controller board (slide 09D) ---------- */
+.board-select .panel-heading .tag { flex-shrink: 0; }
+.board-groups { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
+.board-group { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); }
+.board-group-head { display: flex; align-items: baseline; gap: 8px; padding: 0 4px; }
+.board-group-head strong { font-size: 12px; letter-spacing: .1em; }
+.board-group-head span { font-size: 11px; color: var(--text-3); }
+.board-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+.board-card { position: relative; display: flex; flex-direction: column; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: border-color .15s, background .15s; }
+.board-card:hover { border-color: var(--primary-border); }
+.board-card.picked { border: 2px solid var(--primary); background: var(--primary-soft); }
+.board-photo { display: flex; align-items: center; justify-content: center; height: 200px; padding: 10px; background: #f3f5f8; }
+.board-photo img { max-width: 100%; max-height: 180px; object-fit: contain; }
+.board-flag { position: absolute; top: 10px; left: 10px; padding: 3px 8px; border-radius: 999px; background: var(--success-soft); color: var(--success-text); font-size: 10.5px; font-weight: 600; }
+.board-check { position: absolute; top: 10px; right: 10px; width: 26px; height: 26px; display: inline-grid; place-items: center; border-radius: 50%; background: var(--primary); color: var(--on-primary); font-weight: 700; }
+.board-body { display: flex; flex-direction: column; gap: 5px; padding: 12px 14px 14px; }
+.board-body small { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-3); }
+.board-body strong { font-size: 14px; line-height: 1.3; }
+.board-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.board-tags span { padding: 2px 8px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 10.5px; }
+.board-choice-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.board-choice-bar > div { flex: 1 1 260px; display: flex; flex-direction: column; gap: 2px; }
+.board-choice-bar strong { font-size: 13px; } .board-choice-bar span { font-size: 12px; color: var(--text-3); }
+.board-select + .panel, .settings-single > .panel + .panel { margin-top: 16px; }
+@media (max-width: 900px) { .board-groups { grid-template-columns: 1fr; } }
