@@ -78,8 +78,8 @@ Not migrated (still V1, or deliberately not taken from V2):
 - Mode and ownership: the read model has no mode field. V2 `mode` (reported as
   `unknown` by the compatibility gateway) is never copied into `robotMode`,
   `modeOwned`, `controlMethod`, `controlRunning` or `programStatus`.
-- Overview telemetry (servo positions, IMU, auto stand-up/recovery status),
-  servo setup (Status -> Positions moved in step 2, below), IMU calibration, recovery decisions, discovery
+- Overview telemetry (servo positions and IMU), AUTO stand-up setting writes,
+  servo setup (Status -> Positions moved in step 2, below), IMU calibration and discovery
   (`POST /api/discover`, manual address) and every robot command. Selecting a
   robot is still decided by the V1 rules (an online row; then V1
   `GetHardwareConfig`).

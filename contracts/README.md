@@ -61,6 +61,8 @@ Nothing here changes robot runtime behavior.
 - `phase3-browser-sessions.md` — Phase 3 step 1: opt-in browser login,
   HttpOnly session cookie and CSRF for the V2 HTTP API (WebSocket unchanged)
 
+- `phase4-closure.md` — completed migrations, live verification and deferred dependencies
+
 ## Validation status
 
 Both YAML files have been manually reviewed and parsed successfully with the
