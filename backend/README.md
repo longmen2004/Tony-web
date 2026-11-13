@@ -134,6 +134,24 @@ Invoke-RestMethod -Method Post `
   -ContentType application/json -Body $commandBody
 ```
 
+### Live V2 mode-session smoke test without UDP discovery
+
+When Windows permits TCP/RPC to the robot but blocks the UDP discovery reply,
+the explicit smoke script can register one known robot in memory for the life of
+the test process. It starts Mode 1 without sending a movement command, confirms
+the Pi reports `active`, stops the mode, and confirms `idle` before exiting:
+
+```powershell
+$env:ROBOT_ADDRESS = '192.168.0.205'
+$env:ROBOT_ID = '9E6E823A000000000000000000000000'
+$env:MODE_INPUT_METHOD = 'manual_pc' # or gamepad
+node backend\scripts\mode-session-live-smoke.cjs
+```
+
+The script uses an in-memory V2 command store and does not change `.env` or the
+normal robot registry. If a failure occurs after Start may have been admitted,
+it makes one best-effort Stop and never resends Start.
+
 Command request:
 
 ```json
