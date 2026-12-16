@@ -498,7 +498,7 @@ test('the bridge only ever sends the allowed V2 reads and POST /stop', async () 
   const allowed = [/^GET \/api\/v2\/robots$/, /^GET \/api\/v2\/robots\/R1\/(state|capabilities)$/, /^GET \/api\/v2\/robots\/R1\/commands\/[0-9a-f-]{36}$/, /^POST \/api\/v2\/robots\/R1\/stop$/];
   for (const call of t.net.calls) assert.ok(allowed.some(re => re.test(`${call.method} ${call.path}`)), `unexpected ${call.method} ${call.path}`);
   for (const call of t.net.calls.filter(c => c.method === 'POST')) assert.deepEqual(JSON.parse(call.init.body), { finish_behavior: 'hold' }, 'never stand_slow');
-  assert.deepEqual(Object.keys(t.bridge).sort(), ['changeServoId', 'decideRecovery', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readModeSession', 'readRecovery', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'startModeSession', 'status', 'stop', 'stopModeSession']);
+  assert.deepEqual(Object.keys(t.bridge).sort(), ['changeServoId', 'decideRecovery', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readModeSession', 'readRecovery', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'servoWorkspace', 'startModeSession', 'status', 'stop', 'stopModeSession']);
 });
 
 test('the new V2 modules never use storage, cookies, console, globals or a WebSocket', () => {
@@ -517,11 +517,21 @@ test('only app.js and the bridge use V2; every other control, page and component
     for (const name of readdirSync(new URL(dir, root))) if (/\.(m?js)$/.test(name)) files.push(dir + name);
   }
   const users = files.filter(file => /v2\/|createV2|\/api\/v2/.test(readFileSync(new URL(file, root), 'utf8')));
-  assert.deepEqual(users.sort(), ['app.js']);
-  const app = readFileSync(new URL('app.js', root), 'utf8');
+  // pages/status.mjs only mentions V2 because it renders the presentation-only
+  // apiSessionPanel (Servo Workspace sign-in); it must never reach V2 itself.
+  assert.deepEqual(users.sort(), ['app.js', 'pages/status.mjs']);
+  const statusPage = readFileSync(new URL('pages/status.mjs', root), 'utf8');
+  const statusImports = [...statusPage.matchAll(/^\s*import\b[^;]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
+  assert.ok(statusImports.includes('../components/api-session.mjs'), 'Status imports the session panel component');
+  for (const spec of statusImports) assert.ok(!/(^|\/)v2\//.test(spec), `pages/status.mjs must not import V2 module ${spec}`);
+  const statusCode = statusPage.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  assert.ok(!/\/api\/v2|createV2|\bimport\s*\(/.test(statusCode), 'pages/status.mjs builds no V2 URL, creates no V2 client and loads nothing dynamically');
+  assert.ok(!/\bfetch\s*\(|XMLHttpRequest|\bv2\.\w+\s*\(/.test(statusCode), 'pages/status.mjs calls no V2 API directly');
+  const app =readFileSync(new URL('app.js', root), 'utf8');
   const uses = [...new Set([...app.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]))].sort();
-  assert.deepEqual(uses, ['changeServoId', 'decideRecovery', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readModeSession', 'readRecovery', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'startModeSession', 'status', 'stopModeSession'], 'Stop reaches V2 only through controls/global-stop.mjs');
+  assert.deepEqual(uses, ['changeServoId', 'decideRecovery', 'dispose', 'listRobots', 'listUserActions', 'readBoard', 'readCameraConfig', 'readModeSession', 'readRecovery', 'readServoStatus', 'saveBoard', 'saveCameraConfig', 'saveUserAction', 'selectRobot', 'selectedRobot', 'servoWorkspace', 'startModeSession', 'status', 'stopModeSession'], 'Stop reaches V2 only through controls/global-stop.mjs');
   assert.equal([...app.matchAll(/\bv2\.readServoStatus\(/g)].length, 1, 'only Status -> Positions reads servos through V2');
+  assert.equal([...app.matchAll(/\bv2\.servoWorkspace\(/g)].length, 1, 'Servo Workspace writes reach V2 only through its single app.js send hook');
   assert.ok(!app.includes('/api/v2'), 'app.js builds no V2 URL itself');
   assert.ok(!/localStorage[^\n]*(v2|credential|token)/i.test(app) && !/sessionStorage|document\.cookie/.test(app), 'nothing V2 is stored');
   const host = readFileSync(new URL('v2/host.mjs', root), 'utf8');

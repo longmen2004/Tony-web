@@ -405,7 +405,7 @@ test('V2 403: locked as not applied; after Get Status again the next write uses 
 test('app.js: only the Set ID write uses the bridge; Get Status, board read and diagnose stay V1', () => {
   const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   const wiring = app.slice(app.indexOf('const servoSetupRequest'), app.indexOf('// ---- Actions & dance'));
-  assert.deepEqual([...wiring.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId']);
+  assert.deepEqual([...wiring.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId', 'servoWorkspace']);
   assert.match(wiring, /readBoard: \(\) => command\('GetBoardCommunication'\)/);
   assert.match(wiring, /setupRequest: servoSetupRequest/, 'diagnose still goes through the V1 servo-setup request');
   assert.match(wiring, /requestApi\(robotPath\('servo-setup'\), \{ method: 'POST', timeout: 30000, body: JSON\.stringify\(\{ action, \.\.\.body \}\) \}\)/, 'the V1 request is unchanged');

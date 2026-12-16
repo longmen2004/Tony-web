@@ -54,7 +54,12 @@ function card(state, id, side, index, configured) {
   const x = side === 'left' ? 0 : BOX.width - CARD.width, y = cardY(index) - CARD.height / 2;
   const label = ID_STATES[item.state] || item.state;
   const title = `ID ${id}: ${item.state === 'ok' ? `${item.position} (measured)` : label}${item.error && item.state !== 'ok' ? ` (${item.error})` : ''}. Joint: ${servoNames[id - 1] || 'unknown'} (verified rear-view ID map).`;
-  return `<g class="servo-card ${side} state-${esc(item.state)}" transform="translate(${n(x)} ${n(y)})"><title>${esc(title)}</title>
+  // Servo Workspace: a configured card can be clicked to (de)select its ID.
+  const selectable = state.servoWorkspaceUsable === true && configured.has(id);
+  const selected = state.servoWorkspace?.selected?.includes(id) === true;
+  const extra = `${selectable ? ' selectable' : ''}${selected ? ' selected' : ''}`;
+  const op = selectable ? ` data-op="servo-ws-toggle" data-id="${id}"` : '';
+  return `<g class="servo-card ${side} state-${esc(item.state)}${extra}" transform="translate(${n(x)} ${n(y)})"${op}><title>${esc(title)}</title>
     <rect class="servo-card-bg" width="${CARD.width}" height="${CARD.height}" rx="10"/>
     <rect class="servo-card-chip" x="8" y="12" width="62" height="36" rx="6"/>
     <text class="servo-card-id" x="39" y="35" text-anchor="middle">ID ${pad(id)}</text>

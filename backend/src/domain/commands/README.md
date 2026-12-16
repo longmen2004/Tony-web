@@ -16,6 +16,7 @@ Loading a catalog only loads data; it never contacts a robot.
 | config.cjs | 3 |
 | board.cjs | 2 |
 | servoStatus.cjs | 3 |
+| servoWorkspace.cjs | 5 |
 | actionTiming.cjs | 3 |
 | ai.cjs | 4 |
 | system.cjs | 3 |

@@ -37,8 +37,8 @@ const skipped = id => ({ id, responding: false, position_ticks: null, error: "ba
 // ---------- Registry and validation ----------
 
 test("new methods are registered once, with read/write and route-only flags", () => {
-  for (const method of ["GetBoardCommunication", "GetBusServosStatus", "GetSingleBusServoStatus", "GetJoystickMovementTiming"]) assert.equal(commands[method].readOnly, true, method);
-  for (const method of ["SetBoardCommunication", "SetBusServoID", "ActionForDuration", "SetJoystickActionDuration"]) assert.equal(commands[method].readOnly, false, method);
+  for (const method of ["GetBoardCommunication", "GetServoBoardConfig", "GetBusServosStatus", "GetSingleBusServoStatus", "GetJoystickMovementTiming"]) assert.equal(commands[method].readOnly, true, method);
+  for (const method of ["SetBoardCommunication", "TestServoBoardConnection", "SetServoBoardConfig", "SetBusServoID", "ActionForDuration", "SetJoystickActionDuration"]) assert.equal(commands[method].readOnly, false, method);
   assert.equal(commands.GetBusServosStatus.routeOnly, "servo-status");
   assert.equal(commands.GetSingleBusServoStatus.routeOnly, "servo-setup");
   assert.equal(commands.SetBusServoID.routeOnly, "servo-setup");
@@ -60,6 +60,16 @@ test("bus IDs are 0..253, never 254, and the isolation confirmation must be lite
   }
   assert.doesNotThrow(() => validateCommand("SetBoardCommunication", ["usb"]));
   for (const bad of [["uart"], ["USB"], [""], [true]]) assert.throws(() => validateCommand("SetBoardCommunication", bad), { code: "INVALID_PARAMS" });
+  assert.doesNotThrow(() => validateCommand("TestServoBoardConnection", ["hiwonder-rasadapter", "gpio"]));
+  assert.doesNotThrow(() => validateCommand("SetServoBoardConfig", [{ board: "hiwonder-bus-servo-controller", transport: "usb" }]));
+  for (const bad of [
+    ["hiwonder-rasadapter", "usb"], ["unknown", "gpio"],
+    [{ board: "hiwonder-rasadapter", transport: "usb" }],
+    [{ board: "hiwonder-rasadapter", transport: "gpio", baudrate: 9600 }]
+  ]) {
+    const method = Array.isArray(bad[0]) || typeof bad[0] === "object" ? "SetServoBoardConfig" : "TestServoBoardConnection";
+    assert.throws(() => validateCommand(method, bad), { code: "INVALID_PARAMS" });
+  }
 });
 
 test("action durations: go_forward 0.5..3.0 inclusive; other actions use their own limits on the Pi", () => {
@@ -173,8 +183,14 @@ test("the diagnostic needs the confirmation and an ACTIVE USB connection before 
   assert.deepEqual(usb.calls.map(([method, params]) => [method, params]), [["GetBoardCommunication", []], ["GetSingleBusServoStatus", [true]]]);
 
   const gpio = harness(method => method === "GetBoardCommunication" ? ok(method, GPIO) : ok(method, diag));
-  await assert.rejects(gpio.service.diagnose(robot.id, { confirmSingleServo: true }), { code: "USB_REQUIRED" });
-  assert.ok(!gpio.calls.some(([method]) => method === "GetSingleBusServoStatus"), "never on GPIO");
+  const overGpio = await gpio.service.diagnose(robot.id, { confirmSingleServo: true });
+  assert.equal(overGpio.board.channel, "gpio");
+  assert.ok(gpio.calls.some(([method]) => method === "GetSingleBusServoStatus"), "allowed on GPIO after confirmation");
+  await assert.rejects(gpio.service.diagnose(robot.id, {}), { code: "CONFIRMATION_REQUIRED" });
+
+  const other = harness(method => method === "GetBoardCommunication" ? ok(method, { active: { channel: "bluetooth" } }) : ok(method, diag));
+  await assert.rejects(other.service.diagnose(robot.id, { confirmSingleServo: true }), { code: "BOARD_LINK_UNSUPPORTED" });
+  assert.ok(!other.calls.some(([method]) => method === "GetSingleBusServoStatus"), "never on an unknown link");
 
   // A present device node is not communication: an invalid/no reply never unlocks editing.
   const silent = harness(method => method === "GetBoardCommunication" ? ok(method, USB) : ok(method, { id: null, responding: false }));
@@ -275,4 +291,26 @@ test("HTTP: route-only methods are refused on /commands; their own routes check 
   assert.equal(run.status, 200);
   assert.equal((await post(robotPath + "/manual-movement", { action: "duration", token: "http-run-2", actionName: "go_forward", seconds: 0.4 })).status, 400);
   assert.equal(calls.filter(method => method === "ActionForDuration").length, 1);
+});
+
+// A write pressed while the live readback is still mid-read waits for the read
+// instead of failing with ROBOT_BUSY (and sends nothing until the read is done).
+test("a servo workspace pulse write waits for a running status read", async () => {
+  let releaseRead;
+  const gate = new Promise(resolve => { releaseRead = resolve; });
+  const { calls, service } = harness(async method => {
+    if (method === "GetBusServosStatus") { await gate; return ok(method, { servos: [reading(1, 500)] }); }
+    if (method === "SetServoPulses") return ok(method, { accepted: [{ id: 1, pulse: 496 }], sent_ids: [1], duration_ms: 500 });
+    throw new Error("unexpected " + method);
+  });
+  const read = service.readPositions(robot.id, [1]);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const write = service.setPulses(robot.id, { changes: [{ id: 1, pulse: 496 }], durationMs: 500 });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(!calls.some(([method]) => method === "SetServoPulses"), "nothing is sent while the read runs");
+  releaseRead();
+  await read;
+  const result = await write;
+  assert.deepEqual(result.sent_ids, [1]);
+  assert.ok(calls.some(([method]) => method === "SetServoPulses"));
 });

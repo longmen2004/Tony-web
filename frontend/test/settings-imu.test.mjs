@@ -42,8 +42,9 @@ test('Settings shows two tab links and marks the open one', () => {
   }
   assert.match(general, /data-settings-tab="general" class="selected" aria-current="page"/);
   assert.match(imu, /data-settings-tab="imu" class="selected" aria-current="page"/);
-  // General keeps its existing panels; IMU content lives only in the IMU tab.
-  for (const text of ['Your connection', 'Hardware that fits', 'AI connections', 'Your workspace', 'API coverage']) assert.ok(general.includes(text), text);
+  // General is intentionally reduced to one clear connection panel.
+  assert.ok(general.includes('Your connection'));
+  for (const text of ['Hardware that fits', 'AI connections', 'Your workspace', 'API coverage']) assert.ok(!general.includes(text), text);
   assert.ok(!general.includes('start-calibration'));
   assert.ok(!imu.includes('servo-count-form'));
 });
@@ -175,11 +176,12 @@ test("the Pi's last_error is shown clearly", () => {
   assert.deepEqual(ACTIVE_STATES, ['awaiting_pose', 'sampling', 'ready', 'cancelling']);
 });
 
-test("the Sensors page's other panels were moved, not deleted", () => {
+test("recovery stays under Actions while General remains connection-only", () => {
   const actions = renderers.actions(demoState());
   for (const text of ['Back on your feet', 'id="auto-standup"', 'data-op="stand-up"', 'Detected pose', 'front']) assert.ok(actions.includes(text), text);
   const general = renderers.settings(demoState());
-  for (const text of ['What we can hear', 'Servo temperature', 'Motor current / torque', '2 responding']) assert.ok(general.includes(text), text);
+  assert.ok(general.includes('Your connection'));
+  assert.ok(!general.includes('What we can hear'));
 });
 
 test('demo IMU calibration follows the Pi rules entirely in the browser', async () => {

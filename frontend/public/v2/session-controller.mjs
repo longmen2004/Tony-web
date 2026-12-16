@@ -49,6 +49,7 @@ function failureReason(error, during) {
     if (status === 404) return 'sessions_unavailable';
   }
   if (during === 'check' && (status === 401 || status === 403)) return null; // simply not signed in
+  if (during === 'check' && status === 404) return 'sessions_unavailable'; // gateway without V2 browser sessions
   if (status === 0 && error?.code === 'credential_unavailable') return null;
   return safeCode(error?.code);
 }

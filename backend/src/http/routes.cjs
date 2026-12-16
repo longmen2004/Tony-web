@@ -97,6 +97,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     // Status page, servo setup, board connection and per-action durations.
     'pages/status.mjs', 'components/servo-diagram.mjs', 'components/servo-setup.mjs', 'components/board-communication.mjs',
     'controls/board-choice.mjs', 'components/board-select.mjs',
+    'controls/servo-workspace.mjs', 'components/servo-workspace.mjs',
     'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs',
     // Settings → Camera source (USB / CSI) and preview close.
     'components/camera-settings.mjs', 'controls/camera-settings.mjs',

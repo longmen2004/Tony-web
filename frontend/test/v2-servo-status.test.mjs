@@ -263,6 +263,6 @@ test('app.js routes only Status -> Positions servo reads through the bridge; Set
   assert.match(poller, /robotPath\('servo-status'\)/, 'the V1 request is unchanged');
   const setup = app.slice(app.indexOf('const servoSetup = createServoSetup'), app.indexOf('// ---- Actions & dance'));
   // Only the Set ID write may use V2 (Phase 4 step 4); no servo read through V2 there.
-  assert.deepEqual([...setup.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId']);
+  assert.deepEqual([...setup.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId', 'servoWorkspace']);
   assert.doesNotMatch(app, /SetServoCount[^\n]*v2\.|v2\.[^\n]*SetBusServoID/);
 });

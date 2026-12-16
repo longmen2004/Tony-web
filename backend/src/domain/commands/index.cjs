@@ -9,6 +9,7 @@ const commands = {
   ...require("./config.cjs"),
   ...require("./board.cjs"),
   ...require("./servoStatus.cjs"),
+  ...require("./servoWorkspace.cjs"),
   ...require("./actionTiming.cjs"),
   ...require("./ai.cjs"),
   ...require("./system.cjs"),

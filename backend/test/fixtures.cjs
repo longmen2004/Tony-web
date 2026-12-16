@@ -33,7 +33,12 @@ const validParams = {
   SetPoint: [5, [0.5, 0.5]], SetThreshold: [5, 0.3], GetRGBValue: [5],
   GetHardwareConfig: [], GetServoCount: [], SetServoCount: [16],
   GetBoardCommunication: [], SetBoardCommunication: ["gpio"],
+  GetServoBoardConfig: [], TestServoBoardConnection: ["hiwonder-bus-servo-controller", "usb"],
+  SetServoBoardConfig: [{ board: "hiwonder-bus-servo-controller", transport: "usb" }],
   GetBusServosStatus: [[1, 2, 17]], GetSingleBusServoStatus: [true], SetBusServoID: [17, 18, true],
+  // Servo Workspace (route-only; see domain/commands/servoWorkspace.cjs).
+  GetServoWorkspaceStatus: [], SetServoPulses: [[{ id: 2, pulse: 450 }, { id: 3, pulse: 550 }], 1000],
+  ReleaseServoTorque: [[1, 2]], ResetServoPose: [], MoveToAssemblyPose: [1500],
   ActionForDuration: ["go_forward", 1.5], GetJoystickMovementTiming: [], SetJoystickActionDuration: ["go_forward", 1.5],
   SetAPIKey: ["test-placeholder"], SetLLMKey: ["test-placeholder"],
   SetVLLMKey: ["test-placeholder"], GetAPIKey: [],

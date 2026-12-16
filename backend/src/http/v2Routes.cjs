@@ -164,6 +164,78 @@ function requireBrowserWriteChecks(request, browser, session) {
 
 const ROBOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
+// ---------- Servo Workspace request bodies (exact shapes, checked before admit) ----------
+// PUT  /servos/positions  { duration_ms: 20..30000, positions: { "<id>": 0..1000, ... } } -> SetServoPulses
+// PUT  /servos/torque     { ids: [..], enabled: false, physical_support_confirmed: true } -> ReleaseServoTorque
+// POST /servos/pose-moves { pose: "initial", physical_support_confirmed: true }           -> ResetServoPose
+//                         { pose: "assembly", physical_support_confirmed: true, duration_ms?: 100..5000 } -> MoveToAssemblyPose
+// servo_count and configured limits are checked against the robot by commandService.
+const isServoId = value => Number.isInteger(value) && value >= 1 && value <= 253;
+function exactKeys(body, required, optional = []) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const keys = Object.keys(body);
+  return required.every(key => keys.includes(key)) && keys.every(key => required.includes(key) || optional.includes(key));
+}
+function servoWorkspaceRequest(resource, body, robotId, servoStatus) {
+  const invalid = title => new AppError('INVALID_REQUEST', title);
+  if (resource === 'positions') {
+    if (!exactKeys(body, ['duration_ms', 'positions'])) throw invalid('Body must contain only duration_ms and positions');
+    if (!Number.isInteger(body.duration_ms) || body.duration_ms < 20 || body.duration_ms > 30000) {
+      throw invalid('duration_ms must be an integer from 20 to 30000');
+    }
+    const positions = body.positions;
+    const entries = positions && typeof positions === 'object' && !Array.isArray(positions) ? Object.entries(positions) : [];
+    if (!entries.length || entries.some(([id, pulse]) => !/^[1-9][0-9]{0,2}$/.test(id) || !isServoId(Number(id)) ||
+      !Number.isInteger(pulse) || pulse < 0 || pulse > 1000)) {
+      throw invalid('positions must map 1 or more servo IDs (1-253) to pulses from 0 to 1000');
+    }
+    const changes = entries.map(([id, pulse]) => ({ id: Number(id), pulse })).sort((a, b) => a.id - b.id);
+    return {
+      kind: 'servo_positions',
+      canonical: { duration_ms: body.duration_ms, changes },
+      work: () => servoStatus.setPulses(robotId, { changes, durationMs: body.duration_ms })
+    };
+  }
+  if (resource === 'torque') {
+    if (!exactKeys(body, ['ids', 'enabled', 'physical_support_confirmed'])) {
+      throw invalid('Body must contain only ids, enabled and physical_support_confirmed');
+    }
+    if (!Array.isArray(body.ids) || !body.ids.length || !body.ids.every(isServoId) || new Set(body.ids).size !== body.ids.length) {
+      throw invalid('ids must contain 1 or more unique servo IDs from 1 to 253');
+    }
+    if (body.enabled !== false) {
+      if (body.enabled === true) throw new AppError('CAPABILITY_UNAVAILABLE', 'Enabling torque is not available here; move the servo to a pulse instead', 501);
+      throw invalid('enabled must be false');
+    }
+    if (body.physical_support_confirmed !== true) {
+      throw new AppError('CONFIRMATION_REQUIRED', 'Confirm the robot is supported before releasing torque', 400);
+    }
+    const ids = [...body.ids].sort((a, b) => a - b);
+    return {
+      kind: 'servo_torque_release',
+      canonical: { ids, enabled: false, physical_support_confirmed: true },
+      work: () => servoStatus.releaseTorque(robotId, { ids })
+    };
+  }
+  // pose-moves
+  if (!exactKeys(body, ['pose', 'physical_support_confirmed'], ['duration_ms']) || !['initial', 'assembly'].includes(body.pose)) {
+    throw invalid('Body must be {"pose":"initial"|"assembly","physical_support_confirmed":true} (assembly may add duration_ms)');
+  }
+  if (body.pose === 'initial' && Object.hasOwn(body, 'duration_ms')) throw invalid('The initial pose has no duration_ms');
+  if (body.duration_ms !== undefined && (!Number.isInteger(body.duration_ms) || body.duration_ms < 100 || body.duration_ms > 5000)) {
+    throw invalid('duration_ms must be an integer from 100 to 5000');
+  }
+  if (body.physical_support_confirmed !== true) {
+    throw new AppError('CONFIRMATION_REQUIRED', 'Confirm the robot is supported before moving it to a pose', 400);
+  }
+  const canonical = { pose: body.pose, physical_support_confirmed: true, ...(body.duration_ms !== undefined ? { duration_ms: body.duration_ms } : {}) };
+  return {
+    kind: body.pose === 'initial' ? 'servo_pose_initial' : 'servo_pose_assembly',
+    canonical,
+    work: () => servoStatus.movePose(robotId, { pose: body.pose, durationMs: body.duration_ms })
+  };
+}
+
 function createV2Routes({ config, repository, compatibility, commandStore, controlService, servoStatus, manualMovement, readJson, browserSessions = null }) {
   return async function handleV2(request, response, url) {
     if (!url.pathname.startsWith('/api/v2')) return false;
@@ -441,6 +513,43 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
             newId: body.new_id,
             confirmSingleServo: true
           })
+        });
+        const commandId = admitted.command.data.id;
+        json(202, admitted.command, {
+          Location: `/api/v2/robots/${encodeURIComponent(robotId)}/commands/${commandId}`,
+          ...(admitted.reused ? { 'Idempotency-Replayed': 'true' } : {})
+        });
+        return true;
+      }
+      // Servo Workspace (Status -> Positions). Each write is one admitted
+      // command reconciled by GET /commands/{id}; never retried here. The Pi
+      // applies its own body-owner interlocks; this gateway adds exact body
+      // shapes, explicit confirmations and the walking interlock.
+      const workspaceMatch = /^\/api\/v2\/robots\/([^/]+)\/servos\/(positions|torque|pose-moves)$/.exec(url.pathname);
+      if (workspaceMatch) {
+        const resource = workspaceMatch[2];
+        const allowedMethod = resource === 'pose-moves' ? 'POST' : 'PUT';
+        if (request.method !== allowedMethod) {
+          response.setHeader('Allow', allowedMethod);
+          throw new AppError('METHOD_NOT_ALLOWED', 'Method not allowed', 405);
+        }
+        let robotId;
+        try { robotId = decodeURIComponent(workspaceMatch[1]); } catch { throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID'); }
+        if (!ROBOT_ID_PATTERN.test(robotId)) throw new AppError('INVALID_ROBOT_ID', 'Invalid robot ID');
+        repository.requireRobot(robotId);
+        const body = await readJson(request, config.maxBodyBytes);
+        const { canonical, kind, work } = servoWorkspaceRequest(resource, body, robotId, servoStatus);
+        const idempotencyKey = request.headers['idempotency-key'];
+        if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 16 || idempotencyKey.length > 128) {
+          throw new AppError('INVALID_REQUEST', 'Idempotency-Key must contain 16 to 128 characters');
+        }
+        if (manualMovement.isWalking(robotId)) {
+          throw new AppError('MOTION_ACTIVE', 'Direct servo moves wait while the robot walks. Stop the movement first.', 409);
+        }
+        const path = `/api/v2/robots/${robotId}/servos/${resource}`;
+        const admitted = commandStore.admit({
+          principal, idempotencyKey, fingerprint: `${allowedMethod}\n${path}\n${JSON.stringify(canonical)}`,
+          robotId, kind, work
         });
         const commandId = admitted.command.data.id;
         json(202, admitted.command, {

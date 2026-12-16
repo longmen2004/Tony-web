@@ -15,13 +15,14 @@ import { createRecoveryMonitor, recoveryOwned } from './controls/recovery-monito
 import { recoveryPopup, approvalDialogText } from './components/recovery-status.mjs';
 import { createServoStatusPoller, freshServoStatus } from './controls/servo-status.mjs';
 import { createServoSetup, freshSetup, idFromInput } from './controls/servo-setup.mjs';
+import { createServoWorkspace, freshWorkspace, setField as setWorkspaceField, setPerIdPulse, pruneSelection } from './controls/servo-workspace.mjs';
 import { checkDuration, joystickRows, keyboardTimingFor, keyboardSupported, seconds } from './controls/action-timing.mjs';
 import { walkingSpeedPanel } from './components/action-timing.mjs';
 import { createBallSelection, freshBallSelection, clearBallSelection, applyBlocker, clickToPoint, contentBox } from './controls/ball-selection.mjs';
 import { createLineSelection, freshLineSelection, lineApplyBlocker } from './controls/line-selection.mjs';
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale, cameraFromReply } from './controls/camera-settings.mjs';
-import { createPoseDesigner, freshDesigner } from './controls/pose-designer.mjs';
-import { loadBoardChoice, pickBoard, saveBoardChoice, freshBoardChoice } from './controls/board-choice.mjs';
+import { createPoseDesigner, freshDesigner, userActionRecords } from './controls/pose-designer.mjs';
+import { loadBoardChoice, boardCatalog, boardDraft, boardProfile, boardTransport } from './controls/board-choice.mjs';
 import { SEQUENCE_KEY, cleanSequence, addStep, removeStep, moveStep, setTimes, resolveSteps } from './controls/sequence.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
 // Only the robot list, the selected robot's presence/capabilities (read-only, Phase 4
@@ -42,14 +43,16 @@ function savedSequence() { try { return cleanSequence(JSON.parse(localStorage.ge
 function storeSequence(list) { state.sequence = list; try { localStorage.setItem(SEQUENCE_KEY, JSON.stringify(list)); } catch { /* storage unavailable */ } render(); }
 // Play the sequence: one step after another, each = play then stand (playThenStand).
 // A newer request or STOP changes state.revision, so guard() ends the remaining steps.
+function allLibraryRecords() { return [...actionPresets.map(r => ({ ...r, kind: 'action' })), ...userActionRecords(state.poseDesigner?.actions), ...state.records]; }
 function runSequence() {
-  const steps = resolveSteps(state.sequence, [...actionPresets, ...state.records]); if (!steps.length) return;
+  const steps = resolveSteps(state.sequence, allLibraryRecords()); if (!steps.length) return;
   return runWrite(`Sequence · ${steps.length} step(s)`, async guard => {
     for (const [index, step] of steps.entries()) {
       guard();
       state.lastAction = `Sequence ${index + 1}/${steps.length} · ${step.name}`;
       const label = $('#last-action-label'); if (label) label.textContent = state.lastAction;
-      await playThenStand(step.library, step.action, step.times);
+      if (step.userAction) await command('PlayUserAction', [step.action, 1]);
+      else await playThenStand(step.library, step.action, step.times);
     }
     state.lastAction = `Sequence finished requesting ${steps.length} step(s)`;
   }, { message: 'Sequence requested step by step.' });
@@ -327,6 +330,35 @@ const servoSetup = createServoSetup({
   },
   changed: () => { if (state.page === 'status') render(); }
 });
+// ---- Status → Positions: Servo Workspace (controls/servo-workspace.mjs) ----
+// Each write is ONE API V2 command (bridge servoWorkspace, created below; these run
+// on user actions, after it exists). Never sent through V1, never retried. The
+// measured positions stay refresh-on-demand through the poller above.
+state.servoWorkspace = freshWorkspace();
+const servoWorkspace = createServoWorkspace({
+  state,
+  send: request => v2.servoWorkspace({ robotId: state.robot?.id, ...request }),
+  confirm: request => poseConfirm(request),
+  changed: () => { if (state.page === 'status' && state.statusTab === 'positions' && !root.contains(document.activeElement?.closest?.('input:not([type=radio]),select,textarea'))) render(); }
+});
+const SERVO_WORKSPACE_LABELS = { 'servo-ws-apply': 'Move selected servos', 'servo-ws-release': 'Release servo torque', 'servo-ws-reset': 'Reset initial pose', 'servo-ws-assembly': 'Assembly pose' };
+const SERVO_WORKSPACE_TASKS = { 'servo-ws-apply': 'applyPulses', 'servo-ws-release': 'releaseTorque', 'servo-ws-reset': 'resetPose', 'servo-ws-assembly': 'assemblyPose' };
+// Same busy rules as runWrite (the page is busy, so the position readback pauses),
+// but a cancelled confirmation is logged as nothing sent.
+async function servoWorkspaceWrite(op) {
+  const label = SERVO_WORKSPACE_LABELS[op];
+  if (state.demo) { toast('The Servo Workspace is not available in demo mode.'); return; }
+  if (!active()) { toast('Connect a robot first.'); return; }
+  if (heldMovement.active) { toast('Release the movement key before another command.'); return; }
+  if (state.busy) { toast('Another request is in progress.'); return; }
+  const revision = ++state.revision; state.busy = true; syncButtons();
+  try {
+    const executed = await servoWorkspace[SERVO_WORKSPACE_TASKS[op]]();
+    if (executed) { log(label, 'Executed'); toast(state.servoWorkspace.message || 'Servo command sent.'); }
+  } catch (error) {
+    log(label, error.code || 'Request failed', true); failure(error);
+  } finally { if (revision === state.revision) { state.busy = false; render(); } }
+}
 // ---- Actions & dance → Pose Designer (controls/pose-designer.mjs) ----
 // Dialogs resolve false when closed without confirming (×, Esc, Cancel). A close event left
 // over from the previous dialog is ignored while the next one is already open.
@@ -354,7 +386,7 @@ const poseDesigner = createPoseDesigner({
     : v2.listUserActions({ robotId: state.robot?.id, v1List }),
   saveAction: ({ name, frames, overwrite, v1Save }) => state.demo ? v1Save().then(() => ({ source: 'v1' }))
     : v2.saveUserAction({ robotId: state.robot?.id, name, frames, overwrite, v1Save }),
-  changed: () => { if (state.page === 'actions' && state.actionsTab === 'pose-designer' && !root.contains(document.activeElement?.closest?.('input:not([type=checkbox]),select,textarea'))) render(); }
+  changed: () => { if (state.page === 'actions' && !root.contains(document.activeElement?.closest?.('input:not([type=checkbox]),select,textarea'))) render(); }
 });
 const poseDesignerOpen = () => state.page === 'actions' && state.actionsTab === 'pose-designer';
 
@@ -482,6 +514,8 @@ function syncLineApply() {
 // Replace only the page container. The header/footer remain in index.html.
 function render() {
   recoveryMonitor.apply(state.recovery); // duplicate statuses are ignored inside
+  // Status → Positions Servo Workspace writes go through API V2 only.
+  if (state.page === 'status') { try { state.servoWorkspaceV2 = v2.status().mode === 'v2'; } catch { state.servoWorkspaceV2 = false; } }
   updateChrome(); root.innerHTML = renderers[state.page](state); syncButtons(); syncRecoveryPopup();
   syncRecoveryTimer();
   const feed = $('#camera-feed'); if (feed) feed.addEventListener('error', () => { state.cameraError = true; cameraChanged(); feed.remove(); toast('The camera stream is unavailable. Check that the robot camera opened successfully.', 'error'); if (state.page === 'control') render(); }, { once: true });
@@ -605,7 +639,9 @@ const apiSession = createSessionController({
   onChange: view => {
     const was = state.apiSession?.phase;
     state.apiSession = view;
-    if (state.page === 'settings' && state.settingsTab === 'general') render();
+    // Status → Positions shows the same session panel while the Servo Workspace needs
+    // API V2; render() there re-reads v2.status() so signing in enables its writes.
+    if ((state.page === 'settings' && state.settingsTab === 'general') || (state.page === 'status' && state.statusTab === 'positions')) render();
     if (view.phase === 'signed_in' && was !== 'signed_in') registry().catch(() => {}); // robot list over V2
   }
 });
@@ -704,12 +740,13 @@ async function stepAction(direction) {
   }, { message: 'Action finished; the robot stood up.' });
 }
 
-// ---- Settings → Board connection: save the channel used after the next restart ----
+// ---- Settings → Board connection: board + transport are one robot setting ----
 function saveBoard() {
-  const channel = document.querySelector('input[name="board-channel"]:checked')?.value;
-  if (!['usb', 'gpio'].includes(channel)) { toast('Choose USB or UART / GPIO.'); return; }
-  const label = channel === 'usb' ? 'USB (HID, no UART baud rate)' : 'UART / GPIO at 9600 baud';
-  openEditor('Save board connection?', `<p>Save <strong>${esc(label)}</strong> as the connection for the next program start.</p><p>The running program keeps its current connection. After saving: reconnect the board cable, then use <strong>Restart program</strong> (TonyPi restarts; the joystick service is stopped and starts again with this connection the next time Gamepad is started). The Raspberry Pi itself is not restarted.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Save connection</button></div>`,
+  const selected = boardDraft(state), profile = boardProfile(state), transport = boardTransport(state);
+  if (!profile || !transport) { toast('Choose a controller board and connection.'); return; }
+  if (profile.driver_available === false) { toast('This board driver is not available yet.'); return; }
+  const label = `${profile.name} · ${transport.label}`;
+  openEditor('Save board connection?', `<p>Save <strong>${esc(label)}</strong> for the next robot-program start.</p><p>Port, baud rate and protocol are supplied by this board driver. The running program keeps its current connection until Restart program.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Save board &amp; connection</button></div>`,
     async () => {
       $('#editor-dialog').close();
       await runWrite('Save board connection', async () => {
@@ -719,12 +756,16 @@ function saveBoard() {
         const board = state.board, robotId = state.robot?.id;
         let saved;
         try {
-          saved = state.demo ? { data: await command('SetBoardCommunication', [channel]), source: 'v1', etag: null }
-            : await v2.saveBoard({
-              robotId, channel, source: board.source,
-              etag: board.robotId === robotId ? board.etag : null,
-              v1Write: value => command('SetBoardCommunication', [value])
-            });
+          if (state.demo) {
+            const active = board.data?.active || { board: selected.board, transport: selected.transport };
+            saved = { data: { ...board.data, active, configured: { board: selected.board, transport: selected.transport, ...transport }, restart_required: active.board !== selected.board || (active.transport || active.channel) !== selected.transport }, source: 'demo', etag: null };
+          } else if (hasCommand(state.catalog, 'SetServoBoardConfig', state.hardware)) {
+            saved = { data: await command('SetServoBoardConfig', [{ board: selected.board, transport: selected.transport }]), source: 'board-config', etag: null };
+          } else {
+            if (selected.board !== 'hiwonder-bus-servo-controller') throw new Error('The connected Pi only supports the legacy Hiwonder controller API. Update the Pi service before selecting another board.');
+            saved = await v2.saveBoard({ robotId, channel: selected.transport, source: board.source,
+              etag: board.robotId === robotId ? board.etag : null, v1Write: value => command('SetBoardCommunication', [value]) });
+          }
         } catch (error) {
           // Stale (412, certainly not saved) or unconfirmed: what is shown may no longer
           // be the saved choice, so drop it; Refresh reads it again.
@@ -735,10 +776,28 @@ function saveBoard() {
         }
         const data = saved.data;
         if (!data?.active || !data?.configured) throw new Error('The robot did not confirm the saved connection. Press Refresh.');
-        state.board = { ...state.board, data, source: saved.source, etag: saved.etag, robotId, error: '', draft: null };
+        state.board = { ...state.board, data, source: saved.source, etag: saved.etag, robotId, error: '', draft: null, test: null };
         servoSetup.invalidate('The board connection setting changed. Press Get Status again.');
       }, { message: 'Board connection saved. Restart the robot program to use it.' });
     });
+}
+
+async function testBoard() {
+  const selected = boardDraft(state), profile = boardProfile(state), transport = boardTransport(state);
+  if (!profile || !transport || profile.driver_available === false) return;
+  state.board = { ...state.board, testing: true, test: null }; render();
+  try {
+    let result;
+    if (state.demo) result = { ok: true, board: selected.board, transport: selected.transport, device_present: true, driver_available: true, connection_verified: true, message: 'Demo connection verified.' };
+    else if (hasCommand(state.catalog, 'TestServoBoardConnection', state.hardware)) result = await command('TestServoBoardConnection', [selected.board, selected.transport]);
+    else {
+      const current = state.board.data?.active;
+      const same = selected.board === 'hiwonder-bus-servo-controller' && (current?.transport || current?.channel) === selected.transport;
+      result = { ok: same && current?.device_present !== false, board: selected.board, transport: selected.transport, device_present: current?.device_present ?? null, driver_available: same, connection_verified: current?.connection_verified === true, message: same ? 'Legacy API can only report the active device; it cannot safely probe another board.' : 'Update the Pi service to test this board and connection.' };
+    }
+    state.board = { ...state.board, test: result };
+  } catch (error) { state.board = { ...state.board, test: { ok: false, message: error.details?.reason || error.message } }; }
+  finally { state.board.testing = false; render(); }
 }
 
 // ---- Shared walking speed: save one action's duration for gamepad and keyboard ----
@@ -794,12 +853,21 @@ async function loadBoard() {
     // Phase 4 step 3: V2 GET in mode 'v2' (one V1 fallback read), else V1. The
     // source and ETag are kept beside the displayed data for the next save.
     const robotId = state.robot?.id;
-    const read = state.demo ? { data: await command('GetBoardCommunication'), source: 'v1', etag: null }
-      : await v2.readBoard({ robotId, v1Read: () => command('GetBoardCommunication') });
+    let read;
+    if (!state.demo && hasCommand(state.catalog, 'GetServoBoardConfig', state.hardware)) read = { data: await command('GetServoBoardConfig'), source: 'board-config', etag: null };
+    else {
+      read = state.demo ? { data: await command('GetBoardCommunication'), source: 'legacy', etag: null }
+        : await v2.readBoard({ robotId, v1Read: () => command('GetBoardCommunication') });
+      const legacy = read.data;
+      read = { ...read, source: 'legacy', data: { ...legacy,
+        active: { ...legacy.active, board: 'hiwonder-bus-servo-controller', transport: legacy.active?.channel },
+        configured: { ...legacy.configured, board: 'hiwonder-bus-servo-controller', transport: legacy.configured?.channel },
+        capabilities: { boards: boardCatalog(null) } } };
+    }
     if (epoch !== state.epoch) return;
     const data = read.data;
     if (!data?.active || !data?.configured) throw new Error('The robot returned an invalid board connection status.');
-    state.board = { ...state.board, data, source: read.source, etag: read.etag, robotId, error: '', draft: null };
+    state.board = { ...state.board, data, source: read.source, etag: read.etag, robotId, error: '', draft: null, test: null };
   } catch (error) {
     if (epoch === state.epoch) state.board = { ...state.board, data: null, source: null, etag: null, robotId: null, error: `Board connection could not be read: ${error.details?.reason || error.message}` };
   } finally { if (epoch === state.epoch) state.board.loading = false; }
@@ -911,7 +979,7 @@ function loadPageData() {
   if (!active()) return;
   const boardOpen = state.page === 'settings' && state.settingsTab === 'board';
   const cameraOpen = state.page === 'settings' && state.settingsTab === 'camera';
-  if (boardOpen && state.board.epoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetBoardCommunication', state.hardware))) {
+  if (boardOpen && state.board.epoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoBoardConfig', state.hardware) || hasCommand(state.catalog, 'GetBoardCommunication', state.hardware))) {
     loadBoard().finally(() => { if (state.page === 'settings' && !state.busy && !root.contains(document.activeElement)) render(); });
   }
   if (cameraOpen && state.camera.epoch !== state.epoch && !state.camera.loading && cameraReadable()) {
@@ -920,6 +988,12 @@ function loadPageData() {
   // Pose Designer: read GetActionDesignerConfig once per connection (read-only).
   if (poseDesignerOpen() && state.poseDesigner.configEpoch !== state.epoch && state.poseDesigner.phase !== 'loading') {
     queueMicrotask(() => poseDesigner.loadConfig().catch(() => {}));
+  }
+  // Actions → Library: load saved Pose Designer UserActions once per connection so Custom shows them.
+  if (state.page === 'actions' && state.actionsTab === 'library' && !state.demo
+    && hasCommand(state.catalog, 'ListUserActions', state.hardware)
+    && state.poseDesigner.actionsEpoch !== state.epoch && !state.poseDesigner.actionsLoading) {
+    queueMicrotask(() => poseDesigner.refreshList().catch(() => {}));
   }
   if (state.page === 'status' && state.statusTab === 'servo-count' && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
     loadServoCount().catch(() => {}).finally(() => { if (state.page === 'status' && !state.busy) render(); });
@@ -1030,7 +1104,7 @@ async function toggleDemo() {
 }
 // A different robot (or demo on/off): forget everything read from the previous one.
 function resetRobotPages() {
-  servoPoller.reset(); servoSetup.reset();
+  servoPoller.reset(); servoSetup.reset(); servoWorkspace.reset();
   state.servoCount = null; state.servoCountEpoch = null;
   state.board = { data: null, source: null, etag: null, robotId: null, error: '', draft: null, epoch: null };
   state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
@@ -1244,8 +1318,19 @@ async function perform(op, button) {
     case 'seq-clear': return storeSequence([]);
     case 'seq-run': return runSequence();
     case 'run-record': {
-      const record = [...actionPresets, ...state.records].find(r => r.id === button.dataset.id); if (!record) return;
-      return runWrite(record.name, async () => { if (record.kind === 'pose') await command('SetBusServoPulse', moveParams(record.targets, record.duration)); else await playThenStand(record.library, record.action, state.repeats); state.lastAction = record.kind === 'pose' ? record.name : `${record.name} → stand_slow`; });
+      const record = allLibraryRecords().find(r => r.id === button.dataset.id); if (!record) return;
+      return runWrite(record.name, async () => {
+        if (record.kind === 'pose') {
+          await command('SetBusServoPulse', moveParams(record.targets, record.duration));
+          state.lastAction = record.name;
+        } else if (record.kind === 'user-action') {
+          await command('PlayUserAction', [record.action, 1]);
+          state.lastAction = `${record.name} (once)`;
+        } else {
+          await playThenStand(record.library, record.action, state.repeats);
+          state.lastAction = `${record.name} → stand_slow`;
+        }
+      });
     }
     case 'start-preview': state.cameraAttempted = true; cameraChanged(); return runWrite('Camera preview', async guard => {
       const result = await command('StartCameraPreview'); guard();
@@ -1309,12 +1394,27 @@ async function perform(op, button) {
     // ---- Status page ----
     case 'servo-status-refresh': return servoPoller.refresh();
     case 'servo-status-live': servoPoller.setLive(!state.servoStatus.live); render(); return;
+    // ---- Status → Positions: Servo Workspace (writes are V2 commands) ----
+    case 'servo-ws-toggle': if (state.busy) return; servoWorkspace.toggle(Number(button.dataset.id)); render(); return;
+    case 'servo-ws-select-all': if (state.busy) return; servoWorkspace.selectAll(); render(); return;
+    case 'servo-ws-clear': if (state.busy) return; servoWorkspace.clear(); render(); return;
+    case 'servo-ws-apply':
+    case 'servo-ws-release':
+    case 'servo-ws-reset':
+    case 'servo-ws-assembly': return servoWorkspaceWrite(op);
     case 'setup-get-status': if (state.busy) return; return servoSetup.getStatus();
     case 'servo-count-load': return runWrite('Read servo count', loadServoCount, { message: 'Servo count read from the robot.' });
     // ---- Settings → Board connection ----
-    case 'board-pick': state.boardChoice = pickBoard(state.boardChoice, button.dataset.board); render(); return;
-    case 'board-choice-discard': state.boardChoice = { ...state.boardChoice, draft: null }; render(); return;
-    case 'board-choice-save': state.boardChoice = saveBoardChoice(state.boardChoice); toast('Board choice saved in this browser. It is not sent to the robot yet.'); render(); return;
+    case 'board-pick': {
+      const profile = boardCatalog(state.board.data).find(item => item.id === button.dataset.board);
+      if (!profile) return;
+      const prior = boardDraft(state), keep = profile.transports?.some(item => item.id === prior.transport);
+      state.board = { ...state.board, draft: { board: profile.id, transport: keep ? prior.transport : profile.transports?.[0]?.id || null }, test: null }; render(); return;
+    }
+    case 'board-transport': state.board = { ...state.board, draft: { ...boardDraft(state), transport: button.dataset.transport }, test: null }; render(); return;
+    case 'board-test': return testBoard();
+    case 'board-choice-discard': state.board = { ...state.board, draft: null, test: null }; render(); return;
+    case 'board-choice-save': return saveBoard();
     case 'board-load': state.board.epoch = null; await loadBoard(); render(); return;
     case 'board-save': return saveBoard();
     // ---- Settings → Camera ----
@@ -1334,6 +1434,17 @@ async function perform(op, button) {
     case 'action-duration-save': return saveActionDuration(button.dataset.action);
     // ---- Actions & dance → Pose Designer ----
     case 'pose-config-retry': return poseDesigner.loadConfig({ force: true });
+    case 'pose-edit-from-library': {
+      const name = button.dataset.name;
+      navigate('actions', true, 'pose-designer');
+      await poseDesigner.loadConfig();
+      if (state.poseDesigner.phase === 'ready') await poseDesigner.open(name);
+      return;
+    }
+    case 'pose-open-custom-library':
+      state.actionFilter = 'Custom';
+      navigate('actions', true, 'library');
+      return;
     case 'pose-new': return poseDesigner.newProject();
     case 'pose-load': return poseDesigner.toggleLibrary();
     case 'pose-library-refresh': await poseDesigner.refreshList(); return;
@@ -1346,6 +1457,8 @@ async function perform(op, button) {
     case 'pose-stop': return poseDesigner.stop();
     case 'pose-stop-stand': return poseDesigner.stop({ stand: true });
     case 'pose-group': return poseDesigner.selectGroup(button.dataset.group);
+    case 'pose-clear-selection': return poseDesigner.clearSelection();
+    case 'pose-view-filter': return poseDesigner.setViewFilter(button.dataset.viewFilter);
     case 'pose-release': return poseDesigner.release();
     case 'pose-capture': return poseDesigner.capture();
     case 'pose-capture-frame': return poseDesigner.capture({ asNewFrame: true });
@@ -1354,6 +1467,7 @@ async function perform(op, button) {
     case 'pose-apply-frame': return poseDesigner.applyToFrame();
     case 'pose-add-frame': return poseDesigner.addFrame();
     case 'pose-frame-select': return poseDesigner.selectFrame(Number(button.dataset.index));
+    case 'pose-frame-preview': return poseDesigner.previewFrame(Number(button.dataset.index));
     case 'pose-frame-duplicate': return poseDesigner.frameOp('duplicate');
     case 'pose-frame-delete': return poseDesigner.frameOp('delete');
     case 'pose-frame-up': return poseDesigner.frameOp('up');
@@ -1426,6 +1540,9 @@ document.addEventListener('input', event => {
   if (target.id === 'vision-x') $('#target-x-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'vision-y') $('#target-y-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'calibration-samples') state.calibrationSamples = Number(target.value);
+  // Servo Workspace drafts are kept across re-renders (validated when sent).
+  if (target.dataset?.wsField && target.dataset.wsField !== 'mode') setWorkspaceField(state.servoWorkspace, target.dataset.wsField, target.value);
+  if (target.dataset?.wsPulse !== undefined) setPerIdPulse(state.servoWorkspace, Number(target.dataset.wsPulse), target.value);
   // Mode 2: typed X/Y (Manual) and the threshold are kept across re-renders.
   if (state.page === 'control' && state.robotMode === 2) {
     if ((target.id === 'mode-target-x' || target.id === 'mode-target-y') && !target.readOnly) {
@@ -1467,11 +1584,17 @@ document.addEventListener('change', event => {
   // Demo only: make the capture that completes the six slightly tilted (shows the redo flow).
   if (event.target.id === 'demo-tilt-capture' && state.demo) { state.calibrationDemoTilt = event.target.checked; state.demoClient.command('DemoTiltNextSet', [event.target.checked]).catch(failure); return; }
   if (event.target.id === 'servo-select') { state.selectedServo = Number(event.target.value); state.servoDraft = null; render(); }
+  if (event.target.dataset?.wsField === 'mode') { setWorkspaceField(state.servoWorkspace, 'mode', event.target.value); render(); return; }
   if (event.target.id === 'step-size') state.stepSize = event.target.value;
   // Pose Designer: committed values re-render (validation marks, timeline checks, unsaved tag).
   if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
+  if (event.target.dataset?.poseAutosync !== undefined) poseDesigner.setAutoApply(event.target.checked);
   if (event.target.dataset?.poseDuration) { poseDesigner.setDuration(Number(event.target.dataset.poseDuration), event.target.value); render(); }
-  if (event.target.dataset?.posePulse || event.target.dataset?.poseSlider || event.target.dataset?.poseName !== undefined) render();
+  if (event.target.dataset?.posePulse || event.target.dataset?.poseSlider) {
+    poseDesigner.commitDraft(Number(event.target.dataset.posePulse || event.target.dataset.poseSlider));
+    render();
+  }
+  if (event.target.dataset?.poseName !== undefined) render();
   if (event.target.id === 'mode-lab-color') { state.labColor = event.target.value; render(); }
   if (event.target.name === 'board-channel') state.board.draft = event.target.value;
   // Mode 2 method / color: only while stopped (ballSelection refuses and re-renders otherwise).
@@ -1503,6 +1626,7 @@ document.addEventListener('submit', event => {
       state.servoCount = Number.isInteger(saved?.servo_count) ? saved.servo_count : count;
       state.hardware = await command('GetHardwareConfig'); state.selectedServo = 1; state.positions = [];
       servoPoller.reset(); // Status reads the new ID list (1 … count) from now on
+      pruneSelection(state.servoWorkspace, state.hardware?.servo_count);
     }, { message: `Servo count saved. Status now reads IDs 1–${count}.` });
   }
   if (form.id === 'servo-id-form') {

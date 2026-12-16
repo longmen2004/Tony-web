@@ -2,6 +2,7 @@ const commands = require("./commands/index.cjs");
 const { AppError } = require("./errors.cjs");
 const { PC_MOVEMENT_RULES } = require("./commands/pcMovement.cjs");
 const { SERVO_STATUS_RULES } = require("./commands/servoStatus.cjs");
+const { SERVO_WORKSPACE_RULES } = require("./commands/servoWorkspace.cjs");
 const { ACTION_TIMING_RULES } = require("./commands/actionTiming.cjs");
 const { ACTION_DESIGNER_RULES } = require("./commands/actionDesigner.cjs");
 
@@ -30,6 +31,22 @@ function object(value, name) {
 function component(value, name) {
   string(value, name);
   check(/^[A-Za-z0-9_-]+$/.test(value), name + " can contain letters, numbers, underscores and hyphens");
+}
+
+const SERVO_BOARDS = {
+  "hiwonder-bus-servo-controller": ["usb", "gpio"],
+  "hiwonder-rasadapter": ["gpio"],
+  "waveshare-bus-servo-adapter-a": ["usb", "gpio"]
+};
+function servoBoard(value, transport) {
+  oneOf(value, Object.keys(SERVO_BOARDS), "board");
+  oneOf(transport, SERVO_BOARDS[value], "transport");
+}
+function servoBoardSelection(value) {
+  object(value, "selection");
+  check(Object.keys(value).sort().join(",") === "board,transport",
+    "selection must contain exactly board and transport");
+  servoBoard(value.board, value.transport);
 }
 
 // The Pi's recovery IDs are uuid4().hex: exactly 32 lowercase hexadecimal characters.
@@ -173,8 +190,30 @@ function validateServoMove(params, hardware, pwm) {
   }
 }
 
+// Servo Workspace (Status -> Positions). IDs are 1..servo_count once the
+// robot's hardware is known; configured per-servo limits still apply.
+function workspaceChanges(changes, hardware) {
+  check(Array.isArray(changes) && changes.length >= 1, "changes must be a non-empty list of {id, pulse}");
+  changes.forEach((change, index) => {
+    object(change, "changes[" + index + "]");
+    check(Object.keys(change).sort().join(",") === "id,pulse", "changes[" + index + "] must contain exactly id and pulse");
+  });
+  const { pulse } = SERVO_WORKSPACE_RULES;
+  // Same checks as SetBusServoPulse: unique IDs within servo_count, pulse 0..1000 and configured limits.
+  validateServoMove([0, changes.length, ...changes.flatMap(change => [change.id, change.pulse])], hardware, false);
+  changes.forEach(change => integer(change.pulse, "pulse", pulse.min, pulse.max));
+}
+function workspaceDuration(value, range) {
+  integer(value, "duration_ms", range.min, range.max);
+}
+function workspaceIds(ids, hardware) {
+  check(Array.isArray(ids), "servo_ids must be a list of servo IDs");
+  validateServoIds(ids, hardware);
+}
+
+const HARDWARE_METHODS = ["SetServoPulses", "ReleaseServoTorque"];
 function needsHardware(method) {
-  return commands[method]?.category === "servos" || commands[method]?.category === "imu";
+  return commands[method]?.category === "servos" || commands[method]?.category === "imu" || HARDWARE_METHODS.includes(method);
 }
 
 function validateCommand(method, input = [], hardware) {
@@ -262,7 +301,20 @@ function validateCommand(method, input = [], hardware) {
     case "LoadFunc": integer(first, "mode", 0, 18); break;
     case "SetServoCount": integer(first, "count", 1, 253); break;
     case "SetBoardCommunication": oneOf(first, ["usb", "gpio"], "channel"); break;
+    case "TestServoBoardConnection": servoBoard(first, second); break;
+    case "SetServoBoardConfig": servoBoardSelection(first); break;
     case "GetBusServosStatus": busIdList(first); break;
+    case "GetServoWorkspaceStatus":
+      // No parameter (or null) means every configured ID: the Pi gets zero parameters.
+      if (first === null) params.length = 0;
+      else workspaceIds(first, hardware);
+      break;
+    case "SetServoPulses":
+      workspaceChanges(first, hardware);
+      workspaceDuration(second, SERVO_WORKSPACE_RULES.durationMs);
+      break;
+    case "ReleaseServoTorque": workspaceIds(first, hardware); break;
+    case "MoveToAssemblyPose": workspaceDuration(first, SERVO_WORKSPACE_RULES.assemblyDurationMs); break;
     case "GetSingleBusServoStatus": confirmedSingleServo(first); break;
     case "SetBusServoID":
       busId(first, "old_id");

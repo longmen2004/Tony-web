@@ -44,7 +44,7 @@ function entryState(entry) {
 
 function createServoStatusService({ commandService }) {
   const send = (robotId, method, params = []) => commandService.sendCommand(robotId, method, params);
-  const running = new Map(); // robotId -> { kind: 'read' | 'setup', key, promise }
+  const running = new Map(); // robotId -> { kind: 'read' | 'setup' | 'workspace', key, promise }
 
   function claim(robotId, kind, key, work) {
     const current = running.get(robotId);
@@ -52,7 +52,9 @@ function createServoStatusService({ commandService }) {
       if (kind === 'read' && current.kind === 'read' && current.key === key) return current.promise;
       throw new AppError('ROBOT_BUSY', current.kind === 'read'
         ? 'A servo status read is still running. Try again in a moment.'
-        : 'A single-servo setup request is still running.', 409);
+        : current.kind === 'workspace'
+          ? 'Another servo workspace command is still running.'
+          : 'A single-servo setup request is still running.', 409);
     }
     const entry = { kind, key, promise: null };
     entry.promise = (async () => {
@@ -126,14 +128,17 @@ function createServoStatusService({ commandService }) {
   function requireConfirmation(value) {
     if (value !== true) throw new AppError('CONFIRMATION_REQUIRED', 'Confirm that exactly one bus servo is physically connected.', 400);
   }
+  // Servo ID setup runs over the active USB or GPIO/UART board link. The Pi still
+  // enforces its own rules and refuses what it cannot do; the isolation
+  // confirmation (exactly one bus servo connected) is required either way.
   async function requireUsb(robotId) {
     const board = await send(robotId, 'GetBoardCommunication');
     const active = board?.active;
     if (!active || typeof active.channel !== 'string') throw new AppError('INVALID_ROBOT_RESPONSE', 'Robot returned an invalid board connection status', 502);
-    if (active.channel !== 'usb' || active.transport !== 'usb_hid') {
-      throw new AppError('USB_REQUIRED', `The active board connection is ${active.channel === 'gpio' ? 'UART/GPIO' : active.channel}. Servo ID setup works over USB only.`, 409);
+    if (active.channel !== 'usb' && active.channel !== 'gpio') {
+      throw new AppError('BOARD_LINK_UNSUPPORTED', `The active board connection is ${active.channel}. Servo ID setup works over USB or UART/GPIO only.`, 409);
     }
-    return { channel: active.channel, transport: active.transport, port: active.port ?? null, restartRequired: board.restart_required === true };
+    return { channel: active.channel, transport: active.transport ?? null, port: active.port ?? null, restartRequired: board.restart_required === true };
   }
 
   async function diagnose(robotId, { confirmSingleServo }) {
@@ -178,7 +183,81 @@ function createServoStatusService({ commandService }) {
     throw new AppError('INVALID_PARAMS', 'Use diagnose or set-id.');
   }
 
-  return { readPositions, setup, diagnose, setId };
+  // ---------- Servo Workspace writes (Status -> Positions) ----------
+  // Called only from the V2 command gateway (commandStore work), once per
+  // admitted command, never retried. The Pi owns the safety interlocks (mode,
+  // PC movement, action, recovery, IMU calibration, other body owners) and
+  // stops joystick.service itself; a refusal arrives as [false, {error}].
+  // Its human-readable text becomes the command problem title. Any failure
+  // after the request was sent stays outcome-unknown (commandService marks it).
+  async function workspaceSend(robotId, method, params) {
+    // The Status page's live readback may still be mid-read when the person presses
+    // a write button. A read is harmless and short, so wait for it to finish
+    // (a few rounds, in case the poller starts the next one) instead of refusing
+    // with ROBOT_BUSY. Nothing has been sent to the robot while waiting.
+    for (let round = 0; round < 5; round += 1) {
+      const current = running.get(robotId);
+      if (current?.kind !== 'read') break;
+      await current.promise.catch(() => {});
+    }
+    return claim(robotId, 'workspace', null, async () => {
+      try { return await send(robotId, method, params); }
+      catch (error) {
+        if (error?.code === 'ROBOT_REJECTED' && typeof error.details?.reason === 'string') {
+          throw new AppError('ROBOT_REJECTED', error.details.reason, 422, error.details);
+        }
+        throw error;
+      }
+    });
+  }
+  const unreadable = what => new AppError('INVALID_ROBOT_RESPONSE', `The robot did not return a readable ${what} reply.`, 502, { outcomeUnknown: true });
+  const isId = value => Number.isInteger(value) && value >= 1 && value <= 253;
+  const idList = value => Array.isArray(value) && value.every(isId) ? [...value] : null;
+
+  // changes: [{ id, pulse }]; validated again (with servo_count) by commandService.
+  async function setPulses(robotId, { changes, durationMs }) {
+    validateCommand('SetServoPulses', [changes, durationMs]);
+    const result = await workspaceSend(robotId, 'SetServoPulses', [changes.map(({ id, pulse }) => ({ id, pulse })), durationMs]);
+    const sentIds = idList(result?.sent_ids);
+    if (!sentIds || !Array.isArray(result.accepted) || !Number.isInteger(result.duration_ms)) throw unreadable('pulse write');
+    const accepted = result.accepted
+      .filter(entry => isId(entry?.id) && Number.isInteger(entry.pulse))
+      .map(entry => ({ id: entry.id, pulse: entry.pulse }));
+    return { accepted, sent_ids: sentIds, duration_ms: result.duration_ms };
+  }
+
+  async function releaseTorque(robotId, { ids }) {
+    validateCommand('ReleaseServoTorque', [ids]);
+    const result = await workspaceSend(robotId, 'ReleaseServoTorque', [[...ids]]);
+    const sentIds = idList(result?.sent_ids);
+    if (!sentIds) throw unreadable('torque release');
+    return {
+      sent_ids: sentIds,
+      acknowledged: result.acknowledged === true,
+      note: typeof result.note === 'string' ? result.note.slice(0, 200) : null
+    };
+  }
+
+  // pose: 'initial' (ResetServoPose) | 'assembly' (MoveToAssemblyPose).
+  async function movePose(robotId, { pose, durationMs }) {
+    if (pose === 'initial') {
+      const result = await workspaceSend(robotId, 'ResetServoPose', []);
+      if (!result || typeof result.body !== 'object' || typeof result.head !== 'object') throw unreadable('reset pose');
+      return { pose, body: result.body, head: result.head };
+    }
+    if (pose === 'assembly') {
+      const params = durationMs === undefined ? [] : [durationMs];
+      validateCommand('MoveToAssemblyPose', params);
+      const result = await workspaceSend(robotId, 'MoveToAssemblyPose', params);
+      if (!result || !Array.isArray(result.body_targets) || !Array.isArray(result.head_targets) || !Number.isInteger(result.duration_ms)) {
+        throw unreadable('assembly pose');
+      }
+      return { pose, body_targets: result.body_targets, head_targets: result.head_targets, duration_ms: result.duration_ms };
+    }
+    throw new AppError('INVALID_PARAMS', 'pose must be initial or assembly');
+  }
+
+  return { readPositions, setup, diagnose, setId, setPulses, releaseTorque, movePose };
 }
 
 module.exports = { createServoStatusService };

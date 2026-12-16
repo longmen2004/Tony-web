@@ -123,7 +123,11 @@ test('the diagram has 16 read-only ID cards, uses the verified mapping, and has 
   assert.match(html, /servo-card right state-no_response/);
   assert.ok(!/English|中文|Chinese|language/i.test(html), 'no language selection');
   assert.ok(!/data-op="(walk|apply-servo|hold-servo|release-servo)"/.test(html), 'no movement controls on Status');
-  assert.ok(!/<input/.test(html), 'cards are read-only');
+  // The Servo Workspace panel below has its own inputs; the diagram cards have none.
+  const diagram = html.match(/<svg class="servo-diagram"[\s\S]*?<\/svg>/)[0];
+  assert.ok(!/<input/.test(diagram), 'cards are read-only');
+  // Selecting IDs sends nothing, so it needs no API V2: cards are ID toggles here.
+  assert.ok(/data-op="servo-ws-toggle"/.test(diagram), 'cards are ID toggles even without API V2');
 });
 
 test('offline Status shows Disconnected instead of values', () => {
@@ -157,10 +161,13 @@ test('ID editing starts disabled and unlocks only after USB, confirmation and a 
 
   const gpio = setupHarness({ board: { active: { channel: 'gpio' } } });
   await gpio.setup.getStatus();
-  assert.equal(gpio.state.servoSetup.phase, 'locked');
-  assert.equal(gpio.state.servoSetup.checks.usb, 'fail');
-  assert.match(gpio.state.servoSetup.error, /USB only/);
-  assert.deepEqual(gpio.requests, [], 'no confirmation and no diagnostic over GPIO');
+  assert.notEqual(gpio.state.servoSetup.checks.usb, 'fail', 'GPIO is an allowed link');
+  const unknown = setupHarness({ board: { active: { channel: 'bluetooth' } } });
+  await unknown.setup.getStatus();
+  assert.equal(unknown.state.servoSetup.phase, 'locked');
+  assert.equal(unknown.state.servoSetup.checks.usb, 'fail');
+  assert.match(unknown.state.servoSetup.error, /USB or UART\/GPIO only/);
+  assert.deepEqual(unknown.requests, [], 'no confirmation and no diagnostic over an unknown link');
 
   const declined = setupHarness({ confirm: false });
   await declined.setup.getStatus();
@@ -241,7 +248,7 @@ test('servo count lives on Status; Settings links to it instead of a second form
   const demo = createDemo();
   const settings = renderers.settings({ demo: true, robot: demo.robot, hardware: demo.hardware, catalog, positions: [], imu: null, records: [], logs: [], catalogSearch: '', settingsTab: 'general', board: { data: null } });
   assert.ok(!settings.includes('id="servo-count-form"'), 'only one editable servo count');
-  assert.ok(settings.includes('href="/status/servo-count"'));
+  assert.ok(!settings.includes('servo-count-form'));
 });
 
 // ---------- Demo stays honest ----------

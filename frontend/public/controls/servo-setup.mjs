@@ -1,4 +1,4 @@
-// Status → Set ID: change the saved ID of ONE isolated bus servo (USB only).
+// Status → Set ID: change the saved ID of ONE isolated bus servo (USB or UART/GPIO).
 // Pi contract: pi_pc_movement/SERVO_STATUS_API.md (GetSingleBusServoStatus, SetBusServoID).
 //
 //   locked ──Get Status──> checking ──all checks pass──> ready ──Set ID──> writing
@@ -40,7 +40,7 @@ export function checkBusId(value, name) {
 export const idFromInput = text => (String(text ?? '').trim() === '' ? NaN : Number(text));
 
 // V2_ID_BUSY: the bridge refused because another ID change is still in flight; nothing was sent.
-const nothingSent = error => ['ROBOT_BUSY', 'INVALID_PARAMS', 'CONFIRMATION_REQUIRED', 'USB_REQUIRED', 'ROBOT_METHOD_MISSING', 'V2_ID_BUSY'].includes(error?.code);
+const nothingSent = error => ['ROBOT_BUSY', 'INVALID_PARAMS', 'CONFIRMATION_REQUIRED', 'USB_REQUIRED', 'BOARD_LINK_UNSUPPORTED', 'ROBOT_METHOD_MISSING', 'V2_ID_BUSY'].includes(error?.code);
 
 // V2 write outcomes (bridge.mjs changeServoId). Never retried, never sent through V1.
 const V2_NOT_APPLIED = 'V2_ID_NOT_APPLIED', V2_UNKNOWN = 'V2_ID_OUTCOME_UNKNOWN';
@@ -77,7 +77,7 @@ export function createServoSetup(ctx) {
     catch (error) { fail('usb', `The board connection could not be read: ${error.details?.reason || error.message}`); return; }
     if (epoch !== state.epoch) { lock('The robot changed during the checks.'); changed(); return; }
     const active = board?.active;
-    if (active?.channel !== 'usb') { fail('usb', `The active connection is ${active?.channel === 'gpio' ? 'UART/GPIO' : 'unknown'}. Servo ID setup works over USB only.`); return; }
+    if (active?.channel !== 'usb' && active?.channel !== 'gpio') { fail('usb', `The active connection is ${active?.channel || 'unknown'}. Servo ID setup works over USB or UART/GPIO only.`); return; }
     s.board = board; s.checks.usb = 'ok'; s.checks.confirm = 'running'; changed();
     // 2. Explicit isolation confirmation (asked every time Get Status is pressed).
     if (!await confirmIsolation()) { fail('confirm', 'Not confirmed. Connect exactly one bus servo, then press Get Status again.'); return; }

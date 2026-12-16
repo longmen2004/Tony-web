@@ -42,11 +42,30 @@ export function freshDesigner() {
   return {
     phase: 'idle', configEpoch: null, config: null, error: '',
     project: emptyProject(), savedName: null, dirty: false, rev: 0,
-    selectedFrame: -1, group: null, selected: [], draft: {},
+    selectedFrame: -1, group: null, selected: [], viewFilter: 'all', autoApply: true, draft: {},
     measured: {}, measuredAt: null, torque: {},
     activity: null, running: null, failedIds: [], failures: [], notice: null,
-    libraryOpen: false, actions: null, actionsError: '', actionsLoading: false
+    libraryOpen: false, actions: null, actionsEpoch: null, actionsError: '', actionsLoading: false
   };
+}
+
+// Convert normalized robot UserActions into Actions → Library cards (Custom category).
+export function userActionRecords(actions) {
+  if (!Array.isArray(actions)) return [];
+  return actions.filter(item => item && typeof item.name === 'string' && NAME_PATTERN.test(item.name)).map(item => ({
+    id: `user-action:${item.name}`,
+    kind: 'user-action',
+    name: item.name,
+    library: 'UserActions',
+    action: item.name,
+    type: 'Custom',
+    icon: 'servo',
+    frames: int(item.frames) ? item.frames : null,
+    modified: typeof item.modified === 'string' ? item.modified : null,
+    description: int(item.frames)
+      ? `Pose Designer action (${item.frames} frame${item.frames === 1 ? '' : 's'}) saved on robot.`
+      : 'Pose Designer action saved on robot.'
+  }));
 }
 
 // ---------- Configuration from the Pi ----------
@@ -387,6 +406,16 @@ export function createPoseDesigner(ctx) {
     const d = view(); if (!d.config || (group !== 'all' && !GROUP_IDS.includes(group))) return;
     set({ group, selected: idsForGroup(d.config, group) }); changed();
   }
+  function clearSelection() {
+    set({ group: null, selected: [] }); changed();
+  }
+  function setViewFilter(filter) {
+    if (filter !== 'all' && !GROUP_IDS.includes(filter)) return;
+    set({ viewFilter: filter }); changed();
+  }
+  function setAutoApply(on) {
+    set({ autoApply: !!on }); changed();
+  }
   function toggleServo(id, on) {
     const d = view(); if (!servoById(d.config, id)) return;
     const selected = new Set(d.selected); on ? selected.add(id) : selected.delete(id);
@@ -395,6 +424,18 @@ export function createPoseDesigner(ctx) {
   function setDraft(id, text) {
     if (!servoById(view().config, id)) return;
     set({ draft: { ...view().draft, [id]: parseWhole(text) } });
+  }
+  // When Auto-apply is on, live UI edits to a valid pulse also update the selected frame.
+  function commitDraft(id) {
+    const d = view(), servo = servoById(d.config, id), frame = d.project.frames[d.selectedFrame];
+    if (!d.autoApply || !servo || !frame) return false;
+    const value = d.draft[id];
+    if (pulseError(servo, value)) return false;
+    if (frame.servos[id] === value) return false;
+    mutate(updateFrame(d.project, d.selectedFrame, { servos: { ...frame.servos, [id]: value } }), {
+      failedIds: d.failedIds.filter(item => item !== id)
+    });
+    return true;
   }
   function restore(id) {
     const d = view(), frame = d.project.frames[d.selectedFrame];
@@ -526,6 +567,12 @@ export function createPoseDesigner(ctx) {
       set({ notice: { tone: 'ok', text: `Preview of frame ${index + 1} requested (${frame.duration_ms} ms).` } });
     }, { activity: 'preview', message: 'Preview requested.' });
   }
+  async function previewFrame(index) {
+    if (!usable()) return;
+    if (!view().project.frames[index]) { notice('error', 'Select a frame to preview.'); return; }
+    selectFrame(index);
+    return preview();
+  }
   async function play() {
     if (!usable()) return;
     const d = view();
@@ -555,18 +602,18 @@ export function createPoseDesigner(ctx) {
   // ---- Saved actions on the robot ----
   async function refreshList() {
     if (!ready(state) || state.demo) return null;
-    if (!has('ListUserActions')) { set({ actionsError: describeError(gatewayError('ListUserActions'), 'ListUserActions') }); changed(); return null; }
+    if (!has('ListUserActions')) { set({ actionsEpoch: state.epoch, actionsError: describeError(gatewayError('ListUserActions'), 'ListUserActions') }); changed(); return null; }
     const epoch = state.epoch;
-    set({ actionsLoading: true }); changed();
+    set({ actionsLoading: true, actionsEpoch: epoch }); changed();
     try {
       const v1List = () => command('ListUserActions', []);
       const reply = typeof listActions === 'function' ? (await listActions({ v1List }))?.reply : await v1List();
       const actions = normalizeActionList(reply);
       if (epoch !== state.epoch) return null;
-      set({ actions, actionsError: '' });
+      set({ actions, actionsEpoch: epoch, actionsError: '' });
       return actions;
     } catch (error) {
-      if (epoch === state.epoch) set({ actionsError: describeError(error, 'ListUserActions') });
+      if (epoch === state.epoch) set({ actionsEpoch: epoch, actionsError: describeError(error, 'ListUserActions') });
       return null;
     } finally { if (epoch === state.epoch) { set({ actionsLoading: false }); changed(); } }
   }
@@ -656,7 +703,11 @@ export function createPoseDesigner(ctx) {
     }, { activity: 'saving', message: `Saved ${name} to the robot.` });
     if (!saved) return;
     const current = view();
-    set({ savedName: name, project: { ...current.project, name }, dirty: current.rev !== rev, failedIds: [], notice: { tone: 'ok', text: `Saved ${name} to the robot (${payload.frames.length} frame${payload.frames.length === 1 ? '' : 's'}).` } });
+    const updatedActions = normalizeActionList([
+      ...(current.actions || []).filter(item => item.name !== name),
+      { name, frames: payload.frames.length, modified: null }
+    ]);
+    set({ savedName: name, project: { ...current.project, name }, dirty: current.rev !== rev, failedIds: [], actions: updatedActions, notice: { tone: 'ok', text: `Saved ${name} to the robot (${payload.frames.length} frame${payload.frames.length === 1 ? '' : 's'}).` } });
     changed();
     if (current.libraryOpen) await refreshList();
   }
@@ -700,6 +751,6 @@ export function createPoseDesigner(ctx) {
       selectedFrame: d.project.frames.length ? Math.max(0, d.selectedFrame) : -1, draft: d.draft };
   }
 
-  return { loadConfig, selectGroup, toggleServo, setDraft, restore, setName, setDuration, selectFrame, addFrame, applyToFrame, frameOp,
-    release, hold, capture, preview, play, stop, refreshList, toggleLibrary, newProject, open, save, rename, remove, reset };
+  return { loadConfig, selectGroup, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, selectFrame, addFrame, applyToFrame, frameOp,
+    release, hold, capture, preview, previewFrame, play, stop, refreshList, toggleLibrary, newProject, open, save, rename, remove, reset };
 }

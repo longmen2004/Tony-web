@@ -78,12 +78,12 @@ test('V2 data maps into the existing panel shape; unreported link details stay n
   assert.equal(v1BoardFromV2({ saved: 'usb', active: 'usb' }), null);
 });
 
-test('the unchanged panel renders V2 data: same layout, restart notice, no false "missing"', () => {
+test('the summary renders V2 data while transport selection lives in the board selector', () => {
   const data = v1BoardFromV2({ saved: 'uart', active: 'usb', restart_required: true });
   const html = boardPanel({ demo: true, busy: false, catalog: [], board: { data } });
   assert.match(html, /Restart required/);
   assert.match(html, /data-op="confirm-restart"/);
-  assert.match(html, /value="gpio" checked/, 'the saved V2 uart choice selects the UART / GPIO radio');
+  assert.doesNotMatch(html, /name="board-channel"/, 'the summary no longer owns transport controls');
   assert.match(html, /Device node not reported/);
   assert.doesNotMatch(html, /<b>missing<\/b>/);
   // V1 data still renders exactly as before.
@@ -327,5 +327,5 @@ test('app.js: one confirmed write via the bridge, source/ETag kept beside the da
   // Set ID keeps reading the board through V1 (only its write may use V2, Phase 4 step 4).
   const setup = app.slice(app.indexOf('const servoSetup = createServoSetup'), app.indexOf('// ---- Actions & dance'));
   assert.match(setup, /readBoard: \(\) => command\('GetBoardCommunication'\)/);
-  assert.deepEqual([...setup.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId']);
+  assert.deepEqual([...setup.matchAll(/\bv2\.(\w+)/g)].map(m => m[1]), ['changeServoId', 'servoWorkspace']);
 });

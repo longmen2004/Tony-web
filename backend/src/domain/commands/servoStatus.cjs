@@ -26,7 +26,7 @@ module.exports = {
     resultFormat: "vendor-array",
     timeoutMs: 8000,
     routeOnly: "servo-setup",
-    notes: "USB only. Unaddressed diagnostic: use ONLY with exactly one bus servo physically connected (pass true). Returns id, position, temperature, voltage, offset and limits."
+    notes: "USB or UART/GPIO. Unaddressed diagnostic: use ONLY with exactly one bus servo physically connected (pass true). Returns id, position, temperature, voltage, offset and limits."
   },
   SetBusServoID: {
     category: "servo-status",
@@ -36,7 +36,7 @@ module.exports = {
     routeOnly: "servo-setup",
     // Kept from a failed reply so an uncertain write can be told apart from a refusal.
     failureDetails: ["code", "write_attempted", "verified", "observed_id"],
-    notes: "USB only, one physically connected servo. The Pi re-reads the current ID first and preserves the other settings. code id_change_not_verified means the write may have happened: never repeat it, read the status first."
+    notes: "USB or UART/GPIO, one physically connected servo. The Pi re-reads the current ID first and preserves the other settings. code id_change_not_verified means the write may have happened: never repeat it, read the status first."
   }
 };
 

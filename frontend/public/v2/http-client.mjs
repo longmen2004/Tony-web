@@ -321,6 +321,8 @@ export function createV2Client({
   // 202 with a command ID (and, when present, the exact Location of that
   // command) is accepted; anything else means we cannot follow the command, so
   // it is outcome `unknown`.
+  const workspaceKey = key => typeof key === 'string' && key.length >= 16 && key.length <= 128 && /^[\x21-\x7e]+$/.test(key);
+
   function acceptedCommand(result, robotId, what) {
     const command = result.data;
     const expected = command && typeof command.id === 'string' && COMMAND_ID_PATTERN.test(command.id)
@@ -594,6 +596,56 @@ export function createV2Client({
       const location = result.headers.get('location');
       if (location !== null && location !== expected) throw unreadable();
       return { command, commandId: command.id, location: expected, replayed: result.headers.get('idempotency-replayed') === 'true' };
+    },
+    // Status -> Positions Servo Workspace. Each admits ONE command and does not
+    // wait for it; anything refused before the request is built (bad IDs,
+    // pulses, duration, key, no CSRF token / credential) has status 0. They are
+    // mutations: a lost reply, timeout, 5xx or unreadable 202 is outcome
+    // `unknown`. Never retried here.
+    //   setServoPositions   PUT  /servos/positions  { duration_ms, positions: { "<id>": pulse } }
+    //   releaseServoTorque  PUT  /servos/torque     { ids, enabled: false, physical_support_confirmed: true }
+    //   moveServoPose       POST /servos/pose-moves { pose, physical_support_confirmed: true[, duration_ms] }
+    async setServoPositions(robotId, { changes, durationMs, idempotencyKey, signal } = {}) {
+      const invalid = title => new V2Problem({ status: 0, code: 'invalid_request', title, outcome: 'not_executed' });
+      if (!Array.isArray(changes) || !changes.length || new Set(changes.map(change => change?.id)).size !== changes.length ||
+        changes.some(change => !Number.isInteger(change?.id) || change.id < 1 || change.id > SERVO_ID_MAX ||
+          !Number.isInteger(change.pulse) || change.pulse < 0 || change.pulse > SERVO_TICKS_MAX)) {
+        throw invalid('Choose 1 or more different servo IDs, each with a pulse from 0 to 1000.');
+      }
+      if (!Number.isInteger(durationMs) || durationMs < 20 || durationMs > 30000) throw invalid('The duration must be 20 to 30000 ms.');
+      if (!workspaceKey(idempotencyKey)) throw invalid('Idempotency-Key must contain 16 to 128 visible characters.');
+      const positions = Object.fromEntries(changes.map(change => [String(change.id), change.pulse]));
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('PUT', robotPath(robotId) + '/servos/positions', {
+        body: { duration_ms: durationMs, positions }, idempotencyKey, signal, mutation: true, csrf
+      });
+      return acceptedCommand(result, robotId, 'servo position');
+    },
+    async releaseServoTorque(robotId, { ids, idempotencyKey, signal } = {}) {
+      const invalid = title => new V2Problem({ status: 0, code: 'invalid_request', title, outcome: 'not_executed' });
+      if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length || ids.some(id => !Number.isInteger(id) || id < 1 || id > SERVO_ID_MAX)) {
+        throw invalid('Choose 1 or more different servo IDs.');
+      }
+      if (!workspaceKey(idempotencyKey)) throw invalid('Idempotency-Key must contain 16 to 128 visible characters.');
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('PUT', robotPath(robotId) + '/servos/torque', {
+        body: { ids: [...ids], enabled: false, physical_support_confirmed: true }, idempotencyKey, signal, mutation: true, csrf
+      });
+      return acceptedCommand(result, robotId, 'torque release');
+    },
+    async moveServoPose(robotId, { pose, durationMs, idempotencyKey, signal } = {}) {
+      const invalid = title => new V2Problem({ status: 0, code: 'invalid_request', title, outcome: 'not_executed' });
+      if (!['initial', 'assembly'].includes(pose)) throw invalid('pose must be initial or assembly.');
+      if (durationMs !== undefined && (pose !== 'assembly' || !Number.isInteger(durationMs) || durationMs < 100 || durationMs > 5000)) {
+        throw invalid('Only the assembly pose takes a duration, from 100 to 5000 ms.');
+      }
+      if (!workspaceKey(idempotencyKey)) throw invalid('Idempotency-Key must contain 16 to 128 visible characters.');
+      const csrf = session ? await csrfForWrite(signal) : undefined;
+      const result = await request('POST', robotPath(robotId) + '/servos/pose-moves', {
+        body: { pose, physical_support_confirmed: true, ...(durationMs !== undefined ? { duration_ms: durationMs } : {}) },
+        idempotencyKey, signal, mutation: true, csrf
+      });
+      return acceptedCommand(result, robotId, 'pose');
     },
     // Control -> Mode Session (Phase 5 step 3). Safe read of the Pi's own
     // loaded/running/phase state. Returns the frozen modeSessionFrom() copy.

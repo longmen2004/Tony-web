@@ -30,7 +30,7 @@ export function servoSetupPanel(state, { supported }) {
   const working = s.phase === 'checking' || s.phase === 'writing';
   const offline = !(state.demo || (state.robot?.status === 'online' && state.hardware));
   const result = s.result ? `<p class="setup-result ${esc(s.result.kind)}" role="status">${esc(s.result.text)}</p>` : '';
-  return `<section class="panel setup-panel">${panelHead('Set servo ID', 'One isolated bus servo, USB only.', tag(ready ? 'Ready to edit' : working ? 'Working…' : 'Locked', ready ? 'green' : 'neutral'))}
+  return `<section class="panel setup-panel">${panelHead('Set servo ID', 'One isolated bus servo, over USB or UART/GPIO.', tag(ready ? 'Ready to edit' : working ? 'Working…' : 'Locked', ready ? 'green' : 'neutral'))}
     <ol class="setup-steps">
       <li>Stop the robot mode first (Control → Stop). The robot refuses diagnostics while a mode runs.</li>
       <li>Disconnect every other bus servo, so <strong>exactly one</strong> servo is connected to the controller.</li>

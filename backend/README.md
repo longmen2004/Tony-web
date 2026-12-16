@@ -116,7 +116,7 @@ frontend setup are documented in `../README.md`.
 | GET | /api/robots/:id/health | Check the robot using echo |
 | GET | /api/commands | Definitions of all 89 robot commands |
 | POST | /api/robots/:id/servo-status | `{ids}`: measured positions, batched, non-overlapping |
-| POST | /api/robots/:id/servo-setup | `{action:"diagnose"\|"set-id", confirmSingleServo:true, oldId, newId}`: USB-only isolated servo |
+| POST | /api/robots/:id/servo-setup | `{action:"diagnose"\|"set-id", confirmSingleServo:true, oldId, newId}`: isolated servo over USB or UART/GPIO |
 | POST | /api/robots/:id/commands | Validate and execute a registered command |
 | POST | /api/robots/:id/manual-movement | Held keys: `{action:"start", token, direction}`, `{action:"renew", token}`, `{action:"stop", token}`, which map to the Pi's PC movement API. The speed is the shared Walking speed: a new press sets the robot's keyboard timing factor (saved duration ÷ original, `services/keyboardTiming.cjs`) when it changed, after the robot is idle, and the reply includes `timing`. Movement button: `{action:"step", token, direction}`, which runs `RunActionWithSpeed` at that factor and returns after `active:false`. Action library: `{action:"play", token, library, actionName, times}` |
 | POST | /api/robots/:id/movement-timing | `{profiles:{slow,normal,fast}}`: validates the values, stops movement, waits for idle, then `SetMovementTiming` |

@@ -403,13 +403,14 @@ test('Settings text is fixed ASCII for every phase and reason, and unknown codes
   assert.doesNotMatch(html, /<img/);
 });
 
-test('the Settings General tab includes the API V2 session panel and its jump link', () => {
+test('the Settings General tab is reduced to Your connection', () => {
   const demo = createDemo();
   const state = { demo: true, robot: demo.robot, hardware: demo.hardware, catalog: [], positions: [], imu: null, records: [], logs: [], history: [[], [], []], catalogSearch: '', busy: false, calibrationJob: null, calibrationJobId: null, settingsTab: 'general', board: { data: null } };
   const html = settings(state);
-  assert.match(html, /id="settings-api-session"/);
-  assert.match(html, /href="#settings-api-session"/);
-  assert.match(html, /data-op="api-session-enable"/, 'off until the user opens it');
+  assert.match(html, /id="settings-connection"/);
+  assert.doesNotMatch(html, /id="settings-api-session"/);
+  assert.doesNotMatch(html, /href="#settings-api-session"/);
+  assert.doesNotMatch(html, /data-op="api-session-enable"/);
   assert.doesNotMatch(settings({ ...state, settingsTab: 'imu' }), /settings-api-session/);
 });
 

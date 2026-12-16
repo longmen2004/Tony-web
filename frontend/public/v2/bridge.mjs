@@ -250,7 +250,7 @@ const boardError = (code, reason, outcomeUnknown = false) => Object.assign(new E
 // - robot timeout/unreachable, invalid robot response, internal error, any
 // unknown code - is treated as "the ID may have changed", as V1 does.
 const ID_CHANGE_CERTAIN = new Set([
-  'robot_busy', 'usb_required', 'confirmation_required', 'invalid_params', 'invalid_request',
+  'robot_busy', 'usb_required', 'board_link_unsupported', 'confirmation_required', 'invalid_params', 'invalid_request',
   'robot_rejected', 'motion_active', 'robot_stale', 'presence_stale', 'permission_denied',
   'robot_method_missing', 'not_connected', 'robot_not_found', 'identity_conflict',
   'capability_unavailable', 'unsupported_hardware'
@@ -370,6 +370,7 @@ export function createV2Bridge({
   let lastStop = null;         // internal attempt record (includes the key; never exposed)
   let stopSeq = 0;
   let idChangeInFlight = false; // one Set ID write at a time
+  let workspaceInFlight = false; // one Servo Workspace write at a time
   let disposed = false;
 
   const sessionMode = () => host.get().auth === 'session';
@@ -697,6 +698,55 @@ export function createV2Bridge({
       return idChangeResult(await awaitIdCommand(robotId, admitted.commandId, admitted.command), newId);
     } finally {
       idChangeInFlight = false;
+    }
+  }
+
+  // Status -> Positions Servo Workspace writes: SetServoPulses, ReleaseServoTorque,
+  // ResetServoPose, MoveToAssemblyPose. V2 only (there is no V1 path): when the
+  // route is not 'v2' nothing is sent (`V2_WORKSPACE_UNAVAILABLE`). Otherwise
+  // exactly one admitted command per call with a fresh Idempotency-Key, then
+  // GET /commands/{id} until terminal. Never retried, never followed by V1.
+  //   resolves                     { action, result, commandId } (state succeeded)
+  //   `V2_WORKSPACE_NOT_APPLIED`   certain: refused before anything reached the robot
+  //   `V2_WORKSPACE_OUTCOME_UNKNOWN` it may have moved; the robot's own reason
+  //                                (e.g. "Mode 1 is running") is kept when known.
+  // request: { action: 'pulses', changes, durationMs } | { action: 'torque', ids }
+  //          | { action: 'initial' } | { action: 'assembly', durationMs? }
+  async function servoWorkspace({ robotId, ...request } = {}) {
+    const fail = (code, reason, outcomeUnknown) => Object.assign(new Error(reason), { code, details: { reason, outcomeUnknown } });
+    const notApplied = reason => fail('V2_WORKSPACE_NOT_APPLIED', `${reason} Nothing was moved.`, false);
+    const unknown = reason => fail('V2_WORKSPACE_OUTCOME_UNKNOWN', `${reason || 'API V2 did not confirm the servo command'}. The servos may have moved; press Refresh to read the positions. It was not sent again.`, true);
+    if (disposed || route().mode !== 'v2' || typeof robotId !== 'string' || !ROBOT_ID_PATTERN.test(robotId)) {
+      throw fail('V2_WORKSPACE_UNAVAILABLE', 'The Servo Workspace needs an API V2 connection to this robot (Settings → General). Nothing was sent.', false);
+    }
+    if (workspaceInFlight) throw fail('V2_WORKSPACE_BUSY', 'Another servo workspace command is still running.', false);
+    workspaceInFlight = true;
+    try {
+      const idempotencyKey = randomUUID();
+      let admitted;
+      try {
+        if (request.action === 'pulses') admitted = await client.setServoPositions(robotId, { changes: request.changes, durationMs: request.durationMs, idempotencyKey });
+        else if (request.action === 'torque') admitted = await client.releaseServoTorque(robotId, { ids: request.ids, idempotencyKey });
+        else if (request.action === 'initial' || request.action === 'assembly') {
+          admitted = await client.moveServoPose(robotId, { pose: request.action, ...(request.action === 'assembly' && request.durationMs !== undefined ? { durationMs: request.durationMs } : {}), idempotencyKey });
+        } else throw Object.assign(new Error('Unknown servo workspace action.'), { status: 0, outcome: 'not_executed' });
+      } catch (error) {
+        // Thrown before the request was built: nothing left the browser.
+        if (error?.status === 0 && error?.outcome === 'not_executed') throw notApplied(`${safeText(error.message) || 'The request was not valid.'}`);
+        if (noteAuthFailure(error)) { emit(); throw notApplied(`API V2 refused the session (${error.status}).`); }
+        if (error?.status === 0 || error?.status >= 500 || error?.outcome === 'unknown' || error?.outcome === 'partial') throw unknown(safeText(error?.message));
+        throw notApplied(`${safeText(error?.message) || 'API V2 refused the command'} (${safeCode(error?.code)}).`);
+      }
+      const command = await awaitCommand(robotId, admitted.commandId, admitted.command, servoIdPollBudgetMs,
+        suffix => unknown(`API V2 did not confirm the servo command${suffix}`));
+      if (command.state === 'succeeded' && command.outcome === 'executed') {
+        return { action: request.action, result: command.result ?? null, commandId: command.id };
+      }
+      const title = safeText(command.problem?.title);
+      if (command.state !== 'outcome_unknown' && command.outcome === 'not_executed') throw notApplied(`${title || 'The robot did not run the command'}.`);
+      throw unknown(title ? `The robot answered: ${title}` : null);
+    } finally {
+      workspaceInFlight = false;
     }
   }
 
@@ -1182,6 +1232,7 @@ export function createV2Bridge({
     readRecovery,
     decideRecovery,
     changeServoId,
+    servoWorkspace,
     startModeSession,
     stopModeSession,
     readModeSession,

@@ -10,10 +10,13 @@ export function sequencePanel(state, records) {
   const off = !ready(state) || state.busy;
   const rows = steps.map((step, index) => {
     const record = records.find(r => r.id === step.id);
+    const isUserAction = record?.kind === 'user-action';
     return `<li class="sequence-step">
       <span class="sequence-num mono">${index + 1}</span>
       <span class="sequence-name">${esc(record?.name || step.id)}</span>
-      <label class="sequence-times"><span class="sr-only">Repetitions for ${esc(record?.name || step.id)}</span>×<input type="number" min="1" max="${MAX_TIMES}" value="${step.times}" data-sequence-times="${index}"></label>
+      ${isUserAction
+        ? `<span class="sequence-times mono" title="Pose Designer actions play once per step">×1</span>`
+        : `<label class="sequence-times"><span class="sr-only">Repetitions for ${esc(record?.name || step.id)}</span>×<input type="number" min="1" max="${MAX_TIMES}" value="${step.times}" data-sequence-times="${index}"></label>`}
       <span class="sequence-tools">
         <button class="icon-button small" type="button" data-op="seq-up" data-index="${index}" aria-label="Move ${esc(record?.name || step.id)} up" ${index === 0 ? 'disabled' : ''}>↑</button>
         <button class="icon-button small" type="button" data-op="seq-down" data-index="${index}" aria-label="Move ${esc(record?.name || step.id)} down" ${index === steps.length - 1 ? 'disabled' : ''}>↓</button>

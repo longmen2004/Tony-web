@@ -44,6 +44,9 @@ export function setTimes(list, index, times) {
 export function resolveSteps(list, records) {
   return list.map(step => {
     const record = records.find(r => r.id === step.id);
-    return isAction(record) ? { name: record.name, library: record.library, action: record.action, times: step.times } : null;
+    if (!isAction(record)) return null;
+    const resolved = { name: record.name, library: record.library, action: record.action, times: record.kind === 'user-action' ? 1 : step.times };
+    if (record.kind === 'user-action') resolved.userAction = true;
+    return resolved;
   }).filter(Boolean);
 }

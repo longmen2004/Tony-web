@@ -62,7 +62,8 @@ test('all views render offline without invented telemetry and escape saved conte
   assert.ok(actionHtml.includes('&lt;img'));
   assert.ok(!actionHtml.includes('<img src=x'));
   assert.ok(renderers.overview(s).includes('API unavailable'));
-  assert.ok(renderers.settings(s).includes('Servo temperature'), 'feedback panel moved to Settings → General');
+  assert.ok(renderers.settings(s).includes('Your connection'), 'General is connection-only');
+  assert.ok(!renderers.settings(s).includes('Servo temperature'), 'feedback is not mixed into General');
   assert.ok(renderers.settings({ ...s, settingsTab: 'imu' }).includes('Start gyroscope calibration'));
   assert.equal(esc('"<>&\''), '&quot;&lt;&gt;&amp;&#39;');
   assert.deepEqual(imuAxes(null), { accel: [], gyro: [] });

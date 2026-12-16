@@ -14,5 +14,23 @@ module.exports = {
     parameters: ["channel"],
     resultFormat: "vendor-array",
     notes: "Saves usb or gpio for the next program restart. Rejected while moving or while a mode is loaded. Does not switch the open connection."
+  },
+  GetServoBoardConfig: {
+    category: "config",
+    parameters: [],
+    resultFormat: "vendor-array",
+    notes: "Returns the active/configured servo controller board, driver-derived transports, protocol facts and restart requirement."
+  },
+  TestServoBoardConnection: {
+    category: "config",
+    parameters: ["board", "transport"],
+    resultFormat: "vendor-array",
+    notes: "Non-moving, non-saving device/driver availability check. Device presence is not a verified board response."
+  },
+  SetServoBoardConfig: {
+    category: "config",
+    parameters: ["selection"],
+    resultFormat: "vendor-array",
+    notes: "Saves a known board and one of its supported transports for the next program restart. Derived serial settings cannot be supplied by clients."
   }
 };
