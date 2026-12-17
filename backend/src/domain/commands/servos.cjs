@@ -21,6 +21,7 @@ module.exports = {
     category: "servos",
     parameters: ["command"],
     resultFormat: "vendor-array",
+    timeoutMs: 10000,
     exampleParams: ["angularReadback"]
   },
   UnloadBusServo: {

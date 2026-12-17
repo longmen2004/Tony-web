@@ -34,3 +34,20 @@ export function recoveryPanel(state) {
         <button class="button full" data-op="stand-up" ${disabled(state, 'StandUp')}>${icon('arrow')} Run stand-up recovery</button>
         </section>`;
 }
+
+// Compact Actions sidebar toggle: Auto stand-up switch only, placed above Sequence.
+export function autoStandUpTogglePanel(state) {
+  return `<section class="panel auto-standup-panel">
+        <div class="toggle-row">
+        <div>
+        <strong>Auto stand-up</strong>
+        <small>Recover when a fall is detected.</small>
+        </div>
+        <label class="switch">
+        <input type="checkbox" id="auto-standup" ${state.recovery?.enabled ? 'checked' : ''} ${disabled(state, 'SetAutoStandUp')} aria-label="Enable automatic stand-up">
+        <span>
+        </span>
+        </label>
+        </div>
+        </section>`;
+}

@@ -1,5 +1,5 @@
 const { AppError } = require('../domain/errors.cjs');
-const { standAfterAction, runWhenIdle } = require('./actionSequence.cjs');
+const { standAfterAction, runWhenIdle, runCommandWhenIdle } = require('./actionSequence.cjs');
 const { validateCommand } = require('../domain/validateCommand.cjs');
 const { PC_MOVEMENT_RULES } = require('../domain/commands/pcMovement.cjs');
 const { keyboardTiming, profilesFor, sameFactor } = require('./keyboardTiming.cjs');
@@ -269,13 +269,14 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     catch (error) { throw explain(error); }
   }
 
-  // ---- Action library playback (RunActionFrom, then stand_slow) ----
+  // ---- Action library playback (RunActionFrom / PlayUserAction, then stand_slow) ----
   async function stopPlay(robotId, session) {
     if (session.stopping) return session.stopping;
     session.cancelled = true;
     session.stopping = (async () => {
       try {
-        await send(robotId, 'StopActionGroup', ['stopActionGroup']);
+        if (session.userAction) await Promise.allSettled([send(robotId, 'StopUserAction', []), send(robotId, 'StopActionGroup', ['stopActionGroup'])]);
+        else await send(robotId, 'StopActionGroup', ['stopActionGroup']);
         await Promise.allSettled([session.start]);
         await standAfterAction(commandService, robotId, standOptions);
         return { stopped: true, standingRequested: true };
@@ -307,6 +308,27 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     }
   }
 
+  async function playUser(robotId, { token, actionName }) {
+    validateCommand('PlayUserAction', [actionName, 1]);
+    if (isCancelled(robotId, token)) throw new AppError('MOVEMENT_CANCELLED', 'This movement was already released.', 409);
+    if (playSessions.has(robotId)) throw new AppError('ROBOT_BUSY', 'An action is already playing or stopping.', 409);
+    const session = { token, cancelled: false, userAction: true };
+    playSessions.set(robotId, session);
+    session.start = runCommandWhenIdle(commandService, robotId, 'PlayUserAction', [actionName, 1], { ...standOptions, cancelled: () => session.cancelled });
+    try {
+      await session.start;
+      if (session.cancelled) { await session.stopping; return { stopped: true }; }
+      await standAfterAction(commandService, robotId, { ...standOptions, cancelled: () => session.cancelled });
+      return { standingRequested: true, action: actionName };
+    } catch (error) {
+      if (session.stopping) { await session.stopping.catch(() => {}); throw error; }
+      await Promise.allSettled([send(robotId, 'StopUserAction', []), send(robotId, 'StopActionGroup', ['stopActionGroup']), send(robotId, 'StopBusServo', ['stopAction'])]);
+      throw error;
+    } finally {
+      if (playSessions.get(robotId) === session && !session.stopping) playSessions.delete(robotId);
+    }
+  }
+
   // Held-key requests, timed for the trace: arrival gap since the previous request of the
   // same press (a browser/network stall shows here) and the time spent answering it.
   const lastArrival = new Map(); // token -> time the previous start/renew/stop arrived
@@ -330,8 +352,8 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
   async function handle(robotId, body) {
     const { action, token } = body;
     const allowed = ['action', 'token', 'direction', 'library', 'actionName', 'times', 'seconds'];
-    if (!['start', 'renew', 'stop', 'step', 'play', 'duration'].includes(action) || typeof token !== 'string' || !PC_MOVEMENT_RULES.token.test(token)) {
-      throw new AppError('INVALID_PARAMS', 'Use start, renew, stop, step, play or duration with an 8-80 character movement token.');
+    if (!['start', 'renew', 'stop', 'step', 'play', 'play-user', 'duration'].includes(action) || typeof token !== 'string' || !PC_MOVEMENT_RULES.token.test(token)) {
+      throw new AppError('INVALID_PARAMS', 'Use start, renew, stop, step, play, play-user or duration with an 8-80 character movement token.');
     }
     if (Object.keys(body).some(key => !allowed.includes(key))) throw new AppError('INVALID_PARAMS', 'Unknown movement field.');
     if (action === 'start') return traced(robotId, body, () => start(robotId, body));
@@ -339,6 +361,7 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     if (action === 'stop') return traced(robotId, body, () => stop(robotId, token));
     if (action === 'step') return step(robotId, body);
     if (action === 'duration') return duration(robotId, body);
+    if (action === 'play-user') return playUser(robotId, body);
     return play(robotId, body);
   }
 

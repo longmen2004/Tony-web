@@ -14,13 +14,11 @@ export const navGroups = [
     { page: 'overview', label: 'Overview', icon: 'grid' },
     { page: 'control', label: 'Control', icon: 'gamepad', meta: '1–8' },
     { page: 'actions', label: 'Actions', icon: 'play' },
-    { page: 'actions', tab: 'pose-designer', label: 'Pose designer', sub: true },
     { page: 'vision', label: 'Vision', icon: 'eye' }
   ] },
   { label: 'Maintain', items: [
     { page: 'status', label: 'Diagnostics', icon: 'activity' },
-    { page: 'settings', label: 'Settings', icon: 'sliders' },
-    { page: 'settings', tab: 'imu', label: 'IMU calibration', sub: true }
+    { page: 'settings', label: 'Settings', icon: 'sliders' }
   ] }
 ];
 const tabAttribute = { settings: 'data-settings-tab', status: 'data-status-tab', actions: 'data-actions-tab' };
@@ -50,6 +48,7 @@ const paths = {
   check: '<path d="m5 12 4 4L20 5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   save: '<path d="M4 3h14l3 3v15H3V3Zm3 0v7h10V3M7 21v-7h10v7"/>',
+  folder: '<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v1"/>',
   shield: '<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6"/>',
@@ -142,12 +141,40 @@ export const servoNames = [
   'Right elbow', 'Right shoulder outer', 'Right shoulder inner'
 ];
 export const actionPresets = [
+  // Core 6 presets (kept first with stable IDs for existing sequences/tests)
   { id: 'stand', name: 'Stand at ease', action: 'stand_slow', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Settle into the standing pose.' },
   { id: 'step', name: 'A small step', action: 'go_forward_one_small_step', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'One short step forward, then stand.' },
   { id: 'wave', name: 'Say hello', action: 'wave', library: 'ActionGroups', type: 'Gesture', icon: 'activity', description: 'A friendly wave from your robot.' },
   { id: 'bow', name: 'Take a bow', action: 'bow', library: 'ActionGroups', type: 'Gesture', icon: 'imu', description: 'A little acknowledgement.' },
   { id: 'turn', name: 'Change direction', action: 'turn_left_small_step', library: 'ActionGroups', type: 'Movement', icon: 'target', description: 'A small turn to the left.' },
-  { id: 'dance', name: 'Find the rhythm', action: 'dance1', library: 'ActionGroups', type: 'Dance', icon: 'volume', description: 'Play the first built-in dance routine.' }
+  { id: 'dance', name: 'Find the rhythm', action: 'dance1', library: 'ActionGroups', type: 'Dance', icon: 'volume', description: 'Play the first built-in dance routine.' },
+  // Essential Movement actions
+  { id: 'go_forward', name: 'Walk forward', action: 'go_forward', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Walk forward one full gait cycle.' },
+  { id: 'back_one_step', name: 'Step backward', action: 'back_one_step', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Take one step backward.' },
+  { id: 'turn_right', name: 'Turn right', action: 'turn_right_small_step', library: 'ActionGroups', type: 'Movement', icon: 'target', description: 'A small turn to the right.' },
+  { id: 'left_move', name: 'Sidestep left', action: 'left_move', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Shift sideways to the left.' },
+  { id: 'right_move', name: 'Sidestep right', action: 'right_move', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Shift sideways to the right.' },
+  { id: 'stepping', name: 'March in place', action: 'stepping', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Step in place without moving forward.' },
+  { id: 'left_kick', name: 'Left kick', action: 'left_kick', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Kick forward with the left leg.' },
+  { id: 'right_kick', name: 'Right kick', action: 'right_kick', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Kick forward with the right leg.' },
+  { id: 'hurdles', name: 'Cross hurdle', action: 'hurdles', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Step over a low hurdle.' },
+  { id: 'climb_stairs', name: 'Climb stairs', action: 'climb_stairs', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Step up onto a stair.' },
+  // Essential Posture & recovery actions
+  { id: 'squat', name: 'Squat', action: 'squat', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Squat down and rise back up.' },
+  { id: 'stand_up_front', name: 'Stand up (front)', action: 'stand_up_front', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Stand up from lying face down.' },
+  { id: 'stand_up_back', name: 'Stand up (back)', action: 'stand_up_back', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Stand up from lying on its back.' },
+  // Essential Gesture & performance actions
+  { id: 'chest', name: 'Celebration', action: 'chest', library: 'ActionGroups', type: 'Gesture', icon: 'activity', description: 'Celebrate with a chest-beat gesture.' },
+  { id: 'twist', name: 'Twist waist', action: 'twist', library: 'ActionGroups', type: 'Gesture', icon: 'activity', description: 'Warm-up waist twist motion.' },
+  { id: 'wings_up', name: 'Spread arms', action: 'wings_up', library: 'ActionGroups', type: 'Gesture', icon: 'hand', description: 'Raise and spread both arms wide.' },
+  { id: 'wing_chun', name: 'Wing Chun', action: 'wing_chun', library: 'ActionGroups', type: 'Gesture', icon: 'hand', description: 'Perform a Wing Chun martial arts routine.' },
+  { id: 'left_uppercut', name: 'Left uppercut', action: 'left_uppercut', library: 'ActionGroups', type: 'Gesture', icon: 'hand', description: 'Throw a left uppercut punch.' },
+  { id: 'right_uppercut', name: 'Right uppercut', action: 'right_uppercut', library: 'ActionGroups', type: 'Gesture', icon: 'hand', description: 'Throw a right uppercut punch.' },
+  { id: 'sit_ups', name: 'Sit-ups', action: 'sit_ups', library: 'ActionGroups', type: 'Gesture', icon: 'activity', description: 'Perform a sit-up exercise.' },
+  // Additional Dance routines
+  { id: 'dance2', name: 'Dance 2', action: 'dance2', library: 'ActionGroups', type: 'Dance', icon: 'volume', description: 'Play the second built-in dance routine.' },
+  { id: 'dance3', name: 'Dance 3', action: 'dance3', library: 'ActionGroups', type: 'Dance', icon: 'volume', description: 'Play the third built-in dance routine.' },
+  { id: 'dance4', name: 'Dance 4', action: 'dance4', library: 'ActionGroups', type: 'Dance', icon: 'volume', description: 'Play the fourth built-in dance routine.' }
 ];
 export const behaviorModes = [{ id: 1, name: 'Remote control' }, { id: 2, name: 'Ball tracking' }, { id: 4, name: 'Line following' }, { id: 5, name: 'Color tracking' }, { id: 6, name: 'Face detection' }, { id: 7, name: 'AprilTag detection' }];
 export class ApiError extends Error { constructor(message, code, details) { super(message); this.code = code; this.details = details; } }

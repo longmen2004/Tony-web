@@ -29,6 +29,11 @@ export function addStep(list, id) {
   if (list.length >= MAX_STEPS) return list;
   return [...list, { id, times: 1 }];
 }
+export function insertStep(list, id, at = list.length) {
+  if (list.length >= MAX_STEPS) return list;
+  const index = Math.max(0, Math.min(at, list.length));
+  return [...list.slice(0, index), { id, times: 1 }, ...list.slice(index)];
+}
 export function removeStep(list, index) { return list.filter((_, i) => i !== index); }
 export function moveStep(list, index, delta) {
   const to = index + delta;
@@ -36,16 +41,27 @@ export function moveStep(list, index, delta) {
   const next = [...list]; [next[index], next[to]] = [next[to], next[index]];
   return next;
 }
+export function reorderStep(list, from, to) {
+  if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
+  const next = [...list];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return next;
+}
 export function setTimes(list, index, times) {
   const value = Math.max(1, Math.min(MAX_TIMES, Math.round(Number(times)) || 1));
   return list.map((step, i) => (i === index ? { ...step, times: value } : step));
+}
+export function adjustTimes(list, index, delta) {
+  if (!list[index]) return list;
+  return setTimes(list, index, list[index].times + delta);
 }
 // The steps to play, resolved to { name, library, action, times }.
 export function resolveSteps(list, records) {
   return list.map(step => {
     const record = records.find(r => r.id === step.id);
     if (!isAction(record)) return null;
-    const resolved = { name: record.name, library: record.library, action: record.action, times: record.kind === 'user-action' ? 1 : step.times };
+    const resolved = { name: record.name, library: record.library, action: record.action, times: step.times };
     if (record.kind === 'user-action') resolved.userAction = true;
     return resolved;
   }).filter(Boolean);

@@ -176,9 +176,9 @@ test("the Pi's last_error is shown clearly", () => {
   assert.deepEqual(ACTIVE_STATES, ['awaiting_pose', 'sampling', 'ready', 'cancelling']);
 });
 
-test("recovery stays under Actions while General remains connection-only", () => {
+test("compact Auto stand-up stays under Actions while General remains connection-only", () => {
   const actions = renderers.actions(demoState());
-  for (const text of ['Back on your feet', 'id="auto-standup"', 'data-op="stand-up"', 'Detected pose', 'front']) assert.ok(actions.includes(text), text);
+  for (const text of ['Auto stand-up', 'Recover when a fall is detected.', 'id="auto-standup"']) assert.ok(actions.includes(text), text);
   const general = renderers.settings(demoState());
   assert.ok(general.includes('Your connection'));
   assert.ok(!general.includes('What we can hear'));

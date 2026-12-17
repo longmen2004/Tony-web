@@ -10,10 +10,10 @@ import { servoNames } from '../ui-core.mjs';
 
 // Body groups in the order the Pose Designer selector shows them.
 export const BODY_GROUPS = [
-  { id: 'left_leg', label: 'Left leg', leg: true },
-  { id: 'right_leg', label: 'Right leg', leg: true },
   { id: 'left_arm', label: 'Left arm', leg: false },
-  { id: 'right_arm', label: 'Right arm', leg: false }
+  { id: 'right_arm', label: 'Right arm', leg: false },
+  { id: 'left_leg', label: 'Left leg', leg: true },
+  { id: 'right_leg', label: 'Right leg', leg: true }
 ];
 export const GROUP_IDS = BODY_GROUPS.map(group => group.id);
 

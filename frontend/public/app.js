@@ -23,7 +23,7 @@ import { createLineSelection, freshLineSelection, lineApplyBlocker } from './con
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale, cameraFromReply } from './controls/camera-settings.mjs';
 import { createPoseDesigner, freshDesigner, userActionRecords } from './controls/pose-designer.mjs';
 import { loadBoardChoice, boardCatalog, boardDraft, boardProfile, boardTransport } from './controls/board-choice.mjs';
-import { SEQUENCE_KEY, cleanSequence, addStep, removeStep, moveStep, setTimes, resolveSteps } from './controls/sequence.mjs';
+import { SEQUENCE_KEY, MAX_STEPS, isAction, cleanSequence, addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, resolveSteps } from './controls/sequence.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
 // Only the robot list, the selected robot's presence/capabilities (read-only, Phase 4
 // step 1), the Status → Positions servo read (read-only, Phase 4 step 2) and the
@@ -51,8 +51,17 @@ function runSequence() {
       guard();
       state.lastAction = `Sequence ${index + 1}/${steps.length} · ${step.name}`;
       const label = $('#last-action-label'); if (label) label.textContent = state.lastAction;
-      if (step.userAction) await command('PlayUserAction', [step.action, 1]);
-      else await playThenStand(step.library, step.action, step.times);
+      if (step.userAction) {
+        const record = allLibraryRecords().find(r => r.kind === 'user-action' && r.action === step.action);
+        const isPose = record?.type === 'Pose';
+        for (let rep = 0; rep < step.times; rep++) {
+          guard();
+          state.lastAction = `Sequence ${index + 1}/${steps.length} · ${step.name}${step.times > 1 ? ` (${rep + 1}/${step.times})` : ''}`;
+          const repLabel = $('#last-action-label'); if (repLabel) repLabel.textContent = state.lastAction;
+          if (isPose) await playPoseHoldThenStand(step.action, guard);
+          else await playUserThenStand(step.action);
+        }
+      } else await playThenStand(step.library, step.action, step.times);
     }
     state.lastAction = `Sequence finished requesting ${steps.length} step(s)`;
   }, { message: 'Sequence requested step by step.' });
@@ -126,6 +135,70 @@ async function playThenStand(library, actionName, times = 1) {
     });
   } finally { if (activeActionToken === token) activeActionToken = null; }
 }
+const POSE_HOLD_MS = 5000;
+async function sleepGuarded(ms, guard) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    guard();
+    await new Promise(resolve => setTimeout(resolve, Math.min(150, end - Date.now())));
+  }
+  guard();
+}
+async function commandWhenIdle(method, params, guard = () => {}) {
+  const deadline = Date.now() + 120000;
+  while (Date.now() < deadline) {
+    guard();
+    try { return await command(method, params); }
+    catch (error) {
+      if (!isPlayBusyError(error)) throw error;
+      await sleepGuarded(150, guard);
+    }
+  }
+  throw new Error(`Another action is still running; ${method} timed out.`);
+}
+async function standSlowNow(guard = null) {
+  if (hasCommand(state.catalog, 'RunActionFrom', state.hardware)) {
+    if (guard) await commandWhenIdle('RunActionFrom', ['ActionGroups', 'stand_slow', 1], guard);
+    else await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
+    if (state.demo) return;
+    if (guard) await sleepGuarded(120, guard);
+    else await new Promise(resolve => setTimeout(resolve, 120));
+    if (!active() || state.demo) return;
+    try { await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]); }
+    catch (error) { if (!isPlayBusyError(error)) return; }
+    return;
+  }
+  if (hasCommand(state.catalog, 'StopUserActionAndStand', state.hardware)) {
+    await command('StopUserActionAndStand', []);
+  }
+}
+async function playPoseHoldThenStand(actionName, guard) {
+  if (!state.demo) await waitForTelemetryIdle();
+  guard();
+  await commandWhenIdle('PlayUserAction', [actionName, 1], guard);
+  if (!state.demo) {
+    await sleepGuarded(120, guard);
+    try { await command('PlayUserAction', [actionName, 1]); }
+    catch (error) { if (!isPlayBusyError(error)) { /* already started */ } }
+  }
+  await sleepGuarded(POSE_HOLD_MS + 500, guard);
+  await standSlowNow(guard);
+}
+async function playUserThenStand(actionName) {
+  if (state.demo) {
+    await command('PlayUserAction', [actionName, 1]);
+    await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
+    return;
+  }
+  const token = crypto.randomUUID();
+  activeActionToken = token;
+  try {
+    return await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+      method: 'POST', timeout: 140000,
+      body: JSON.stringify({ action: 'play-user', token, actionName })
+    });
+  } finally { if (activeActionToken === token) activeActionToken = null; }
+}
 // Held W/A/S/D -> the Pi's PC movement API (via the gateway). See controls/held-movement.mjs.
 // The speed comes from the shared Walking speed: the gateway sets the robot's keyboard
 // timing factor for each new key press and returns it as `timing`.
@@ -158,7 +231,7 @@ const heldMovement = createHeldMovement({
 });
 // Background robot reads wait while the body moves (controls/motion-quiet.mjs).
 const motionQuiet = createMotionQuiet();
-const bodyMoving = () => motionQuiet.quiet(heldMovement.active || !!activeActionToken);
+const bodyMoving = () => motionQuiet.quiet(heldMovement.active || !!activeActionToken || !!state.poseDesigner?.running);
 // Gamepad control: joystick.service walks the robot by itself, so the page cannot see
 // when the body moves. Joint reads use the same servo bus as its gait frames, so they
 // wait for the whole time Gamepad control runs (also when another tab started it).
@@ -380,12 +453,61 @@ const posePromptName = ({ title, value = '', hint = '' }) => editorQuestion(titl
 // Phase 4 step 6: only the saved actions list and Save / Save as may use API V2 (the
 // bridge `v2` is created below; these run on user actions, after it exists). Demo
 // always uses V1. Open, rename, delete, play, preview, torque and stops stay V1.
+// Browser-only frame labels per Pose Designer action name (Pi stores duration_ms + servos only).
+const POSE_LABELS_KEY = 'rcsa.studio.poseFrameLabels';
+function readAllPoseLabels() { try { const raw = JSON.parse(localStorage.getItem(POSE_LABELS_KEY) || '{}'); return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}; } catch { return {}; } }
+function savePoseLabels(name, frames) {
+  if (!name || !Array.isArray(frames)) return;
+  const all = readAllPoseLabels();
+  const labels = frames.map(f => (typeof f?.label === 'string' ? f.label.trim().slice(0, 40) : ''));
+  if (labels.some(Boolean)) all[name] = labels; else delete all[name];
+  try { localStorage.setItem(POSE_LABELS_KEY, JSON.stringify(all)); } catch { /* storage unavailable */ }
+}
+function applyStoredPoseLabels(name) {
+  const labels = readAllPoseLabels()[name];
+  if (!Array.isArray(labels) || !state.poseDesigner?.project?.frames) return;
+  labels.forEach((label, i) => { if (label && state.poseDesigner.project.frames[i]) poseDesigner.setFrameLabel(i, label); });
+}
+let telemetryInFlight = null;
+async function waitForTelemetryIdle() {
+  if (!telemetryInFlight) return;
+  await Promise.race([telemetryInFlight.catch(() => {}), new Promise(resolve => setTimeout(resolve, 2500))]);
+}
+function isPlayBusyError(error) {
+  if (error?.code !== 'ROBOT_REJECTED') return false;
+  const reason = String(error.details?.reason || error.message || '').trim().toLowerCase();
+  return reason.includes('still running') || reason.includes('already running');
+}
 const poseDesigner = createPoseDesigner({
   state, command, runWrite, toast, confirm: poseConfirm, promptName: posePromptName,
   listActions: ({ v1List }) => state.demo ? v1List().then(reply => ({ reply, source: 'v1' }))
     : v2.listUserActions({ robotId: state.robot?.id, v1List }),
   saveAction: ({ name, frames, overwrite, v1Save }) => state.demo ? v1Save().then(() => ({ source: 'v1' }))
     : v2.saveUserAction({ robotId: state.robot?.id, name, frames, overwrite, v1Save }),
+  beforeCommand: () => state.demo ? Promise.resolve() : waitForTelemetryIdle(),
+  verifyPlayStarted: async ({ ms, retry }) => {
+    // Hiwonder's ActionGroupControl keeps a cooperative stop flag if Stop was called
+    // while idle, causing the first PlayUserAction to exit immediately without moving.
+    // Probing once after 120 ms (strictly shorter than ms) is rejected with "running"
+    // when attempt #1 is already playing, and starts playback if attempt #1 was eaten.
+    if (state.demo || ms < 250) return;
+    await new Promise(resolve => setTimeout(resolve, 120));
+    if (!active() || state.demo) return;
+    try { await retry(); }
+    catch (error) { if (!isPlayBusyError(error)) return; }
+  },
+  resetRobotPose: async ({ wasRunning = false } = {}) => {
+    if (wasRunning && hasCommand(state.catalog, 'StopUserAction', state.hardware)) {
+      await command('StopUserAction', []).catch(() => {});
+    }
+    await standSlowNow();
+  },
+  standAfterPose: async () => {
+    if (!active() || state.demo) return;
+    await waitForTelemetryIdle();
+    await standSlowNow();
+  },
+  onLiveNudge: () => updateSensorDom(),
   changed: () => { if (state.page === 'actions' && !root.contains(document.activeElement?.closest?.('input:not([type=checkbox]),select,textarea'))) render(); }
 });
 const poseDesignerOpen = () => state.page === 'actions' && state.actionsTab === 'pose-designer';
@@ -573,6 +695,42 @@ function updateSensorDom() {
     el.innerHTML = `<path d="M${points.join(' L')}"/>`;
   });
   if ($('#actual-position')) $('#actual-position').innerHTML = `${format(state.positions[state.selectedServo - 1], 0)}<small>ticks</small>`;
+  const pd = state.poseDesigner;
+  const jogAllowed = !!pd?.jogMode && !state.busy && !pd?.activity && !pd?.running && !state.demo && active() && hasCommand(state.catalog, 'SetBusServoPulse', state.hardware);
+  $$('[data-pose-measured]').forEach(el => {
+    const id = Number(el.dataset.poseMeasured);
+    const live = state.positions[id - 1];
+    if (!Number.isFinite(live)) return;
+    el.textContent = String(live);
+    const min = Number(el.dataset.min), max = Number(el.dataset.max);
+    const hasBounds = Number.isFinite(min) && Number.isFinite(max);
+    const out = hasBounds && (live < min || live > max);
+    const pct = hasBounds ? Math.max(0, Math.min(1, (live - min) / Math.max(1, max - min))) : 0.5;
+    const near = hasBounds && !out && (pct <= 0.1 || pct >= 0.9);
+    el.classList.toggle('out-of-range', out);
+    el.classList.toggle('near-limit', near);
+    const bar = root.querySelector(`[data-pose-bar="${id}"]`);
+    if (bar) {
+      bar.classList.remove('empty');
+      bar.classList.toggle('out-of-range', out);
+      bar.classList.toggle('near-limit', near);
+      const fill = bar.querySelector(`[data-pose-bar-fill="${id}"]`);
+      const dot = bar.querySelector(`[data-pose-bar-dot="${id}"]`);
+      if (fill) fill.setAttribute('width', (pct * 112).toFixed(1));
+      if (dot) dot.setAttribute('cx', (4 + pct * 112).toFixed(1));
+    }
+    const row = el.closest('[data-pose-joint-row]');
+    if (row) row.classList.toggle('invalid', out);
+    const rounded = Math.round(live);
+    const dec = root.querySelector(`[data-pose-step-dec="${id}"]`);
+    const inc = root.querySelector(`[data-pose-step-inc="${id}"]`);
+    if (dec) { const off = !jogAllowed || out || rounded <= min; dec.dataset.initialDisabled = String(off); dec.disabled = off; }
+    if (inc) { const off = !jogAllowed || out || rounded >= max; inc.dataset.initialDisabled = String(off); inc.disabled = off; }
+  });
+  $$('[data-pose-dot-id]').forEach(dot => {
+    const id = Number(dot.dataset.poseDotId);
+    dot.classList.toggle('jog-active', !!pd?.jogMode && pd.activeJogId === id);
+  });
   const recovery = $('#control-recovery-status');
   if (recovery) recovery.textContent = state.recovery ? state.recovery.enabled ? 'Enabled' : 'Off' : 'Unavailable';
   const autoStand = $('#auto-standup');
@@ -589,16 +747,18 @@ async function telemetry({ rerender = false } = {}) {
   if (!active() || state.polling || busQuiet()) return;
   state.polling = true; const epoch = state.epoch; const started = performance.now();
   const methods = ['GetBusServosPulse', 'GetIMUData', 'GetAutoStandUpStatus'];
+  const work = (async () => {
   try {
-    // On the Status page the bus is read by the Status poller instead (one reader at a time).
-    const skip = m => m === 'GetBusServosPulse' && state.page === 'status';
+    // On Status the bus is read by the Status poller; on Pose Designer pause background reads
+    // only while a write/capture is active so live joint values still update while posing by hand.
+    const skip = m => m === 'GetBusServosPulse' && (state.page === 'status' || (poseDesignerOpen() && (state.busy || !!state.poseDesigner?.activity)));
     const results = await Promise.allSettled(methods.map(m => skip(m) ? Promise.resolve(null) : hasCommand(state.catalog, m, state.hardware)
       ? (m === 'GetAutoStandUpStatus' ? recoveryCommand(m) : command(m, m === 'GetBusServosPulse' ? ['angularReadback'] : []))
       : Promise.reject(new Error('Unsupported'))));
     if (epoch !== state.epoch) return;
     const hadPositions = state.positions.length > 0, hadImu = !!state.imu;
     if (skip('GetBusServosPulse')) { /* keep the last overview positions */ }
-    else if (results[0].status === 'fulfilled') { state.positions = readArray(results[0].value).map(v => typeof v === 'number' && Number.isFinite(v) ? v : null); state.syncedAt = Date.now(); }
+    else if (results[0].status === 'fulfilled') { state.positions = readArray(results[0].value).map(v => typeof v === 'number' && Number.isFinite(v) ? v : null); state.positionsAt = Date.now(); state.syncedAt = state.positionsAt; }
     else state.positions = [];
     if (results[1].status === 'fulfilled') {
       state.imu = results[1].value;
@@ -608,9 +768,13 @@ async function telemetry({ rerender = false } = {}) {
     state.recovery = results[2].status === 'fulfilled' ? results[2].value : null;
     if (recoveryMonitor.apply(state.recovery)) rerender = true;
     state.latency = results.some(r => r.status === 'fulfilled') ? state.demo ? 18 : Math.round(performance.now() - started) : null;
-    if (rerender || hadPositions !== (state.positions.length > 0) || hadImu !== !!state.imu || (state.page === 'overview' && !root.contains(document.activeElement))) render();
+    const poseLiveOnly = poseDesignerOpen();
+    if (rerender || (!poseLiveOnly && (hadPositions !== (state.positions.length > 0) || hadImu !== !!state.imu)) || (state.page === 'overview' && !root.contains(document.activeElement))) render();
     else { updateChrome(); updateSensorDom(); }
-  } finally { state.polling = false; }
+  } finally { state.polling = false; if (telemetryInFlight === work) telemetryInFlight = null; }
+  })();
+  telemetryInFlight = work;
+  return work;
 }
 async function runWrite(label, task, { stop = false, message = 'Command accepted.' } = {}) {
   if (!active()) { toast('Connect a robot or explore demo mode first.'); return; }
@@ -1114,6 +1278,44 @@ function resetRobotPages() {
   poseDesigner.reset();       // config, torque and readings belong to the previous robot
 }
 function persistRecords() { localStorage.setItem('rcsa.studio.records', JSON.stringify(state.records)); }
+async function deleteLibraryRecord(id) {
+  const record = allLibraryRecords().find(r => r.id === id);
+  if (!record) return;
+  if (record.kind === 'user-action') {
+    const name = record.action;
+    const ok = await poseConfirm({
+      title: `Delete ${name}?`,
+      body: `${name} will be deleted from the robot. This cannot be undone from the website.`,
+      confirmLabel: 'Delete'
+    });
+    if (!ok) return;
+    await runWrite(`Delete ${name}`, async guard => {
+      await command('DeleteUserAction', [name]);
+      guard();
+    }, { message: `Deleted ${name} from the robot.` });
+    // Remove from cached user actions, sequence, and savedName if open in Pose Designer.
+    const d = state.poseDesigner;
+    const remainingActions = Array.isArray(d.actions) ? d.actions.filter(item => item.name !== name) : d.actions;
+    const savedCleared = d.savedName === name ? { savedName: null, dirty: d.project.frames.length > 0 } : {};
+    state.poseDesigner = { ...d, actions: remainingActions, ...savedCleared };
+    const nextSeq = state.sequence.filter(step => step.id !== id);
+    if (nextSeq.length !== state.sequence.length) storeSequence(nextSeq); else render();
+    poseDesigner.refreshList().catch(() => {});
+    return;
+  }
+  if (!state.records.some(r => r.id === id)) return;
+  const ok = await poseConfirm({
+    title: `Delete ${record.name}?`,
+    body: 'Remove this saved item from this browser?',
+    confirmLabel: 'Delete'
+  });
+  if (!ok) return;
+  state.records = state.records.filter(r => r.id !== id);
+  persistRecords();
+  const nextSeq = state.sequence.filter(step => step.id !== id);
+  if (nextSeq.length !== state.sequence.length) storeSequence(nextSeq); else render();
+  toast(`Deleted ${record.name}.`);
+}
 function openEditor(title, html, submit) { $('#editor-title').textContent = title; $('#editor-form').innerHTML = html; editorSubmit = submit; $('#editor-dialog').showModal(); }
 function savePose() {
   if (!state.positions.length || state.positions.some(v => !Number.isInteger(v))) { toast('Read the current joint positions before saving a pose.'); return; }
@@ -1313,19 +1515,26 @@ async function perform(op, button) {
     case 'add-action': return addAction();
     case 'seq-add': return storeSequence(addStep(state.sequence, button.dataset.id));
     case 'seq-remove': return storeSequence(removeStep(state.sequence, Number(button.dataset.index)));
+    case 'seq-dec': return storeSequence(adjustTimes(state.sequence, Number(button.dataset.index), -1));
+    case 'seq-inc': return storeSequence(adjustTimes(state.sequence, Number(button.dataset.index), 1));
     case 'seq-up': return storeSequence(moveStep(state.sequence, Number(button.dataset.index), -1));
     case 'seq-down': return storeSequence(moveStep(state.sequence, Number(button.dataset.index), 1));
     case 'seq-clear': return storeSequence([]);
     case 'seq-run': return runSequence();
     case 'run-record': {
       const record = allLibraryRecords().find(r => r.id === button.dataset.id); if (!record) return;
-      return runWrite(record.name, async () => {
+      return runWrite(record.name, async guard => {
         if (record.kind === 'pose') {
           await command('SetBusServoPulse', moveParams(record.targets, record.duration));
-          state.lastAction = record.name;
+          await sleepGuarded((Number(record.duration) || 500) + POSE_HOLD_MS, guard);
+          await standSlowNow();
+          state.lastAction = `${record.name} (5s) → stand_slow`;
+        } else if (record.kind === 'user-action' && record.type === 'Pose') {
+          await playPoseHoldThenStand(record.action, guard);
+          state.lastAction = `${record.name} (5s) → stand_slow`;
         } else if (record.kind === 'user-action') {
-          await command('PlayUserAction', [record.action, 1]);
-          state.lastAction = `${record.name} (once)`;
+          await playUserThenStand(record.action);
+          state.lastAction = `${record.name} → stand_slow`;
         } else {
           await playThenStand(record.library, record.action, state.repeats);
           state.lastAction = `${record.name} → stand_slow`;
@@ -1438,28 +1647,61 @@ async function perform(op, button) {
       const name = button.dataset.name;
       navigate('actions', true, 'pose-designer');
       await poseDesigner.loadConfig();
-      if (state.poseDesigner.phase === 'ready') await poseDesigner.open(name);
+      if (state.poseDesigner.phase === 'ready') {
+        await poseDesigner.open(name);
+        if (state.poseDesigner.savedName === name) { applyStoredPoseLabels(name); render(); }
+      }
       return;
     }
     case 'pose-open-custom-library':
       state.actionFilter = 'Custom';
       navigate('actions', true, 'library');
       return;
-    case 'pose-new': return poseDesigner.newProject();
+    case 'pose-new': return poseDesigner.newProject({ stand: true });
     case 'pose-load': return poseDesigner.toggleLibrary();
     case 'pose-library-refresh': await poseDesigner.refreshList(); return;
-    case 'pose-open': return poseDesigner.open(button.dataset.name);
+    case 'library-zero-point': return runWrite('Set zero point', async guard => {
+      if (!state.demo) await waitForTelemetryIdle();
+      await standSlowNow(guard);
+      state.lastAction = 'Set zero point (stand_slow)';
+    }, { message: 'Robot moved to zero point (stand_slow).' });
+    case 'pose-open': {
+      const name = button.dataset.name;
+      await poseDesigner.open(name);
+      if (state.poseDesigner.savedName === name) { applyStoredPoseLabels(name); render(); }
+      return;
+    }
     case 'pose-rename': return poseDesigner.rename(button.dataset.name);
     case 'pose-delete': return poseDesigner.remove(button.dataset.name);
-    case 'pose-save': return poseDesigner.save();
-    case 'pose-save-as': return poseDesigner.save({ saveAs: true });
+    case 'pose-save': {
+      const prevSaved = state.poseDesigner.savedName;
+      await poseDesigner.save();
+      if (state.poseDesigner.savedName) {
+        if (prevSaved && prevSaved !== state.poseDesigner.savedName) {
+          const all = readAllPoseLabels();
+          if (all[prevSaved]) { delete all[prevSaved]; try { localStorage.setItem(POSE_LABELS_KEY, JSON.stringify(all)); } catch { /* ignore */ } }
+        }
+        savePoseLabels(state.poseDesigner.savedName, state.poseDesigner.project.frames);
+      }
+      return;
+    }
+    case 'pose-save-as': {
+      await poseDesigner.save({ saveAs: true });
+      if (state.poseDesigner.savedName) savePoseLabels(state.poseDesigner.savedName, state.poseDesigner.project.frames);
+      return;
+    }
     case 'pose-play': case 'pose-play-all': return poseDesigner.play();
-    case 'pose-stop': return poseDesigner.stop();
-    case 'pose-stop-stand': return poseDesigner.stop({ stand: true });
+    case 'pose-stop': case 'pose-stop-stand': return poseDesigner.stop({ stand: true });
     case 'pose-group': return poseDesigner.selectGroup(button.dataset.group);
+    case 'pose-limb': return poseDesigner.toggleGroup(button.dataset.group);
+    case 'pose-joint-dot': {
+      const id = Number(button.dataset.id);
+      return poseDesigner.toggleServo(id, !state.poseDesigner.selected.includes(id));
+    }
     case 'pose-clear-selection': return poseDesigner.clearSelection();
     case 'pose-view-filter': return poseDesigner.setViewFilter(button.dataset.viewFilter);
     case 'pose-release': return poseDesigner.release();
+    case 'pose-nudge': return poseDesigner.nudgeServo(Number(button.dataset.id), Number(button.dataset.delta), { liveOnly: true });
     case 'pose-capture': return poseDesigner.capture();
     case 'pose-capture-frame': return poseDesigner.capture({ asNewFrame: true });
     case 'pose-hold': return poseDesigner.hold();
@@ -1470,6 +1712,8 @@ async function perform(op, button) {
     case 'pose-frame-preview': return poseDesigner.previewFrame(Number(button.dataset.index));
     case 'pose-frame-duplicate': return poseDesigner.frameOp('duplicate');
     case 'pose-frame-delete': return poseDesigner.frameOp('delete');
+    case 'pose-frame-zero': return poseDesigner.addZeroPointFrame();
+    case 'pose-frames-clear': return poseDesigner.clearFrames();
     case 'pose-frame-up': return poseDesigner.frameOp('up');
     case 'pose-frame-down': return poseDesigner.frameOp('down');
     case 'pose-preview': return poseDesigner.preview();
@@ -1490,8 +1734,178 @@ document.addEventListener('click', event => {
   const nav = event.target.closest('[data-nav]'); if (nav) { event.preventDefault(); navigate(nav.dataset.nav, true, nav.dataset.settingsTab || nav.dataset.statusTab || nav.dataset.actionsTab); return; }
   const select = event.target.closest('[data-select-robot]'); if (select) { selectRobot(select.dataset.selectRobot).catch(failure); return; }
   const filter = event.target.closest('[data-filter]'); if (filter) { state.actionFilter = filter.dataset.filter; render(); return; }
-  const op = event.target.closest('[data-op]'); if (op && !op.disabled) Promise.resolve(perform(op.dataset.op, op)).catch(failure);
+  const op = event.target.closest('[data-op]');
+  if (op && !op.disabled) {
+    // Mouse/touch press on − / + is already handled by pointerdown (supports press-and-hold).
+    if (op.dataset.op === 'pose-nudge' && event.detail > 0) return;
+    Promise.resolve(perform(op.dataset.op, op)).catch(failure);
+    return;
+  }
+  // Pose Designer: clicking anywhere on a frame row selects that frame (except interactive controls).
+  const frameRow = event.target.closest('[data-pose-frame-row]');
+  if (frameRow && !event.target.closest('button, select')) {
+    const idx = Number(frameRow.dataset.poseFrameRow);
+    if (idx !== state.poseDesigner.selectedFrame && !event.target.closest('input')) poseDesigner.selectFrame(idx);
+  }
 });
+// Pose Designer: press-and-hold − / + to move a servo continuously by ±5 within limits.
+let poseJogHold = null;
+function stopPoseJogHold() {
+  if (!poseJogHold) return;
+  poseJogHold.active = false;
+  if (poseJogHold.timer) clearTimeout(poseJogHold.timer);
+  poseJogHold = null;
+}
+document.addEventListener('pointerdown', event => {
+  if (event.button !== 0 && event.pointerType === 'mouse') return;
+  const btn = event.target.closest('[data-op="pose-nudge"]');
+  if (!btn || btn.disabled) return;
+  stopPoseJogHold();
+  const id = Number(btn.dataset.id), delta = Number(btn.dataset.delta);
+  const hold = { active: true, timer: null };
+  poseJogHold = hold;
+  (async () => {
+    let first = true;
+    while (hold.active) {
+      const moved = await poseDesigner.nudgeServo(id, delta, { liveOnly: true });
+      if (!moved || !hold.active) break;
+      await new Promise(resolve => { hold.timer = setTimeout(resolve, first ? 240 : 95); });
+      first = false;
+    }
+    if (poseJogHold === hold) poseJogHold = null;
+  })().catch(failure);
+});
+window.addEventListener('pointerup', stopPoseJogHold);
+window.addEventListener('pointercancel', stopPoseJogHold);
+window.addEventListener('blur', stopPoseJogHold);
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopPoseJogHold(); });
+
+// Actions → Sequence, Trash & Pose Designer Timeline: drag-and-drop handlers.
+let seqDragActionId = null, seqDragStepIndex = null, poseDragFrameIndex = null, poseDropAfter = false, trashDragId = null;
+function clearSeqDragUi() {
+  root.querySelectorAll('.is-dragging').forEach(el => el.classList.remove('is-dragging'));
+  root.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+  root.querySelectorAll('.drop-before').forEach(el => el.classList.remove('drop-before'));
+  root.querySelectorAll('.drop-after').forEach(el => el.classList.remove('drop-after'));
+}
+document.addEventListener('dragstart', event => {
+  if (event.target.closest('button, input, select, a, label')) { event.preventDefault(); return; }
+  const poseRow = event.target.closest('[data-pose-frame-row]');
+  if (poseRow) {
+    poseDragFrameIndex = Number(poseRow.dataset.poseFrameRow);
+    poseDropAfter = false;
+    seqDragActionId = null; seqDragStepIndex = null; trashDragId = null;
+    poseRow.classList.add('is-dragging');
+    event.dataTransfer?.setData('text/plain', `pose-frame:${poseDragFrameIndex}`);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+    return;
+  }
+  const card = event.target.closest('[data-seq-drag-id], [data-trash-drag-id]');
+  if (card) {
+    seqDragActionId = card.dataset.seqDragId || null;
+    trashDragId = card.dataset.trashDragId || null;
+    seqDragStepIndex = null; poseDragFrameIndex = null;
+    card.classList.add('is-dragging');
+    event.dataTransfer?.setData('text/plain', seqDragActionId ? `action:${seqDragActionId}` : `trash:${trashDragId}`);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'copyMove';
+    return;
+  }
+  const step = event.target.closest('[data-seq-step-index]');
+  if (step) {
+    seqDragStepIndex = Number(step.dataset.seqStepIndex);
+    seqDragActionId = null; poseDragFrameIndex = null; trashDragId = null;
+    step.classList.add('is-dragging');
+    event.dataTransfer?.setData('text/plain', `step:${seqDragStepIndex}`);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+  }
+});
+document.addEventListener('dragover', event => {
+  if (poseDragFrameIndex !== null) {
+    const overRow = event.target.closest('[data-pose-frame-row]');
+    if (!overRow) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    root.querySelectorAll('.drop-before, .drop-after').forEach(el => { el.classList.remove('drop-before'); el.classList.remove('drop-after'); });
+    const overIdx = Number(overRow.dataset.poseFrameRow);
+    if (overIdx !== poseDragFrameIndex) {
+      const rect = overRow.getBoundingClientRect();
+      poseDropAfter = event.clientY > rect.top + rect.height / 2;
+      overRow.classList.add(poseDropAfter ? 'drop-after' : 'drop-before');
+    }
+    return;
+  }
+  const trashZone = event.target.closest('[data-trash-dropzone]');
+  if (trashZone && trashDragId) {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    trashZone.classList.add('drag-over');
+    return;
+  }
+  if (seqDragActionId === null && seqDragStepIndex === null) return;
+  const zone = event.target.closest('[data-seq-dropzone]');
+  if (!zone) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = seqDragStepIndex !== null ? 'move' : 'copy';
+  const box = $('.sequence-dropzone', zone) || zone;
+  box.classList.add('drag-over');
+  root.querySelectorAll('.drop-before').forEach(el => el.classList.remove('drop-before'));
+  const overStep = event.target.closest('[data-seq-step-index]');
+  if (overStep && Number(overStep.dataset.seqStepIndex) !== seqDragStepIndex) overStep.classList.add('drop-before');
+});
+document.addEventListener('dragleave', event => {
+  const trashZone = event.target.closest('[data-trash-dropzone]');
+  if (trashZone && !trashZone.contains(event.relatedTarget)) { trashZone.classList.remove('drag-over'); return; }
+  const zone = event.target.closest('[data-seq-dropzone]');
+  if (!zone || zone.contains(event.relatedTarget)) return;
+  const box = $('.sequence-dropzone', zone) || zone;
+  box.classList.remove('drag-over');
+  root.querySelectorAll('.drop-before').forEach(el => el.classList.remove('drop-before'));
+});
+document.addEventListener('drop', event => {
+  if (poseDragFrameIndex !== null) {
+    const targetRow = event.target.closest('[data-pose-frame-row]');
+    const from = poseDragFrameIndex, after = poseDropAfter;
+    poseDragFrameIndex = null; poseDropAfter = false; clearSeqDragUi();
+    if (!targetRow) return;
+    event.preventDefault();
+    let to = Number(targetRow.dataset.poseFrameRow);
+    if (after && to < from) to += 1;
+    else if (!after && to > from) to -= 1;
+    poseDesigner.moveFrameTo(from, to);
+    if (state.poseDesigner.savedName) savePoseLabels(state.poseDesigner.savedName, state.poseDesigner.project.frames);
+    return;
+  }
+  const trashZone = event.target.closest('[data-trash-dropzone]');
+  if (trashZone) {
+    const payload = event.dataTransfer?.getData('text/plain') || '';
+    const deleteId = trashDragId ?? (payload.startsWith('trash:') ? payload.slice(6) : payload.startsWith('action:') ? payload.slice(7) : null);
+    seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; clearSeqDragUi();
+    if (!deleteId) return;
+    event.preventDefault();
+    deleteLibraryRecord(deleteId).catch(failure);
+    return;
+  }
+  const zone = event.target.closest('[data-seq-dropzone]');
+  if (!zone) return;
+  const payload = event.dataTransfer?.getData('text/plain') || '';
+  const actionId = seqDragActionId ?? (payload.startsWith('action:') ? payload.slice(7) : null);
+  const fromIndex = seqDragStepIndex ?? (payload.startsWith('step:') ? Number(payload.slice(5)) : null);
+  seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; clearSeqDragUi();
+  if (actionId === null && !Number.isInteger(fromIndex)) return;
+  event.preventDefault();
+  const targetStep = event.target.closest('[data-seq-step-index]');
+  const targetIndex = targetStep ? Number(targetStep.dataset.seqStepIndex) : null;
+  if (Number.isInteger(fromIndex)) {
+    const to = targetIndex !== null ? targetIndex : Math.max(0, state.sequence.length - 1);
+    storeSequence(reorderStep(state.sequence, fromIndex, to));
+    return;
+  }
+  const record = allLibraryRecords().find(r => r.id === actionId && isAction(r));
+  if (!record) return;
+  if (state.sequence.length >= MAX_STEPS) { toast(`Sequence is full (${MAX_STEPS} / ${MAX_STEPS}).`); return; }
+  storeSequence(targetIndex !== null ? insertStep(state.sequence, record.id, targetIndex) : addStep(state.sequence, record.id));
+});
+document.addEventListener('dragend', () => { seqDragActionId = null; seqDragStepIndex = null; poseDragFrameIndex = null; poseDropAfter = false; trashDragId = null; clearSeqDragUi(); });
 $('#connect-button').addEventListener('click', () => openConnections().catch(failure));
 $('#demo-button').addEventListener('click', () => toggleDemo().catch(failure));
 $('#stop-button').addEventListener('click', stopAction);
@@ -1565,6 +1979,8 @@ document.addEventListener('input', event => {
   if (target.dataset?.actionDuration) { state.joystickTiming.drafts = { ...state.joystickTiming.drafts, [target.dataset.actionDuration]: target.value === '' ? NaN : Number(target.value) }; }
   // Pose Designer: editor values stay in state; the paired number/slider follows without a re-render.
   if (target.dataset?.poseName !== undefined) poseDesigner.setName(target.value);
+  if (target.dataset?.poseNextLabel !== undefined) poseDesigner.setNextFrameLabel(target.value);
+  if (target.dataset?.poseFrameLabel !== undefined) poseDesigner.setFrameLabel(Number(target.dataset.poseFrameLabel), target.value);
   if (target.dataset?.posePulse || target.dataset?.poseSlider) {
     const id = Number(target.dataset.posePulse || target.dataset.poseSlider);
     poseDesigner.setDraft(id, target.value);
@@ -1588,11 +2004,35 @@ document.addEventListener('change', event => {
   if (event.target.id === 'step-size') state.stepSize = event.target.value;
   // Pose Designer: committed values re-render (validation marks, timeline checks, unsaved tag).
   if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
+  if (event.target.dataset?.poseReleaseMode !== undefined) { poseDesigner.setReleaseMode(event.target.checked); return; }
+  if (event.target.dataset?.poseJogMode !== undefined) { poseDesigner.setJogMode(event.target.checked); return; }
+  if (event.target.dataset?.poseSelectAll !== undefined) {
+    if (event.target.checked) poseDesigner.selectGroup('all'); else poseDesigner.clearSelection();
+    return;
+  }
   if (event.target.dataset?.poseAutosync !== undefined) poseDesigner.setAutoApply(event.target.checked);
-  if (event.target.dataset?.poseDuration) { poseDesigner.setDuration(Number(event.target.dataset.poseDuration), event.target.value); render(); }
+  if (event.target.dataset?.poseFramePos !== undefined) {
+    poseDesigner.moveFrameTo(Number(event.target.dataset.poseFramePos), Number(event.target.value));
+    if (state.poseDesigner.savedName) savePoseLabels(state.poseDesigner.savedName, state.poseDesigner.project.frames);
+    return;
+  }
+  if (event.target.dataset?.poseName !== undefined) {
+    setTimeout(() => { if (poseDesignerOpen() && !state.busy) render(); }, 0);
+    return;
+  }
+  if (event.target.dataset?.poseFrameLabel !== undefined) {
+    if (state.poseDesigner.savedName) savePoseLabels(state.poseDesigner.savedName, state.poseDesigner.project.frames);
+    return;
+  }
+  if (event.target.dataset?.poseDuration) {
+    poseDesigner.setDuration(Number(event.target.dataset.poseDuration), event.target.value);
+    setTimeout(() => { if (poseDesignerOpen() && !state.busy) render(); }, 0);
+    return;
+  }
   if (event.target.dataset?.posePulse || event.target.dataset?.poseSlider) {
     poseDesigner.commitDraft(Number(event.target.dataset.posePulse || event.target.dataset.poseSlider));
-    render();
+    setTimeout(() => { if (poseDesignerOpen() && !state.busy) render(); }, 0);
+    return;
   }
   if (event.target.dataset?.poseName !== undefined) render();
   if (event.target.id === 'mode-lab-color') { state.labColor = event.target.value; render(); }

@@ -26,7 +26,7 @@ export function settings(state) {
   // Redesign: the tabs sit in a left menu; General lists its sections as in-page links.
   const link = tab => `<a href="${tab.path}" data-nav="settings" data-settings-tab="${tab.id}" class="${tab.id === current ? 'selected' : ''}" ${tab.id === current ? 'aria-current="page"' : ''}>${esc(tab.label)}</a>`;
   const sections = current === 'general' ? `<div class="settings-subnav-sections">${generalSections.map(([id, label]) => `<a href="#${id}">${esc(label)}</a>`).join('')}</div>` : '';
-  const menu = `<nav class="settings-tabs settings-subnav" aria-label="Settings sections">${link(settingsTabs[0])}${sections}${settingsTabs.slice(1).map(link).join('')}</nav>`;
+  const menu = `<nav class="settings-tabs settings-subnav" aria-label="Settings sections">${link(settingsTabs[0])}${sections}${settingsTabs.slice(1).map(link).join('')}<a href="/actions/pose-designer" data-nav="actions" data-actions-tab="pose-designer">Pose Designer</a></nav>`;
   const body = current === 'imu' ? imuCalibration(state)
     : current === 'board' ? `<div class="settings-single">${boardSelectPanel(state)}${boardPanel(state)}</div>`
     : current === 'camera' ? `<div class="settings-single">${cameraPanel(state)}</div>`
@@ -45,7 +45,7 @@ function generalSettings(state) {
         </div>
         <button class="button" data-op="connect">Change robot ${icon('arrow')}</button>
         </div>
-        <p class="inline-note">Board connection (USB or UART/GPIO) and the camera have their own pages: <a href="/settings/board-connection" data-nav="settings" data-settings-tab="board">Board connection ↗</a> · <a href="/settings/camera" data-nav="settings" data-settings-tab="camera">Camera ↗</a></p>
+        <p class="inline-note">More tools: <a href="/settings/board-connection" data-nav="settings" data-settings-tab="board">Board connection ↗</a> · <a href="/settings/camera" data-nav="settings" data-settings-tab="camera">Camera ↗</a> · <a href="/settings/imu-calibration" data-nav="settings" data-settings-tab="imu">IMU Calibration ↗</a> · <a href="/actions/pose-designer" data-nav="actions" data-actions-tab="pose-designer">Pose Designer ↗</a></p>
         </section>
         </div>`;
 }

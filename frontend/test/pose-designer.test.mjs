@@ -13,7 +13,7 @@ import { poseDesignerPanel } from '../public/components/pose-designer.mjs';
 import {
   freshDesigner, createPoseDesigner, normalizeConfig, idsForGroup, releaseNeedsSupport, nameError, durationError, pulseError, parseWhole,
   frameProblems, projectProblems, pulsesFromReadback, makeFrame, canonicalFrame, projectPayload, insertFrame, duplicateFrame, deleteFrame,
-  moveFrame, normalizeActionList, normalizeUserAction, describeError, designerBlocker, DESIGNER_METHODS, POSE_METHODS, MAX_FRAMES, DEMO_TEXT,
+  moveFrame, normalizeActionList, normalizeUserAction, userActionRecords, describeError, designerBlocker, DESIGNER_METHODS, POSE_METHODS, MAX_FRAMES, DEMO_TEXT,
   releaseBlocker, GROUP_RELEASE_BLOCKED
 } from '../public/controls/pose-designer.mjs';
 const require = createRequire(import.meta.url);
@@ -165,7 +165,7 @@ function fakeRunWrite(state, log) {
   };
 }
 // reply(method, params, n) returns or throws. Every call must pass the gateway validator.
-function harness({ reply = () => [], confirmAnswer = true, name = 'my_first_action', extra = {} } = {}) {
+function harness({ reply = () => [], confirmAnswer = true, name = 'my_first_action', extra = {}, designerOptions = {} } = {}) {
   const demo = createDemo();
   const state = { demo: false, robot: { id: 'R1', status: 'online' }, hardware: demo.hardware, catalog, epoch: 1, busy: false, revision: 0, positions: [], poseDesigner: freshDesigner(), ...extra };
   const calls = [], log = [], confirms = [], prompts = [], counts = {};
@@ -177,7 +177,7 @@ function harness({ reply = () => [], confirmAnswer = true, name = 'my_first_acti
   const designer = createPoseDesigner({ state, command, runWrite: fakeRunWrite(state, log),
     confirm: async question => { confirms.push(question); return typeof confirmAnswer === 'function' ? confirmAnswer(question) : confirmAnswer; },
     promptName: async question => { prompts.push(question); return name; },
-    schedule: () => 1, unschedule: () => {} });
+    schedule: () => 1, unschedule: () => {}, ...designerOptions });
   return { state, designer, calls, log, confirms, prompts, d: () => state.poseDesigner, methods: () => calls.map(([m]) => m) };
 }
 const robotReply = overrides => (method, params, n) => {
@@ -353,7 +353,7 @@ test('capture → frames → edit → timeline operations', async () => {
   assert.deepEqual(h.d().draft, fullPulses());
   assert.equal(h.d().project.frames.length, 0, 'Capture current pose only fills the editor');
   h.designer.addFrame();
-  assert.deepEqual(h.d().project.frames, [{ duration_ms: 500, servos: fullPulses() }]);
+  assert.deepEqual(h.d().project.frames, [{ duration_ms: 500, servos: fullPulses(), label: 'Frame 1' }]);
   assert.equal(h.d().dirty, true);
   h.designer.setDraft(1, '650'); h.designer.setDraft(6, '900');
   h.designer.applyToFrame();
@@ -523,28 +523,443 @@ test('ready page: toolbar, joint selector, joint table and timeline; names are e
   const h = await readyHarness({ overrides: { GetActionDesignerConfig: () => ({ ...structuredClone(CONFIG), servos: CONFIG.servos.map(s => s.id === 1 ? { ...s, name: '<b>x</b>' } : s) }) } });
   await h.designer.capture({ asNewFrame: true });
   const html = poseDesignerPanel(h.state);
-  for (const op of ['pose-new', 'pose-load', 'pose-save', 'pose-save-as', 'pose-play', 'pose-stop', 'pose-stop-stand',
-    'pose-release', 'pose-capture', 'pose-hold', 'pose-add-frame', 'pose-capture-frame', 'pose-frame-duplicate', 'pose-frame-delete',
-    'pose-frame-up', 'pose-frame-down', 'pose-preview', 'pose-play-all', 'pose-apply-frame', 'pose-restore']) assert.match(html, new RegExp(`data-op="${op}"`), op);
-  for (const group of ['all', 'left_leg', 'right_leg', 'left_arm', 'right_arm']) assert.match(html, new RegExp(`data-group="${group}"`), group);
-  assert.match(html, /data-pose-pulse="6" min="150" max="850" step="1" value="575"/);
-  assert.match(html, /data-pose-slider="6" min="150" max="850"/);
+  for (const op of ['pose-new', 'pose-load', 'pose-save', 'pose-stop',
+    'pose-release', 'pose-hold', 'pose-capture-frame', 'pose-frame-duplicate', 'pose-frame-delete',
+    'pose-frame-preview', 'pose-play-all', 'pose-nudge']) assert.match(html, new RegExp(`data-op="${op}"`), op);
+  for (const removed of ['pose-save-as', 'pose-play', 'pose-stop-stand', 'pose-capture', 'pose-add-frame', 'pose-apply-frame', 'pose-frame-up', 'pose-frame-down', 'pose-preview', 'pose-restore']) {
+    assert.doesNotMatch(html, new RegExp(`data-op="${removed}"`), `${removed} removed`);
+  }
+  assert.doesNotMatch(html, /data-pose-autosync/, 'auto-apply checkbox removed');
+  assert.doesNotMatch(html, /Target pulse|data-pose-pulse|data-pose-slider/, 'Target pulse inputs removed');
+  assert.match(html, /data-pose-release-mode/, 'Release ON/OFF switch rendered');
+  assert.match(html, /data-pose-jog-mode/, 'Step adjust (±1) ON/OFF switch rendered');
+  assert.match(html, /data-pose-select-all/, 'All checkbox rendered below robot');
+  assert.ok(html.indexOf('class="pose-view-filter"') < html.indexOf('<table class="pose-table">'), 'SHOW bar sits directly above the joints table');
+  assert.match(html, /href="\/imag\/robot_front\.jpg"/, 'robot diagram rendered');
+  for (const group of ['all', 'left_leg', 'right_leg', 'left_arm', 'right_arm']) assert.match(html, new RegExp(`data-view-filter="${group}"`), group);
+  assert.match(html, /data-pose-measured="6" data-min="150" data-max="850">575</);
+  assert.match(html, /data-pose-bar="6"/, 'limit gauge bar rendered');
+  assert.doesNotMatch(html, /<th>Frame<\/th><\/tr><\/thead><tbody/, 'Frame column removed from Joints table');
+  assert.match(html, /data-pose-step-dec="6"[^>]*disabled/, 'jog off by default: minus disabled');
+  assert.match(html, /data-pose-step-inc="6"[^>]*disabled/, 'jog off by default: plus disabled');
   assert.match(html, /data-pose-duration="0" min="100" max="30000"/);
   assert.match(html, /&lt;b&gt;x&lt;\/b&gt;/); assert.doesNotMatch(html, /<b>x<\/b>/);
   assert.match(text(html), /Unsaved changes/);
-  assert.match(html, /data-op="pose-play"[^>]*disabled/, 'unsaved: Play once disabled');
+  assert.match(html, /data-op="pose-play-all"[^>]*disabled/, 'unsaved: Play all disabled');
+  assert.match(text(html), /Play all/);
+  assert.doesNotMatch(html, /pose-strip-frame/, 'frame strip boxes removed');
   assert.doesNotMatch(html, /data-op="pose-stop"[^>]*disabled/, 'Stop available');
   assert.doesNotMatch(html, /style="/, 'no inline styles (CSP)');
   assert.match(html, /duration_ms is the transition time into each frame/);
 });
 
-test('timeline strip: one block per frame, width class from duration, selection marked', async () => {
+test('Release switch ON unlocks whole-limb clicking (outline selected) and turns green only after Release', async () => {
+  const h = await readyHarness({ overrides: withConfig(VERIFIED) });
+  // Release switch OFF: diagram limbs are not clickable and All checkbox is disabled.
+  const offHtml = poseDesignerPanel(h.state);
+  assert.doesNotMatch(offHtml, /data-op="pose-limb"/);
+  assert.match(offHtml, /data-pose-select-all[^>]*disabled/);
+
+  // Turn Release switch ON: clicking a limb selects all its joints (outline selected, not released yet).
+  h.designer.setReleaseMode(true);
+  h.designer.toggleGroup('right_arm');
+  assert.deepEqual(h.d().selected, [14, 15, 16]);
+  const selectedHtml = poseDesignerPanel(h.state);
+  assert.match(selectedHtml, /class="pose-limb-zone selected interactive" data-op="pose-limb" data-group="right_arm"/);
+  assert.doesNotMatch(selectedHtml, /class="pose-limb-zone selected released/);
+  assert.doesNotMatch(selectedHtml, /data-op="pose-joint-dot"/, 'clicking anywhere on a limb selects the whole limb');
+  assert.doesNotMatch(selectedHtml, /data-pose-select-all[^>]*disabled/);
+  assert.doesNotMatch(selectedHtml, /style="/, 'no inline styles (CSP)');
+
+  // After pressing Release, the limb and all 3 joints get the released (green) state.
+  await h.designer.release();
+  const releasedHtml = poseDesignerPanel(h.state);
+  assert.match(releasedHtml, /class="pose-limb-zone selected released interactive" data-op="pose-limb" data-group="right_arm"/);
+  assert.match(releasedHtml, /class="pose-joint-dot selected released"/);
+
+  // After pressing Hold, the limb and all 3 joints get the held (red) locked state.
+  await h.designer.hold();
+  const heldHtml = poseDesignerPanel(h.state);
+  assert.match(heldHtml, /class="pose-limb-zone selected held interactive" data-op="pose-limb" data-group="right_arm"/);
+  assert.match(heldHtml, /class="pose-joint-dot selected held"/);
+
+  // Turning Release mode ON or picking a limb again shows blue selection outline only (not red from previous Hold).
+  h.designer.setReleaseMode(true);
+  const reselectHtml = poseDesignerPanel(h.state);
+  assert.match(reselectHtml, /class="pose-limb-zone selected interactive" data-op="pose-limb" data-group="right_arm"/);
+  assert.doesNotMatch(reselectHtml, /pose-limb-zone selected held/);
+
+  // Toggling a second limb adds all its joints; toggling again deselects it.
+  h.designer.toggleGroup('left_arm');
+  assert.deepEqual(h.d().selected, [6, 7, 8, 14, 15, 16]);
+  h.designer.toggleGroup('right_arm');
+  assert.deepEqual(h.d().selected, [6, 7, 8]);
+});
+
+test('timeline frame rows are clickable, draggable to reorder, and Play all disables while running', async () => {
   const h = await readyHarness();
-  h.state.poseDesigner.project.frames = [{ duration_ms: 500, servos: { 1: 500 } }, { duration_ms: 3000, servos: { 1: 600 } }, { duration_ms: 100, servos: { 1: 400 } }];
+  h.state.poseDesigner.project.frames = [{ duration_ms: 500, servos: fullPulses() }, { duration_ms: 3000, servos: fullPulses() }, { duration_ms: 100, servos: fullPulses() }];
   h.state.poseDesigner.selectedFrame = 1;
   const html = poseDesignerPanel(h.state);
-  assert.match(html, /class="pose-strip-frame span-2" data-op="pose-frame-select" data-index="0"/);
-  assert.match(html, /class="pose-strip-frame span-12 selected" data-op="pose-frame-select" data-index="1" aria-pressed="true"/);
-  assert.match(html, /class="pose-strip-frame span-1" data-op="pose-frame-select" data-index="2"/);
-  assert.match(html, /3 frame\(s\) · 3\.6 s/);
+  assert.match(html, /data-pose-frame-row="0"/);
+  assert.match(html, /class="pose-frame-row selected" draggable="true" data-pose-frame-row="1" aria-selected="true"/);
+  assert.match(html, /Total 3\.6 s/);
+  h.designer.moveFrameTo(0, 2);
+  assert.deepEqual(h.d().project.frames.map(f => f.duration_ms), [3000, 100, 500]);
+  assert.equal(h.d().selectedFrame, 2);
+  h.designer.setName('smooth_move');
+  await h.designer.save();
+  assert.doesNotMatch(poseDesignerPanel(h.state), /data-op="pose-play-all"[^>]*disabled/);
+  h.designer.setReleaseMode(true);
+  h.designer.toggleGroup('right_arm');
+  assert.deepEqual(h.d().selected, [14, 15, 16]);
+  await h.designer.play();
+  assert.deepEqual(h.d().selected, [], 'Play all clears previous joint selection');
+  assert.equal(h.d().releaseMode, false, 'Play all turns Release mode off');
+  const playingHtml = poseDesignerPanel(h.state);
+  assert.match(playingHtml, /data-op="pose-play-all"[^>]*disabled/, 'Play all disabled while playing to avoid overlap');
+  assert.match(playingHtml, /class="pose-robot-box playing"/, 'red warning frame shown around robot during Play all');
+  assert.match(playingHtml, /Playing — do not touch robot/);
+  assert.match(text(playingHtml), /Playing…/);
+});
+
+test('saved Pose Designer actions split into Pose (1 frame) before Custom (2+ frames), with Trash only on Pose/Custom', async () => {
+  const stored = [];
+  const h = await readyHarness({
+    overrides: {
+      ListUserActions: () => ({ actions: stored.map(a => ({ ...a })) }),
+      SaveUserAction: ([name, frames]) => {
+        const rest = stored.filter(a => a.name !== name);
+        stored.length = 0;
+        stored.push(...rest, { name, frames: frames.length, modified: null });
+        return { ok: true };
+      }
+    }
+  });
+  // 1-frame action -> Pose category.
+  await h.designer.capture({ asNewFrame: true });
+  h.designer.setName('single_pose');
+  await h.designer.save();
+  assert.deepEqual(h.d().actions, [{ name: 'single_pose', frames: 1, modified: null }]);
+  assert.equal(userActionRecords(h.d().actions)[0].type, 'Pose');
+
+  // 2-frame action -> Custom category (start a new project first so single_pose is kept).
+  await h.designer.newProject();
+  await h.designer.capture({ asNewFrame: true });
+  await h.designer.capture({ asNewFrame: true });
+  h.designer.setName('multi_custom');
+  await h.designer.save();
+  assert.equal(userActionRecords(h.d().actions).find(r => r.name === 'multi_custom').type, 'Custom');
+
+  const libraryState = {
+    ...h.state,
+    actionsTab: 'library',
+    records: [],
+    logs: [],
+    sequence: [],
+    actionSearch: '',
+    actionFilter: 'Pose',
+    repeats: 1
+  };
+  const poseHtml = renderers.actions(libraryState);
+  assert.ok(poseHtml.indexOf('data-filter="Pose"') < poseHtml.indexOf('data-filter="Custom"'), 'Pose tab sits before Custom');
+  assert.doesNotMatch(poseHtml, /data-op="add-action"/, 'Add action shortcut button removed');
+  assert.match(poseHtml, /Pose \(1\)/);
+  assert.match(poseHtml, /single_pose/);
+  assert.doesNotMatch(poseHtml, /multi_custom/);
+  assert.match(poseHtml, /data-trash-dropzone/, 'Trash shown on Pose tab');
+  assert.match(poseHtml, /data-trash-drag-id="user-action:single_pose"/);
+
+  const customHtml = renderers.actions({ ...libraryState, actionFilter: 'Custom' });
+  assert.match(customHtml, /Custom \(1\)/);
+  assert.match(customHtml, /multi_custom/);
+  assert.doesNotMatch(customHtml, /single_pose/);
+  assert.match(customHtml, /USER ACTION/);
+  assert.match(customHtml, /data-op="pose-edit-from-library" data-name="multi_custom"/);
+  assert.match(customHtml, /draggable="true"[^>]*data-seq-drag-id="user-action:multi_custom"/);
+  assert.match(customHtml, /data-trash-dropzone/, 'Trash shown on Custom tab');
+  assert.match(customHtml, /data-op="run-record" data-id="user-action:multi_custom"/);
+  assert.doesNotMatch(customHtml, /Stand at ease/, 'Custom filter shows only custom items');
+
+  const allHtml = renderers.actions({ ...libraryState, actionFilter: 'All' });
+  assert.match(allHtml, /single_pose/);
+  assert.match(allHtml, /multi_custom/);
+  assert.match(allHtml, /Stand at ease/);
+  assert.doesNotMatch(allHtml, /data-trash-dropzone/, 'Trash hidden on All tab');
+});
+
+test('Pose Designer usability: view filter, clear selection, auto-apply slider edits and per-frame preview', async () => {
+  const h = await readyHarness();
+  await h.designer.capture({ asNewFrame: true });
+  h.designer.selectGroup('left_arm');
+  assert.deepEqual(h.d().selected, [6, 7, 8]);
+  h.designer.clearSelection();
+  assert.deepEqual(h.d().selected, []);
+
+  // View filter hides other body groups from the table without changing config or frames.
+  h.designer.setViewFilter('left_arm');
+  const armHtml = poseDesignerPanel(h.state);
+  assert.match(armHtml, /data-pose-measured="6"/);
+  assert.doesNotMatch(armHtml, /data-pose-measured="1"/);
+  assert.doesNotMatch(armHtml, /style="/, 'no inline styles (CSP)');
+
+  // Auto-apply updates the selected frame when commitDraft runs on a valid pulse; invalid values are ignored.
+  h.designer.setDraft(6, '700');
+  assert.equal(h.designer.commitDraft(6), true);
+  assert.equal(h.d().project.frames[0].servos[6], 700);
+  h.designer.setDraft(6, '950'); // outside 150-850
+  assert.equal(h.designer.commitDraft(6), false);
+  assert.equal(h.d().project.frames[0].servos[6], 700);
+
+  // Turning auto-apply off keeps edits in draft until Apply to selected frame.
+  h.designer.setAutoApply(false);
+  h.designer.setDraft(6, '650');
+  assert.equal(h.designer.commitDraft(6), false);
+  assert.equal(h.d().project.frames[0].servos[6], 700);
+
+  // Per-frame preview selects that frame and sends PreviewPose.
+  await h.designer.capture({ asNewFrame: true });
+  await h.designer.previewFrame(0);
+  assert.equal(h.d().selectedFrame, 0);
+  assert.equal(h.calls.at(-1)[0], 'PreviewPose');
+});
+
+test('optional frame naming on capture and moving Frame 5 to position 1 keep canonical Pi payload clean', async () => {
+  const h = await readyHarness();
+  // Capture 4 unnamed frames (default Frame 1..4) and a 5th named frame.
+  for (let i = 0; i < 4; i++) await h.designer.capture({ asNewFrame: true });
+  h.designer.setNextFrameLabel('raise_hand');
+  await h.designer.capture({ asNewFrame: true });
+  assert.equal(h.d().nextFrameLabel, '', 'next frame name clears after capture');
+  assert.equal(h.d().project.frames[0].label, 'Frame 1');
+  assert.equal(h.d().project.frames[3].label, 'Frame 4');
+  assert.equal(h.d().project.frames[4].label, 'raise_hand');
+
+  // Move Frame 4 to position 1 (index 0): unnamed Frame 4 keeps its label instead of turning into Frame 1.
+  h.designer.moveFrameTo(3, 0);
+  assert.deepEqual(h.d().project.frames.map(f => f.label), ['Frame 4', 'Frame 1', 'Frame 2', 'Frame 3', 'raise_hand']);
+
+  // Move "raise_hand" straight to position 1 (index 0).
+  h.designer.moveFrameTo(4, 0);
+  assert.equal(h.d().selectedFrame, 0);
+  assert.equal(h.d().project.frames[0].label, 'raise_hand');
+
+  const html = poseDesignerPanel(h.state);
+  assert.match(html, /data-pose-next-label/);
+  assert.doesNotMatch(html, /data-pose-frame-pos/, 'position dropdown removed');
+  assert.doesNotMatch(html, /pose-selected-banner/, 'editing banner removed');
+  assert.doesNotMatch(html, /Drag ⋮⋮ on any row to reorder/, 'drag hint text removed');
+  assert.match(html, /data-pose-frame-label="0" value="raise_hand" placeholder="Frame 1"/);
+  assert.match(html, /data-pose-frame-label="1" value="Frame 4" placeholder="Frame 2"/);
+  assert.doesNotMatch(html, /style="/, 'no inline styles (CSP)');
+
+  // Saving sends only canonical { duration_ms, servos } frames to the gateway validator/Pi.
+  h.designer.setName('named_frames_action');
+  await h.designer.save();
+  const [, saveParams] = h.calls.find(([m]) => m === 'SaveUserAction');
+  assert.equal(saveParams[1].length, 5);
+  for (const frame of saveParams[1]) assert.deepEqual(Object.keys(frame).sort(), ['duration_ms', 'servos']);
+});
+
+test('Reset (newProject with stand) holds all servos, returns robot to startup pose, and clears editor', async () => {
+  let resetPoseCalls = 0;
+  const h = await readyHarness({ designerOptions: { resetRobotPose: async () => { resetPoseCalls += 1; } } });
+  h.designer.selectGroup('left_arm');
+  await h.designer.release();
+  await h.designer.capture({ asNewFrame: true });
+  await h.designer.save();
+
+  await h.designer.newProject({ stand: true });
+  assert.equal(resetPoseCalls, 1, 'robot startup pose reset ran');
+  assert.deepEqual(h.calls.at(-1), ['HoldBusServoIDs', Array.from({ length: 16 }, (_, i) => i + 1)]);
+  assert.equal(h.d().project.frames.length, 0);
+  assert.equal(h.d().savedName, null);
+  assert.equal(h.d().releaseMode, false);
+  assert.deepEqual(h.d().selected, []);
+  for (let id = 1; id <= 16; id++) assert.equal(h.d().torque[id], 'held');
+  assert.match(h.d().notice.text, /initial startup pose/i);
+});
+
+test('Play all holds released joints first and verifies playback started on first click', async () => {
+  let verifyCalls = 0;
+  let beforeCalls = 0;
+  const h = await readyHarness({
+    overrides: withConfig(VERIFIED),
+    designerOptions: {
+      beforeCommand: async () => { beforeCalls += 1; },
+      verifyPlayStarted: async ({ retry }) => {
+        verifyCalls += 1;
+        await retry();
+      }
+    }
+  });
+  h.designer.selectGroup('left_arm');
+  await h.designer.release();
+  await h.designer.capture({ asNewFrame: true });
+  await h.designer.save();
+  h.calls.length = 0;
+
+  await h.designer.play();
+  assert.equal(beforeCalls, 1);
+  assert.equal(verifyCalls, 1);
+  assert.deepEqual(h.calls[0], ['HoldBusServoIDs', [6, 7, 8]], 'released joints held before PlayUserAction');
+  assert.deepEqual(h.calls[1], ['PlayUserAction', ['my_first_action', 1]]);
+  assert.deepEqual(h.calls[2], ['PlayUserAction', ['my_first_action', 1]], 'stale stop-flag verification retry');
+  assert.equal(h.d().running.kind, 'action');
+
+  // Timeline Clear removes all frames, and Save sits right before Play all in the footer.
+  const timelineHtml = poseDesignerPanel(h.state);
+  assert.match(timelineHtml, /data-op="pose-frames-clear"[^>]*>Clear<\/button>/);
+  assert.match(timelineHtml, /pose-timeline-footer[\s\S]*data-op="pose-save"[\s\S]*data-op="pose-play-all"/);
+  h.designer.clearFrames();
+  assert.equal(h.d().project.frames.length, 0);
+  assert.equal(h.d().selectedFrame, -1);
+});
+
+test('1-frame Pose in Pose Designer holds 5 s before returning to stand, and Stop cancels it', async () => {
+  let standCalls = 0;
+  const timers = new Map();
+  let nextId = 1;
+  const h = await readyHarness({
+    designerOptions: {
+      standAfterPose: async () => { standCalls += 1; },
+      schedule: (fn, delay) => { const id = nextId++; timers.set(id, { fn, delay }); return id; },
+      unschedule: id => { timers.delete(id); }
+    }
+  });
+  await h.designer.capture({ asNewFrame: true });
+  await h.designer.save();
+  await h.designer.play();
+  assert.match(h.d().notice.text, /holding 5 s/);
+  const holdTimer = [...timers.values()].find(t => t.delay === 5500);
+  assert.ok(holdTimer, 'scheduled 500 ms frame + 5000 ms hold before stand');
+  holdTimer.fn();
+  assert.equal(standCalls, 1);
+
+  // Stop cancels the pending stand timer so it does not fire later.
+  timers.clear();
+  await h.designer.play();
+  await h.designer.stop({ stand: true });
+  assert.equal([...timers.values()].some(t => t.delay === 5500), false);
+});
+
+test('editing Action name and saving renames without leaving a duplicate, and warns on duplicate names', async () => {
+  const stored = [{ name: 'Test1', frames: 1, modified: null }, { name: 'Test2', frames: 1, modified: null }];
+  const h = await readyHarness({
+    confirmAnswer: false,
+    overrides: {
+      ListUserActions: () => ({ actions: stored.map(a => ({ ...a })) }),
+      GetUserAction: ([name]) => ({ schema_version: 1, name, frames: [{ duration_ms: 500, servos: fullPulses() }] }),
+      SaveUserAction: ([name, frames]) => {
+        const rest = stored.filter(a => a.name !== name);
+        stored.length = 0;
+        stored.push(...rest, { name, frames: frames.length, modified: null });
+        return { ok: true };
+      },
+      RenameUserAction: ([oldName, newName]) => {
+        const item = stored.find(a => a.name === oldName);
+        if (item) item.name = newName;
+        return { ok: true };
+      },
+      DeleteUserAction: ([name]) => {
+        const rest = stored.filter(a => a.name !== name);
+        stored.length = 0;
+        stored.push(...rest);
+        return { ok: true };
+      }
+    }
+  });
+  await h.designer.toggleLibrary();
+  const listHtml = poseDesignerPanel(h.state);
+  assert.doesNotMatch(listHtml, /data-op="pose-rename"/, 'Rename button removed from saved list');
+
+  // Open Test1, try renaming to existing Test2 (case-insensitive check) -> blocked with clear notice.
+  await h.designer.open('Test1');
+  h.designer.setName('test2');
+  assert.match(poseDesignerPanel(h.state), /data-pose-name-dup/, 'inline duplicate warning shown');
+  await h.designer.save();
+  assert.match(h.d().notice.text, /already exists/);
+  assert.equal(h.d().savedName, 'Test1', 'not overwritten when user cancels');
+
+  // Rename Test1 -> Test3 by editing Action name and saving -> deletes old Test1 so no duplicate remains.
+  h.designer.setName('Test3');
+  await h.designer.save();
+  assert.equal(h.d().savedName, 'Test3');
+  assert.deepEqual(stored.map(a => a.name).sort(), ['Test2', 'Test3']);
+  assert.match(h.d().notice.text, /Renamed Test1 to Test3/);
+});
+
+test('Move joints (±10) switch unlocks live − / + click/hold and blocks out-of-limit movement', async () => {
+  const h = await readyHarness();
+  h.state.positions = [...POSE];
+  h.state.positionsAt = Date.now();
+
+  // OFF by default: nudging is refused and sends nothing.
+  assert.equal(await h.designer.nudgeServo(6, 10), false);
+  assert.ok(!h.methods().includes('SetBusServoPulse'));
+
+  // Turn Move joints ON -> moves ID 6 by ±10 (575 -> 585 -> 575), highlighting ID 6 dot green.
+  h.designer.setJogMode(true);
+  assert.equal(h.d().jogMode, true);
+  assert.equal(h.d().releaseMode, false);
+  assert.match(poseDesignerPanel(h.state), /<strong>Move joints<\/strong>/);
+  assert.equal(await h.designer.nudgeServo(6, 10), true);
+  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 585]]);
+  assert.equal(h.d().activeJogId, 6);
+  assert.match(poseDesignerPanel(h.state), /class="pose-joint-dot jog-active" data-pose-dot-id="6"/);
+  assert.equal(h.state.positions[5], 585);
+  assert.equal(await h.designer.nudgeServo(6, -10, { liveOnly: true }), true);
+  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 575]]);
+
+  // Near min boundary (154): −10 clamps cleanly to exact min 150, then another −10 is blocked.
+  h.state.positions[5] = 154; h.state.positionsAt = Date.now() + 5;
+  assert.equal(await h.designer.nudgeServo(6, -10, { liveOnly: true }), true);
+  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 150]]);
+
+  // Boundary check: ID 6 has limits 150–850. At min (150), − is blocked; at max (850), + is blocked.
+  const callsBeforeBounds = h.calls.length;
+  const minHtml = poseDesignerPanel(h.state);
+  assert.match(minHtml, /data-pose-step-dec="6"[^>]*disabled/, 'at min: minus button disabled');
+  assert.doesNotMatch(minHtml, /data-pose-step-inc="6"[^>]*disabled/, 'at min: plus button enabled');
+  assert.equal(await h.designer.nudgeServo(6, -10), false);
+  assert.match(h.d().notice.text, /reached its limit \(150–850\)/);
+  assert.equal(h.calls.length, callsBeforeBounds, 'nothing sent past min');
+
+  h.state.positions[5] = 850; h.state.positionsAt = Date.now() + 20;
+  const maxHtml = poseDesignerPanel(h.state);
+  assert.match(maxHtml, /data-pose-step-inc="6"[^>]*disabled/, 'at max: plus button disabled');
+  assert.equal(await h.designer.nudgeServo(6, 10), false);
+  assert.equal(h.calls.length, callsBeforeBounds, 'nothing sent past max');
+
+  // Out-of-range measured reading (e.g. 146 < 150): both buttons locked and neither direction moves.
+  h.state.positions[5] = 146; h.state.positionsAt = Date.now() + 30;
+  const outHtml = poseDesignerPanel(h.state);
+  assert.match(outHtml, /data-pose-step-dec="6"[^>]*disabled/);
+  assert.match(outHtml, /data-pose-step-inc="6"[^>]*disabled/);
+  assert.match(outHtml, /Out of limit \(150–850\)/);
+  assert.equal(await h.designer.nudgeServo(6, 10), false);
+  assert.equal(await h.designer.nudgeServo(6, -10), false);
+  assert.equal(h.calls.length, callsBeforeBounds, 'nothing sent when out of range');
+});
+
+test('Set zero point inserts a stand_slow initial-pose frame without moving or locking the robot', async () => {
+  const h = await readyHarness({ overrides: withConfig(VERIFIED) });
+  h.designer.selectGroup('left_arm');
+  await h.designer.release();
+  await h.designer.capture({ asNewFrame: true });
+  const callsBefore = h.calls.length;
+
+  assert.match(poseDesignerPanel(h.state), /data-op="pose-frame-zero"[^>]*>Set zero point<\/button>/);
+  h.designer.addZeroPointFrame();
+
+  assert.equal(h.calls.length, callsBefore, 'sends zero robot commands (does not move or lock robot)');
+  assert.equal(h.d().torque[6], 'released', 'released arm stays released for hand posing');
+  assert.equal(h.d().project.frames.length, 2, 'appends new frame without clearing existing frames');
+  assert.equal(h.d().selectedFrame, 1);
+  assert.equal(h.d().project.frames[1].label, 'Zero point');
+  assert.deepEqual(h.d().project.frames[1].servos, fullPulses());
+
+  // Capturing after Zero point counts separately: Frame 1 -> Zero point -> Frame 2 (not Frame 3).
+  await h.designer.capture({ asNewFrame: true });
+  assert.deepEqual(h.d().project.frames.map(f => f.label), ['Frame 1', 'Zero point', 'Frame 2']);
 });

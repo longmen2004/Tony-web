@@ -27,6 +27,15 @@ export const MAX_FRAMES = 64;
 export const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export const PULSE = { min: 0, max: 1000 };
 export const PLAY_REPEAT = 1;
+export const POSE_HOLD_MS = 5000;
+export const JOG_STEP = 10;
+// Factory ActionGroups/stand_slow.d6a standing pose pulses (IDs 1..16).
+export const STAND_SLOW_PULSES = Object.freeze({
+  1: 500, 2: 388, 3: 500, 4: 594, 5: 500,
+  6: 575, 7: 800, 8: 725,
+  9: 500, 10: 612, 11: 500, 12: 406, 13: 500,
+  14: 425, 15: 200, 16: 275
+});
 
 export const DESIGNER_METHODS = ['GetActionDesignerConfig', 'PreviewPose', 'SaveUserAction', 'ListUserActions', 'GetUserAction',
   'RenameUserAction', 'DeleteUserAction', 'PlayUserAction', 'StopUserAction', 'StopUserActionAndStand'];
@@ -41,31 +50,39 @@ export const emptyProject = (name = '') => ({ schema_version: SCHEMA_VERSION, na
 export function freshDesigner() {
   return {
     phase: 'idle', configEpoch: null, config: null, error: '',
-    project: emptyProject(), savedName: null, dirty: false, rev: 0,
-    selectedFrame: -1, group: null, selected: [], viewFilter: 'all', autoApply: true, draft: {},
+    project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: 0,
+    selectedFrame: -1, group: null, selected: [], releaseMode: false, jogMode: false, activeJogId: null, diagramAction: null, viewFilter: 'all', autoApply: true,
+    nextFrameLabel: '', draft: {},
     measured: {}, measuredAt: null, torque: {},
     activity: null, running: null, failedIds: [], failures: [], notice: null,
     libraryOpen: false, actions: null, actionsEpoch: null, actionsError: '', actionsLoading: false
   };
 }
 
-// Convert normalized robot UserActions into Actions → Library cards (Custom category).
+// Convert normalized robot UserActions into Actions → Library cards:
+// 1-frame actions go into the Pose category; multi-frame actions go into Custom.
 export function userActionRecords(actions) {
   if (!Array.isArray(actions)) return [];
-  return actions.filter(item => item && typeof item.name === 'string' && NAME_PATTERN.test(item.name)).map(item => ({
-    id: `user-action:${item.name}`,
-    kind: 'user-action',
-    name: item.name,
-    library: 'UserActions',
-    action: item.name,
-    type: 'Custom',
-    icon: 'servo',
-    frames: int(item.frames) ? item.frames : null,
-    modified: typeof item.modified === 'string' ? item.modified : null,
-    description: int(item.frames)
-      ? `Pose Designer action (${item.frames} frame${item.frames === 1 ? '' : 's'}) saved on robot.`
-      : 'Pose Designer action saved on robot.'
-  }));
+  return actions.filter(item => item && typeof item.name === 'string' && NAME_PATTERN.test(item.name)).map(item => {
+    const frameCount = int(item.frames) ? item.frames : null;
+    const isSingleFrame = frameCount === 1;
+    return {
+      id: `user-action:${item.name}`,
+      kind: 'user-action',
+      name: item.name,
+      library: 'UserActions',
+      action: item.name,
+      type: isSingleFrame ? 'Pose' : 'Custom',
+      icon: 'servo',
+      frames: frameCount,
+      modified: typeof item.modified === 'string' ? item.modified : null,
+      description: frameCount
+        ? (isSingleFrame
+          ? 'Single-frame pose saved on robot.'
+          : `Pose Designer action (${frameCount} frames) saved on robot.`)
+        : 'Pose Designer action saved on robot.'
+    };
+  });
 }
 
 // ---------- Configuration from the Pi ----------
@@ -216,8 +233,22 @@ export function pulsesFromReadback(result, config) {
 
 // ---------- Frames and the canonical payload ----------
 
-export function makeFrame(pulses, durationMs) {
-  return { duration_ms: durationMs, servos: Object.fromEntries(Object.keys(pulses).map(Number).sort((a, b) => a - b).map(id => [id, pulses[id]])) };
+export function cleanFrameLabel(text) {
+  return typeof text === 'string' ? text.trim().slice(0, 40) : '';
+}
+export function nextDefaultFrameLabel(frames = []) {
+  let max = frames.filter(f => !/^Zero point\b/i.test(String(f?.label || '').trim())).length;
+  for (const frame of frames) {
+    const match = /^Frame\s+(\d+)$/i.exec(String(frame?.label || '').trim());
+    if (match) max = Math.max(max, Number(match[1]));
+  }
+  return `Frame ${max + 1}`;
+}
+export function makeFrame(pulses, durationMs, label = '') {
+  const frame = { duration_ms: durationMs, servos: Object.fromEntries(Object.keys(pulses).map(Number).sort((a, b) => a - b).map(id => [id, pulses[id]])) };
+  const clean = cleanFrameLabel(label);
+  if (clean) frame.label = clean;
+  return frame;
 }
 // The exact frame sent to PreviewPose / SaveUserAction: string servo keys in ID order.
 export function canonicalFrame(frame) {
@@ -236,7 +267,9 @@ export function insertFrame(project, frame, at = project.frames.length) {
 }
 export function duplicateFrame(project, index) {
   const frame = project.frames[index]; if (!frame) return { project, index };
-  return insertFrame(project, { duration_ms: frame.duration_ms, servos: { ...frame.servos } }, index + 1);
+  const copy = { duration_ms: frame.duration_ms, servos: { ...frame.servos } };
+  if (frame.label) copy.label = frame.label;
+  return insertFrame(project, copy, index + 1);
 }
 export function deleteFrame(project, index) {
   if (!project.frames[index]) return { project, index };
@@ -249,6 +282,13 @@ export function moveFrame(project, index, delta) {
   const frames = [...project.frames];
   [frames[index], frames[target]] = [frames[target], frames[index]];
   return { project: withFrames(project, frames), index: target };
+}
+export function reorderFrame(project, from, to) {
+  if (from === to || !project.frames[from] || !project.frames[to]) return { project, index: from };
+  const frames = [...project.frames];
+  const [moved] = frames.splice(from, 1);
+  frames.splice(to, 0, moved);
+  return { project: withFrames(project, frames), index: to };
 }
 export function updateFrame(project, index, changes) {
   if (!project.frames[index]) return project;
@@ -339,7 +379,8 @@ const gatewayError = method => Object.assign(new Error(`This gateway does not pr
 const V2_ACTION_ERROR = /^V2_ACTION_/;
 export function createPoseDesigner(ctx) {
   const { state, command, runWrite, changed = () => {}, toast = () => {}, confirm = async () => false, promptName = async () => null,
-    now = Date.now, schedule = setTimeout, unschedule = clearTimeout, listActions = null, saveAction = null } = ctx;
+    now = Date.now, schedule = setTimeout, unschedule = clearTimeout, listActions = null, saveAction = null,
+    beforeCommand = null, verifyPlayStarted = null, resetRobotPose = null, standAfterPose = null, onLiveNudge = null } = ctx;
   if (!state.poseDesigner) state.poseDesigner = freshDesigner();
   const view = () => state.poseDesigner;
   const set = changes => { state.poseDesigner = { ...view(), ...changes }; };
@@ -347,9 +388,17 @@ export function createPoseDesigner(ctx) {
   const has = method => hasCommand(state.catalog, method, state.hardware);
   const need = method => { if (!has(method)) throw gatewayError(method); };
   let runningTimer = null;
+  let poseStandTimer = null;
+  let jogBusy = false;
+  function clearPoseStandTimer() {
+    if (poseStandTimer) { unschedule(poseStandTimer); poseStandTimer = null; }
+  }
 
   // Project edits bump rev so a save that finishes later knows whether it saved the latest edit.
-  function mutate(project, extra = {}) { set({ project, dirty: true, rev: view().rev + 1, ...extra }); }
+  function mutate(project, extra = {}) {
+    const prev = view();
+    set({ project, dirty: true, framesDirty: prev.framesDirty || project.frames !== prev.project.frames, rev: prev.rev + 1, ...extra });
+  }
   // Usable now? Shows the reason otherwise.
   function usable() {
     const reason = designerBlocker(state);
@@ -404,10 +453,106 @@ export function createPoseDesigner(ctx) {
   // ---- Selection and the joint editor (browser only) ----
   function selectGroup(group) {
     const d = view(); if (!d.config || (group !== 'all' && !GROUP_IDS.includes(group))) return;
-    set({ group, selected: idsForGroup(d.config, group) }); changed();
+    set({ group, selected: idsForGroup(d.config, group), diagramAction: null }); changed();
+  }
+  function toggleGroup(group) {
+    const d = view(); if (!d.config || !GROUP_IDS.includes(group)) return;
+    const ids = idsForGroup(d.config, group);
+    if (!ids.length) return;
+    const allChosen = ids.every(id => d.selected.includes(id));
+    if (d.config.groupTorqueRelease) {
+      const next = new Set(d.selected);
+      ids.forEach(id => (allChosen ? next.delete(id) : next.add(id)));
+      const sorted = [...next].sort((a, b) => a - b);
+      set({ group: sorted.length === configIds(d.config).length ? 'all' : sorted.length ? group : null, selected: sorted, diagramAction: null });
+    } else {
+      set(allChosen ? { group: null, selected: [], diagramAction: null } : { group, selected: ids, diagramAction: null });
+    }
+    changed();
+  }
+  function setReleaseMode(on) {
+    set(on ? { releaseMode: true, jogMode: false, activeJogId: null, diagramAction: null } : { releaseMode: false, diagramAction: null }); changed();
+  }
+  function setJogMode(on) {
+    set(on ? { jogMode: true, releaseMode: false, activeJogId: null, diagramAction: null } : { jogMode: false, activeJogId: null }); changed();
+  }
+  function effectiveLimits(servo) {
+    const hw = state.hardware?.servos?.[servo.id];
+    const min = Number.isFinite(hw?.limit_min) ? Math.max(servo.min, hw.limit_min) : servo.min;
+    const max = Number.isFinite(hw?.limit_max) ? Math.min(servo.max, hw.limit_max) : servo.max;
+    return { min, max };
+  }
+  function currentMeasured(id) {
+    const d = view();
+    const live = state.positions?.[id - 1];
+    const captured = d.measured[id];
+    if ((state.positionsAt || 0) >= (d.measuredAt || 0) && Number.isFinite(live)) return live;
+    if (Number.isFinite(captured)) return captured;
+    return Number.isFinite(live) ? live : null;
+  }
+  async function nudgeServo(id, delta, { liveOnly = false } = {}) {
+    if (!usable()) return false;
+    const d = view();
+    if (!d.jogMode) { notice('error', 'Turn Move joints ON first to move servos with − / +.'); return false; }
+    if (d.running) { notice('error', 'Wait for playback to finish before moving servos.'); return false; }
+    if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > JOG_STEP) return false;
+    const servo = servoById(d.config, id);
+    if (!servo) return false;
+    const { min, max } = effectiveLimits(servo);
+    const current = currentMeasured(id);
+    if (!Number.isFinite(current)) {
+      notice('error', `No live reading for ${servo.name} (ID ${id}) yet. Wait for Measured to update first.`);
+      return false;
+    }
+    const base = Math.round(current);
+    if (base < min || base > max) {
+      notice('error', `${servo.name} (ID ${id}) is outside allowed limits ${min}–${max} (measured ${base}); cannot move.`);
+      return false;
+    }
+    const next = Math.max(min, Math.min(max, base + delta));
+    if (next === base) {
+      notice('error', `${servo.name} (ID ${id}) reached its limit (${min}–${max}); cannot move further.`);
+      return false;
+    }
+    try { need('SetBusServoPulse'); } catch (error) { notice('error', describeError(error, 'SetBusServoPulse')); return false; }
+    if (liveOnly) {
+      if (state.busy || jogBusy) return false;
+      jogBusy = true;
+      const epoch = state.epoch;
+      try {
+        if (typeof beforeCommand === 'function') await beforeCommand();
+        if (epoch !== state.epoch || !view().jogMode || view().running) return false;
+        await command('SetBusServoPulse', [110, 1, id, next]);
+        if (epoch !== state.epoch) return false;
+        const ts = now();
+        if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
+        setTorque([id], 'held');
+        set({ measured: { ...view().measured, [id]: next }, measuredAt: ts, activeJogId: id });
+        if (typeof onLiveNudge === 'function') onLiveNudge(id, next);
+        return true;
+      } catch (error) {
+        if (epoch === state.epoch) notice('error', describeError(error, 'SetBusServoPulse'));
+        return false;
+      } finally { jogBusy = false; }
+    }
+    const ok = await write(`Move ID ${id} to ${next}`, 'SetBusServoPulse', async guard => {
+      if (typeof beforeCommand === 'function') await beforeCommand();
+      await command('SetBusServoPulse', [110, 1, id, next]);
+      guard();
+      const ts = now();
+      if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
+      setTorque([id], 'held');
+      set({
+        measured: { ...view().measured, [id]: next },
+        measuredAt: ts,
+        activeJogId: id,
+        notice: { tone: 'ok', text: `${servo.name} (ID ${id}) moved to ${next} (${min}–${max}).` }
+      });
+    }, { activity: 'preview', message: `${servo.name} (ID ${id}) → ${next}` });
+    return ok;
   }
   function clearSelection() {
-    set({ group: null, selected: [] }); changed();
+    set({ group: null, selected: [], diagramAction: null }); changed();
   }
   function setViewFilter(filter) {
     if (filter !== 'all' && !GROUP_IDS.includes(filter)) return;
@@ -419,7 +564,7 @@ export function createPoseDesigner(ctx) {
   function toggleServo(id, on) {
     const d = view(); if (!servoById(d.config, id)) return;
     const selected = new Set(d.selected); on ? selected.add(id) : selected.delete(id);
-    set({ group: 'custom', selected: [...selected].sort((a, b) => a - b) }); changed();
+    set({ group: 'custom', selected: [...selected].sort((a, b) => a - b), diagramAction: null }); changed();
   }
   function setDraft(id, text) {
     if (!servoById(view().config, id)) return;
@@ -450,6 +595,16 @@ export function createPoseDesigner(ctx) {
     const d = view(); if (!d.project.frames[index]) return;
     mutate(updateFrame(d.project, index, { duration_ms: parseWhole(text) }));
   }
+  function setNextFrameLabel(text) {
+    set({ nextFrameLabel: typeof text === 'string' ? text.slice(0, 40) : '' });
+  }
+  function setFrameLabel(index, text) {
+    const d = view(), frame = d.project.frames[index]; if (!frame) return;
+    const clean = cleanFrameLabel(text);
+    const next = { ...frame };
+    if (clean) next.label = clean; else delete next.label;
+    set({ project: { ...d.project, frames: d.project.frames.map((item, i) => i === index ? next : item) } });
+  }
   function selectFrame(index) {
     const d = view(), frame = d.project.frames[index]; if (!frame) return;
     set({ selectedFrame: index, draft: { ...frame.servos }, failedIds: [], failures: [] }); changed();
@@ -474,8 +629,29 @@ export function createPoseDesigner(ctx) {
     if (!usable() || !frameRoom()) return;
     const { servos, failures } = draftServos();
     if (failures.length) { notice('error', `Not added: ${failureText(failures)}. Capture the current pose or fix the values first.`, { failedIds: failures.map(f => f.id), failures }); return; }
-    const d = view(), { project, index } = insertFrame(d.project, makeFrame(servos, defaultDuration()), d.selectedFrame + 1);
-    mutate(project, { selectedFrame: index, failedIds: [], failures: [], notice: { tone: 'ok', text: `Frame ${index + 1} added.` } }); changed();
+    const d = view(), label = nextDefaultFrameLabel(d.project.frames);
+    const { project, index } = insertFrame(d.project, makeFrame(servos, defaultDuration(), label), d.selectedFrame + 1);
+    mutate(project, { selectedFrame: index, failedIds: [], failures: [], notice: { tone: 'ok', text: `${label} added.` } }); changed();
+  }
+  function addZeroPointFrame() {
+    if (!usable() || !frameRoom()) return;
+    const d = view();
+    const pulses = {};
+    for (const servo of d.config.servos) {
+      const base = STAND_SLOW_PULSES[servo.id] ?? 500;
+      pulses[servo.id] = Math.max(servo.min, Math.min(servo.max, base));
+    }
+    const label = cleanFrameLabel(d.nextFrameLabel) || 'Zero point';
+    const { project, index } = insertFrame(d.project, makeFrame(pulses, defaultDuration(), label), d.selectedFrame + 1);
+    mutate(project, {
+      selectedFrame: index,
+      nextFrameLabel: '',
+      draft: { ...pulses },
+      failedIds: [],
+      failures: [],
+      notice: { tone: 'ok', text: `Added ${label} (stand_slow) as frame ${index + 1}. Robot torque unchanged.` }
+    });
+    changed();
   }
   function applyToFrame() {
     if (!usable()) return;
@@ -491,6 +667,23 @@ export function createPoseDesigner(ctx) {
     const result = kind === 'duplicate' ? duplicateFrame(d.project, index) : kind === 'delete' ? deleteFrame(d.project, index)
       : moveFrame(d.project, index, kind === 'up' ? -1 : 1);
     if (result.project === d.project) return;
+    const frame = result.project.frames[result.index];
+    mutate(result.project, { selectedFrame: result.index, draft: frame ? { ...frame.servos } : d.draft, notice: null }); changed();
+  }
+  function clearFrames() {
+    const d = view();
+    if (!d.project.frames.length) return;
+    mutate({ ...d.project, frames: [] }, { selectedFrame: -1, failedIds: [], failures: [], notice: { tone: 'info', text: 'Cleared all frames.' } });
+    changed();
+  }
+  function moveFrameTo(from, to) {
+    const d = view();
+    // Freeze default "Frame N" labels before reordering so unnamed frames keep their original number.
+    const labeled = d.project.frames.some(f => !f.label)
+      ? { ...d.project, frames: d.project.frames.map((f, i) => f.label ? f : { ...f, label: `Frame ${i + 1}` }) }
+      : d.project;
+    const result = reorderFrame(labeled, from, to);
+    if (result.project === labeled) return;
     const frame = result.project.frames[result.index];
     mutate(result.project, { selectedFrame: result.index, draft: frame ? { ...frame.servos } : d.draft, notice: null }); changed();
   }
@@ -517,7 +710,7 @@ export function createPoseDesigner(ctx) {
       try { await command('UnloadBusServoIDs', ids); }
       catch (error) { if (error.details?.outcomeUnknown) setTorque(ids, 'unknown'); throw error; }
       guard(); setTorque(ids, 'released');
-      set({ notice: { tone: 'ok', text: 'Released. Move the joints by hand, then press Capture current pose.' } });
+      set({ diagramAction: 'released', notice: { tone: 'ok', text: 'Released. Move the joints by hand, then press Capture current pose.' } });
     }, { activity: 'releasing', message: 'Release requested for the selected joints.' });
   }
   async function hold() {
@@ -529,7 +722,7 @@ export function createPoseDesigner(ctx) {
       try { await command('HoldBusServoIDs', ids); }
       catch (error) { if (error.details?.outcomeUnknown) setTorque(ids, 'unknown'); throw error; }
       guard(); setTorque(ids, 'held');
-      set({ notice: { tone: 'ok', text: 'Hold requested. The robot does not report torque back, so check the joints by hand.' } });
+      set({ diagramAction: 'held', notice: { tone: 'ok', text: 'Hold requested. The robot does not report torque back, so check the joints by hand.' } });
     }, { activity: 'holding', message: 'Hold requested for the selected joints.' });
   }
   // One position read for every configured servo. All or nothing: a missing or invalid
@@ -546,8 +739,9 @@ export function createPoseDesigner(ctx) {
         throw Object.assign(new Error(`Nothing captured: ${failureText(read.failures)}. Check those servos and capture again.`), { code: 'CAPTURE_INCOMPLETE', notice: true });
       }
       if (asNewFrame) {
-        const { project, index } = insertFrame(d.project, makeFrame(read.pulses, defaultDuration()), d.selectedFrame + 1);
-        mutate(project, { selectedFrame: index, draft: { ...read.pulses }, notice: { tone: 'ok', text: `Captured all ${configIds(d.config).length} joints as frame ${index + 1}.` } });
+        const label = cleanFrameLabel(d.nextFrameLabel) || nextDefaultFrameLabel(d.project.frames);
+        const { project, index } = insertFrame(d.project, makeFrame(read.pulses, defaultDuration(), label), d.selectedFrame + 1);
+        mutate(project, { selectedFrame: index, nextFrameLabel: '', draft: { ...read.pulses }, notice: { tone: 'ok', text: `Captured all ${configIds(d.config).length} joints as ${label}.` } });
       } else set({ draft: { ...read.pulses }, notice: { tone: 'ok', text: `Captured all ${configIds(d.config).length} joints into the editor. Add frame or Apply to selected frame keeps them.` } });
     }, { activity: 'capturing', message: 'Pose captured.' });
   }
@@ -562,6 +756,7 @@ export function createPoseDesigner(ctx) {
     try { need('PreviewPose'); } catch (error) { notice('error', describeError(error, 'PreviewPose')); return; }
     const index = d.selectedFrame;
     await write(`Preview frame ${index + 1}`, 'PreviewPose', async guard => {
+      if (typeof beforeCommand === 'function') await beforeCommand();
       await command('PreviewPose', [canonicalFrame(frame)]);
       guard(); markRunning('preview', frame.duration_ms); setTorque(Object.keys(frame.servos).map(Number), 'held');
       set({ notice: { tone: 'ok', text: `Preview of frame ${index + 1} requested (${frame.duration_ms} ms).` } });
@@ -576,21 +771,51 @@ export function createPoseDesigner(ctx) {
   async function play() {
     if (!usable()) return;
     const d = view();
-    if (!d.savedName) { notice('error', 'Save the action to the robot first. Play once plays the copy saved on the robot.'); return; }
-    if (d.dirty) { notice('error', 'You have unsaved changes. Save to robot first: Play once plays the copy saved on the robot.'); return; }
+    if (!d.savedName) { notice('error', 'Save the action to the robot first. Play all plays the copy saved on the robot.'); return; }
+    if (d.dirty) { notice('error', 'You have unsaved changes. Save to robot first: Play all plays the copy saved on the robot.'); return; }
     try { need('PlayUserAction'); } catch (error) { notice('error', describeError(error, 'PlayUserAction')); return; }
+    clearPoseStandTimer();
     const name = d.savedName, ms = totalDuration(d.project);
-    await write(`Play ${name} once`, 'PlayUserAction', async guard => {
+    const isSinglePose = d.project.frames.length === 1;
+    const holdStand = isSinglePose && typeof standAfterPose === 'function';
+    const releasedIds = configIds(d.config).filter(id => d.torque[id] === 'released');
+    await write(`Play ${name}`, 'PlayUserAction', async guard => {
+      if (typeof beforeCommand === 'function') await beforeCommand();
+      if (releasedIds.length && has('HoldBusServoIDs')) {
+        try { await command('HoldBusServoIDs', releasedIds); } catch { /* PlayUserAction below still runs */ }
+      }
       await command('PlayUserAction', [name, PLAY_REPEAT]);
-      guard(); markRunning('action', ms); setTorque(configIds(d.config), 'held');
-      set({ notice: { tone: 'ok', text: `Playing ${name} once (about ${(ms / 1000).toFixed(1)} s). Acceptance is not completion feedback.` } });
-    }, { activity: 'playing', message: 'Play once requested.' });
+      if (typeof verifyPlayStarted === 'function') {
+        await verifyPlayStarted({ name, ms, repeat: PLAY_REPEAT, retry: () => command('PlayUserAction', [name, PLAY_REPEAT]) });
+      }
+      guard();
+      const totalMs = holdStand ? ms + POSE_HOLD_MS + 1200 : ms;
+      markRunning('action', totalMs); setTorque(configIds(d.config), 'held');
+      set({
+        group: null, selected: [], releaseMode: false, jogMode: false, activeJogId: null, diagramAction: null,
+        notice: {
+          tone: 'ok',
+          text: holdStand
+            ? `Playing pose ${name} (holding 5 s, then returning to stand). Press Stop to return early.`
+            : `Playing ${name} (about ${(ms / 1000).toFixed(1)} s). Press Stop to return to stand.`
+        }
+      });
+      if (holdStand) {
+        const epoch = state.epoch;
+        poseStandTimer = schedule(() => {
+          poseStandTimer = null;
+          if (epoch !== state.epoch || !ready(state) || state.demo) return;
+          Promise.resolve(standAfterPose()).catch(() => {});
+        }, Math.max(0, ms) + POSE_HOLD_MS);
+      }
+    }, { activity: 'playing', message: holdStand ? 'Pose started (holding 5 s, then standing).' : 'Play all requested.' });
   }
   async function stop({ stand = false } = {}) {
     const method = stand ? 'StopUserActionAndStand' : 'StopUserAction';
     if (!ready(state)) { notice('error', 'Connect a robot first.'); return; }
     if (state.demo) { notice('error', DEMO_TEXT); return; }
     try { need(method); } catch (error) { notice('error', describeError(error, method)); return; }
+    clearPoseStandTimer();
     if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
     await write(stand ? 'Stop & stand' : 'Stop user action', method, async () => {
       await command(method, []);
@@ -627,11 +852,35 @@ export function createPoseDesigner(ctx) {
     if (!view().dirty) return true;
     return confirm({ title: 'Discard unsaved changes?', body: `The current action has changes that are not saved on the robot. ${action} will discard them.`, confirmLabel: 'Discard changes' });
   }
-  async function newProject() {
+  async function newProject({ stand = false } = {}) {
     if (!await discardOk('Starting a new action')) return;
+    const wasRunning = !!view().running;
+    clearPoseStandTimer();
     if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
-    set({ project: emptyProject(), savedName: null, dirty: false, rev: view().rev + 1, selectedFrame: -1, draft: {}, failedIds: [], failures: [], notice: { tone: 'info', text: 'New action. Capture a pose to add the first frame.' } });
+    set({ project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: view().rev + 1, selectedFrame: -1, draft: {},
+      group: null, selected: [], releaseMode: false, jogMode: false, activeJogId: null, diagramAction: null, running: null, failedIds: [], failures: [],
+      notice: { tone: 'info', text: 'New action. Capture a pose to add the first frame.' } });
     changed();
+    if (!stand || !ready(state) || state.demo) return;
+    const d = view(), ids = d.config ? configIds(d.config) : [];
+    const fallbackMethod = has('RunActionFrom') ? 'RunActionFrom' : has('StopUserActionAndStand') ? 'StopUserActionAndStand' : null;
+    if (!resetRobotPose && !fallbackMethod) return;
+    await write('Reset to initial pose', fallbackMethod || 'RunActionFrom', async () => {
+      if (typeof beforeCommand === 'function') await beforeCommand();
+      if (ids.length && has('HoldBusServoIDs')) {
+        try { await command('HoldBusServoIDs', ids); } catch { /* stand below also energizes servos */ }
+      }
+      if (typeof resetRobotPose === 'function') {
+        await resetRobotPose({ wasRunning });
+      } else if (has('RunActionFrom')) {
+        if (wasRunning && has('StopUserAction')) { try { await command('StopUserAction', []); } catch { /* ignore if idle */ } }
+        await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
+      } else if (has('StopUserActionAndStand')) {
+        await command('StopUserActionAndStand', []);
+      }
+      if (ids.length) setTorque(ids, 'held');
+      set({ running: null, notice: { tone: 'ok', text: 'Reset complete — robot returned to its initial startup pose.' } });
+    }, { stop: true, activity: 'stopping', message: 'Reset complete — robot returned to initial startup pose.' });
   }
   async function open(name) {
     if (!usable() || nameError(name)) return;
@@ -643,9 +892,10 @@ export function createPoseDesigner(ctx) {
       const result = normalizeUserAction(await command('GetUserAction', [name]), name);
       if (epoch !== state.epoch) return;
       if (!result.ok) { set({ notice: { tone: 'error', text: `${name} was not loaded: ${result.error}` } }); return; }
-      const project = result.project, first = project.frames[0];
+      const project = { ...result.project, frames: result.project.frames.map((f, i) => f.label ? f : { ...f, label: `Frame ${i + 1}` }) };
+      const first = project.frames[0];
       const problems = projectProblems(project, view().config);
-      set({ project, savedName: name, dirty: false, rev: view().rev + 1, selectedFrame: first ? 0 : -1, draft: first ? { ...first.servos } : {},
+      set({ project, savedName: name, dirty: false, framesDirty: false, rev: view().rev + 1, selectedFrame: first ? 0 : -1, draft: first ? { ...first.servos } : {},
         failedIds: problems.failedIds, failures: [], libraryOpen: false,
         notice: problems.errors.length ? { tone: 'error', text: `Loaded ${name}, but it needs fixing before it can be saved: ${problems.errors.slice(0, 3).join(' ')}` }
           : { tone: 'ok', text: `Loaded ${name} (${project.frames.length} frame${project.frames.length === 1 ? '' : 's'}).` } });
@@ -669,45 +919,64 @@ export function createPoseDesigner(ctx) {
     if (problems.errors.length) { notice('error', `Not saved. ${problems.errors.slice(0, 3).join(' ')}${problems.errors.length > 3 ? ` (+${problems.errors.length - 3} more)` : ''}`, { failedIds: problems.failedIds }); return; }
     try { need('SaveUserAction'); } catch (error) { notice('error', describeError(error, 'SaveUserAction')); return; }
     // The action this project was loaded from / saved as is replaced without asking.
+    const oldSavedName = !saveAs && d.savedName && d.savedName !== name ? d.savedName : null;
     let overwrite = name === d.savedName;
     if (!overwrite) {
       const list = await refreshList();
-      if (list?.some(action => action.name === name)) {
-        if (!await confirm({ title: `Replace ${name}?`, body: `An action named ${name} is already saved on the robot. Saving replaces it.`, confirmLabel: 'Replace it' })) return;
+      const existing = list?.find(action => action.name.toLowerCase() === name.toLowerCase());
+      if (existing) {
+        if (!await confirm({ title: `Replace ${existing.name}?`, body: `An action named ${existing.name} is already saved on the robot. Saving replaces it.`, confirmLabel: 'Replace it' })) {
+          notice('error', `Not saved: an action named "${existing.name}" already exists on the robot. Choose a different name.`);
+          return;
+        }
         overwrite = true;
       }
     }
     const payload = projectPayload(project), rev = d.rev;
-    const saved = await write(`Save ${name}`, 'SaveUserAction', async guard => {
-      // The unchanged V1 save (including its confirmed replace after `action_exists`).
-      const v1Save = async () => {
-        try { await command('SaveUserAction', [name, payload.frames, overwrite]); }
-        catch (error) {
-          // The robot refused because the name exists (a certain refusal: nothing was written).
-          if (!overwrite && error.code === 'ROBOT_REJECTED' && error.details?.robot?.code === 'action_exists') {
-            if (!await confirm({ title: `Replace ${name}?`, body: `The robot already has an action named ${name}. Saving replaces it.`, confirmLabel: 'Replace it' })) {
-              throw Object.assign(new Error(`Not saved: ${name} already exists on the robot.`), { notice: true });
+    const renameOnly = !!(oldSavedName && !d.framesDirty && !overwrite && has('RenameUserAction'));
+    const saved = renameOnly
+      ? await write(`Rename ${oldSavedName}`, 'RenameUserAction', async guard => {
+          await command('RenameUserAction', [oldSavedName, name]);
+          guard();
+        }, { activity: 'saving', message: `Renamed ${oldSavedName} to ${name}.` })
+      : await write(`Save ${name}`, 'SaveUserAction', async guard => {
+          // The unchanged V1 save (including its confirmed replace after `action_exists`).
+          const v1Save = async () => {
+            try { await command('SaveUserAction', [name, payload.frames, overwrite]); }
+            catch (error) {
+              // The robot refused because the name exists (a certain refusal: nothing was written).
+              if (!overwrite && error.code === 'ROBOT_REJECTED' && error.details?.robot?.code === 'action_exists') {
+                if (!await confirm({ title: `Replace ${name}?`, body: `The robot already has an action named ${name}. Saving replaces it.`, confirmLabel: 'Replace it' })) {
+                  throw Object.assign(new Error(`Not saved: ${name} already exists on the robot.`), { notice: true });
+                }
+                guard(); overwrite = true;
+                await command('SaveUserAction', [name, payload.frames, true]);
+              } else throw error;
             }
-            guard(); overwrite = true;
-            await command('SaveUserAction', [name, payload.frames, true]);
-          } else throw error;
-        }
-      };
-      if (typeof saveAction === 'function') {
-        // One save per press: the V2 path never retries and never falls back to V1
-        // after its POST may have been sent. Its message is shown as is.
-        try { await saveAction({ name, frames: payload.frames, overwrite, v1Save }); }
-        catch (error) { if (V2_ACTION_ERROR.test(error?.code || '')) error.notice = true; throw error; }
-      } else await v1Save();
-      guard();
-    }, { activity: 'saving', message: `Saved ${name} to the robot.` });
+          };
+          if (typeof saveAction === 'function') {
+            // One save per press: the V2 path never retries and never falls back to V1
+            // after its POST may have been sent. Its message is shown as is.
+            try { await saveAction({ name, frames: payload.frames, overwrite, v1Save }); }
+            catch (error) { if (V2_ACTION_ERROR.test(error?.code || '')) error.notice = true; throw error; }
+          } else await v1Save();
+          guard();
+          if (oldSavedName && has('DeleteUserAction')) {
+            try { await command('DeleteUserAction', [oldSavedName]); } catch { /* new copy is already saved */ }
+          }
+        }, { activity: 'saving', message: oldSavedName ? `Renamed ${oldSavedName} to ${name} and saved.` : `Saved ${name} to the robot.` });
     if (!saved) return;
     const current = view();
     const updatedActions = normalizeActionList([
-      ...(current.actions || []).filter(item => item.name !== name),
+      ...(current.actions || []).filter(item => item.name !== name && (!oldSavedName || item.name !== oldSavedName)),
       { name, frames: payload.frames.length, modified: null }
     ]);
-    set({ savedName: name, project: { ...current.project, name }, dirty: current.rev !== rev, failedIds: [], actions: updatedActions, notice: { tone: 'ok', text: `Saved ${name} to the robot (${payload.frames.length} frame${payload.frames.length === 1 ? '' : 's'}).` } });
+    const savedMsg = renameOnly
+      ? `Renamed ${oldSavedName} to ${name}.`
+      : oldSavedName
+        ? `Renamed ${oldSavedName} to ${name} and saved (${payload.frames.length} frame${payload.frames.length === 1 ? '' : 's'}).`
+        : `Saved ${name} to the robot (${payload.frames.length} frame${payload.frames.length === 1 ? '' : 's'}).`;
+    set({ savedName: name, project: { ...current.project, name }, dirty: current.rev !== rev, framesDirty: current.rev !== rev ? current.framesDirty : false, failedIds: [], actions: updatedActions, notice: { tone: 'ok', text: savedMsg } });
     changed();
     if (current.libraryOpen) await refreshList();
   }
@@ -745,12 +1014,13 @@ export function createPoseDesigner(ctx) {
   // A different robot or demo on/off: the configuration, torque and readings belong to the
   // old robot. The frames stay in the browser but are no longer "saved" anywhere known.
   function reset() {
+    clearPoseStandTimer();
     if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
     const d = view();
     state.poseDesigner = { ...freshDesigner(), project: d.project, dirty: d.project.frames.length > 0 || d.dirty, rev: d.rev + 1,
       selectedFrame: d.project.frames.length ? Math.max(0, d.selectedFrame) : -1, draft: d.draft };
   }
 
-  return { loadConfig, selectGroup, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, selectFrame, addFrame, applyToFrame, frameOp,
+  return { loadConfig, selectGroup, toggleGroup, setReleaseMode, setJogMode, nudgeServo, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, setNextFrameLabel, setFrameLabel, selectFrame, addFrame, addZeroPointFrame, applyToFrame, frameOp, clearFrames, moveFrameTo,
     release, hold, capture, preview, previewFrame, play, stop, refreshList, toggleLibrary, newProject, open, save, rename, remove, reset };
 }

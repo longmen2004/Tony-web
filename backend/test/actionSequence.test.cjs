@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { standAfterAction, runWhenIdle } = require('../src/services/actionSequence.cjs');
+const { standAfterAction, runWhenIdle, runCommandWhenIdle } = require('../src/services/actionSequence.cjs');
+const { createManualMovementService } = require('../src/services/manualMovementService.cjs');
 const busyError = () => Object.assign(new Error('busy'), { code: 'ROBOT_REJECTED', details: { reason: 'another action is still running', outcomeUnknown: true } });
 
 test('stand waits only on the explicit action-player busy rejection and is accepted once', async () => {
@@ -38,4 +39,35 @@ test('the next direction waits for standing to finish and release cancels that w
     wait: async () => { released = true; }, cancelled: () => released
   }), /stopped/);
   assert.equal(calls.length, 1); // no delayed movement starts after releasing the key
+});
+
+test('play-user waits for a running action to finish, runs PlayUserAction, then stands (mixed sequence)', async () => {
+  const calls = [];
+  let busyCount = 0;
+  const service = createManualMovementService({
+    commandService: {
+      async sendCommand(id, method, params) {
+        calls.push([method, params]);
+        // Simulate previous action's stand_slow still running on first attempt,
+        // and Test1 still running on first stand_slow attempt.
+        if (method === 'PlayUserAction' && ++busyCount === 1) throw busyError();
+        if (method === 'RunActionFrom' && params[1] === 'stand_slow' && ++busyCount === 3) throw busyError();
+        return { ok: true };
+      }
+    },
+    wait: async () => {},
+    standOptions: { wait: async () => {} }
+  });
+  const result = await service.handle('robot', { action: 'play-user', token: 'seq-user-1', actionName: 'Test1' });
+  assert.deepEqual(result, { standingRequested: true, action: 'Test1' });
+  assert.deepEqual(calls, [
+    ['PlayUserAction', ['Test1', 1]],
+    ['PlayUserAction', ['Test1', 1]],
+    ['RunActionFrom', ['ActionGroups', 'stand_slow', 1]],
+    ['RunActionFrom', ['ActionGroups', 'stand_slow', 1]]
+  ]);
+  await assert.rejects(
+    runCommandWhenIdle({ async sendCommand() { throw new Error('network down'); } }, 'robot', 'PlayUserAction', ['Test1', 1], { wait: async () => {} }),
+    /network down/
+  );
 });
