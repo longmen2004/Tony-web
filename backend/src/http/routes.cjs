@@ -100,7 +100,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'controls/servo-workspace.mjs', 'components/servo-workspace.mjs',
     'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs',
     // Settings → Camera source (USB / CSI) and preview close.
-    'components/camera-settings.mjs', 'controls/camera-settings.mjs',
+    'components/camera-settings.mjs', 'controls/camera-settings.mjs', 'controls/vision-studio.mjs',
     // Actions → Sequence (redesign 2026-11).
     'controls/sequence.mjs', 'components/sequence-panel.mjs',
     // Control → Mode 2 Manual / Automatic ball selection.

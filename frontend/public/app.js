@@ -21,6 +21,7 @@ import { walkingSpeedPanel } from './components/action-timing.mjs';
 import { createBallSelection, freshBallSelection, clearBallSelection, applyBlocker, clickToPoint, contentBox } from './controls/ball-selection.mjs';
 import { createLineSelection, freshLineSelection, lineApplyBlocker } from './controls/line-selection.mjs';
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale, cameraFromReply } from './controls/camera-settings.mjs';
+import { freshVisionStudio, rgbToOpenCvLab, labRangeFromSample, computeLabMask, currentLabRange } from './controls/vision-studio.mjs';
 import { createPoseDesigner, freshDesigner, userActionRecords } from './controls/pose-designer.mjs';
 import { loadBoardChoice, boardCatalog, boardDraft, boardProfile, boardTransport } from './controls/board-choice.mjs';
 import { SEQUENCE_KEY, MAX_STEPS, isAction, cleanSequence, addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, resolveSteps } from './controls/sequence.mjs';
@@ -105,6 +106,8 @@ const state = {
   board: { data: null, source: null, etag: null, robotId: null, error: '', draft: null, epoch: null }, joystickTiming: { data: null, error: '', drafts: {}, epoch: null, open: true },
   // Settings → Camera (controls/camera-settings.mjs): saved config, live status, unsaved draft.
   camera: freshCamera(),
+  // Vision Studio (pages/vision.mjs, controls/vision-studio.mjs): overlays, LAB mask, captures.
+  visionStudio: freshVisionStudio(),
   // Control → Mode 2: Manual / Automatic ball selection draft (controls/ball-selection.mjs).
   ballSelection: freshBallSelection(),
   // Control → Mode 4: line point draft and the colour the robot confirmed (controls/line-selection.mjs).
@@ -705,7 +708,7 @@ function render() {
   if (state.page === 'status') { try { state.servoWorkspaceV2 = v2.status().mode === 'v2'; } catch { state.servoWorkspaceV2 = false; } }
   updateChrome(); root.innerHTML = renderers[state.page](state); syncButtons(); syncRecoveryPopup();
   syncRecoveryTimer();
-  const feed = $('#camera-feed'); if (feed) feed.addEventListener('error', () => { state.cameraError = true; cameraChanged(); feed.remove(); toast('The camera stream is unavailable. Check that the robot camera opened successfully.', 'error'); if (state.page === 'control') render(); }, { once: true });
+  const feed = $('#camera-feed'); if (feed) feed.addEventListener('error', () => { state.cameraError = true; cameraChanged(); feed.remove(); toast('The camera stream is unavailable. Check that the robot camera opened successfully.', 'error'); if (state.page === 'control' || state.page === 'vision') render(); }, { once: true });
   placeBallOverlay(); feed?.addEventListener('load', placeBallOverlay, { once: true });
   updateHeldStatus();
   updateSensorDom();
@@ -713,6 +716,7 @@ function render() {
   syncCalibrationTimer();
   servoPoller.sync();      // Status → Positions polling starts/stops with the page
   syncJoystickTimer();     // Gamepad tab: saved vs applied durations
+  syncVisionLoops();       // Vision Studio: mask/split canvas + dry-run detection loops
   loadPageData();          // board connection / servo count / joystick timing, once per connection
   // Try once per connection when Control is opened. A failed camera can be retried
   // with Start camera; it must never block the rest of the controls indefinitely.
@@ -1208,6 +1212,292 @@ function closeCameraPreview() {
       : { tone: 'ok', text: status ? 'Camera preview closed. You can save the camera settings now.' : 'Close request accepted, but the camera status could not be read. Press Refresh before saving.' } };
   }, { message: 'Close camera preview request accepted.' });
 }
+
+// ---- Vision Studio: LAB calibration, eyedropper, split mask, snapshot, recording, head & camera config ----
+let visionMaskTimer = null, visionMaskBusy = false, visionDetectTimer = null, visionDetectBusy = false;
+let visionRecorder = null, visionRecChunks = [], visionRecTimer = null, visionRecCanvas = null;
+let visionLastFrameAt = 0;
+
+function drawDemoVisionCanvas(canvas) {
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(148,163,184,0.16)'; ctx.lineWidth = 1;
+  for (let x = 0; x < w; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+  for (let y = 0; y < h; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+  const circles = [
+    { x: w * 0.28, y: h * 0.52, r: 54, fill: '#ef4444' },
+    { x: w * 0.52, y: h * 0.44, r: 48, fill: '#22c55e' },
+    { x: w * 0.74, y: h * 0.56, r: 52, fill: '#3b82f6' }
+  ];
+  for (const c of circles) { ctx.beginPath(); ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2); ctx.fillStyle = c.fill; ctx.fill(); }
+}
+
+async function fetchVisionFrame() {
+  if (state.demo) {
+    const off = document.createElement('canvas'); off.width = 640; off.height = 480;
+    drawDemoVisionCanvas(off);
+    const blob = await new Promise(resolve => off.toBlob(resolve, 'image/jpeg', 0.9));
+    return { source: off, width: 640, height: 480, blob, close: () => {} };
+  }
+  const res = await fetch(`/api/robots/${encodeURIComponent(state.robot.id)}/snapshot`, { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+  if (!res.ok) throw new Error(`Snapshot failed (${res.status}). Is the camera preview open?`);
+  const blob = await res.blob();
+  const bitmap = await createImageBitmap(blob);
+  return { source: bitmap, width: bitmap.width, height: bitmap.height, blob, close: () => bitmap.close?.() };
+}
+
+async function loadVisionLab() {
+  const v = state.visionStudio, epoch = state.epoch;
+  if (v.labLoading) return;
+  v.labLoading = true; v.labEpoch = epoch;
+  try {
+    const raw = await command('GetLABValue');
+    if (epoch !== state.epoch) return;
+    const data = raw?.color_range || raw;
+    state.labValues = Object.fromEntries(Object.entries(data || {}).filter(([, value]) =>
+      Array.isArray(value?.min) && value.min.length === 3 && Array.isArray(value?.max) && value.max.length === 3));
+    if (!state.labValues[state.labColor]) state.labColor = Object.keys(state.labValues)[0] || 'red';
+  } finally { v.labLoading = false; }
+}
+
+function renderVisionMaskFrame(frame) {
+  const v = state.visionStudio;
+  const canvas = $('#vision-mask-canvas');
+  if (canvas && v.maskMode !== 'single') {
+    const w = 320, h = Math.max(180, Math.round((frame.height / Math.max(1, frame.width)) * 320));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(frame.source, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const { min, max } = currentLabRange(state);
+    const maskBytes = computeLabMask(imgData.data, w, h, min, max);
+    const maskImg = new ImageData(maskBytes, w, h);
+    if (v.maskMode === 'mask') {
+      ctx.putImageData(maskImg, 0, 0);
+    } else {
+      const splitX = Math.round((Math.max(0, Math.min(100, v.splitPos)) / 100) * w);
+      const tmp = document.createElement('canvas'); tmp.width = w; tmp.height = h;
+      tmp.getContext('2d').putImageData(maskImg, 0, 0);
+      ctx.drawImage(tmp, splitX, 0, w - splitX, h, splitX, 0, w - splitX, h);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(Math.max(0, splitX - 1), 0, 2, h);
+    }
+  }
+  if (v.recording && visionRecCanvas) {
+    const rctx = visionRecCanvas.getContext('2d');
+    rctx.drawImage(frame.source, 0, 0, visionRecCanvas.width, visionRecCanvas.height);
+  }
+  const t = performance.now();
+  if (visionLastFrameAt) {
+    const fps = 1000 / Math.max(1, t - visionLastFrameAt);
+    v.fps = v.fps ? v.fps * 0.7 + fps * 0.3 : fps;
+    const stat = $('#vision-fps-stat'); if (stat) stat.textContent = `${v.fps.toFixed(0)} FPS`;
+  }
+  visionLastFrameAt = t;
+}
+
+async function visionMaskStep() {
+  if (visionMaskBusy || document.hidden || state.page !== 'vision' || !state.preview) return;
+  visionMaskBusy = true;
+  let frame = null;
+  try {
+    frame = await fetchVisionFrame();
+    renderVisionMaskFrame(frame);
+  } catch { /* transient snapshot error; next tick retries */ }
+  finally { frame?.close?.(); visionMaskBusy = false; }
+}
+
+async function visionDetectStep() {
+  const v = state.visionStudio;
+  if (visionDetectBusy || document.hidden || state.page !== 'vision' || !state.preview || !v.detectOverlay) return;
+  visionDetectBusy = true;
+  try {
+    if (state.demo) {
+      const centers = { red: { x: 0.28, y: 0.52 }, green: { x: 0.52, y: 0.44 }, blue: { x: 0.74, y: 0.56 } };
+      const c = centers[v.detectColor] || centers.red;
+      v.detection = { found: true, color: v.detectColor, center: c, bounds: { x: c.x - 0.08, y: c.y - 0.1, w: 0.16, h: 0.2 } };
+    } else {
+      v.detection = await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/ball-candidate`, {
+        method: 'POST', timeout: 5000, body: JSON.stringify({ color: v.detectColor })
+      });
+    }
+    if (state.page === 'vision' && v.detectOverlay) {
+      const read = $('#vision-detect-read');
+      if (read) read.textContent = v.detection?.found ? `(${v.detection.center.x.toFixed(2)}, ${v.detection.center.y.toFixed(2)})` : 'No match';
+      const stage = $('#vision-stage');
+      if (stage) {
+        const old = stage.querySelector('.vs-overlay-svg');
+        if (old) old.remove();
+        const fresh = document.createElement('div');
+        fresh.innerHTML = renderers.vision(state);
+        const svg = fresh.querySelector('.vs-overlay-svg');
+        if (svg) stage.appendChild(svg);
+      }
+    }
+  } catch { /* dry-run detection error ignored until next tick */ }
+  finally { visionDetectBusy = false; }
+}
+
+function stopVisionLoops() {
+  if (visionMaskTimer) { clearInterval(visionMaskTimer); visionMaskTimer = null; }
+  if (visionDetectTimer) { clearInterval(visionDetectTimer); visionDetectTimer = null; }
+  if (visionRecorder && visionRecorder.state !== 'inactive') { try { visionRecorder.stop(); } catch {} }
+  if (visionRecTimer) { clearInterval(visionRecTimer); visionRecTimer = null; }
+  visionLastFrameAt = 0;
+}
+
+function syncVisionLoops() {
+  const v = state.visionStudio;
+  const onVision = state.page === 'vision' && active() && state.preview;
+  const needFrames = onVision && (v.maskMode !== 'single' || v.recording);
+  if (needFrames && !visionMaskTimer) {
+    visionMaskStep();
+    visionMaskTimer = setInterval(visionMaskStep, 180);
+  } else if (!needFrames && visionMaskTimer) {
+    clearInterval(visionMaskTimer); visionMaskTimer = null; visionLastFrameAt = 0;
+  }
+  const needDetect = onVision && v.detectOverlay;
+  if (needDetect && !visionDetectTimer) {
+    visionDetectStep();
+    visionDetectTimer = setInterval(visionDetectStep, 700);
+  } else if (!needDetect && visionDetectTimer) {
+    clearInterval(visionDetectTimer); visionDetectTimer = null;
+  }
+}
+
+async function captureVisionSnapshot() {
+  if (!active() || !state.preview) return;
+  let frame = null;
+  try {
+    frame = await fetchVisionFrame();
+    const url = URL.createObjectURL(frame.blob);
+    const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const name = `snapshot-${Date.now()}.jpg`;
+    state.visionStudio.captures = [
+      { id: crypto.randomUUID(), kind: 'image', url, name, at: stamp, width: frame.width, height: frame.height },
+      ...state.visionStudio.captures
+    ].slice(0, 12);
+    toast('Snapshot saved to Captures.');
+    render();
+  } catch (error) { failure(error); }
+  finally { frame?.close?.(); }
+}
+
+async function toggleVisionRecording() {
+  const v = state.visionStudio;
+  if (v.recording) {
+    v.recording = false;
+    if (visionRecTimer) { clearInterval(visionRecTimer); visionRecTimer = null; }
+    if (visionRecorder && visionRecorder.state !== 'inactive') visionRecorder.stop();
+    render();
+    return;
+  }
+  if (typeof MediaRecorder === 'undefined') { toast('Video recording is not supported in this browser.', 'error'); return; }
+  visionRecCanvas = document.createElement('canvas'); visionRecCanvas.width = 640; visionRecCanvas.height = 480;
+  visionRecChunks = [];
+  const stream = visionRecCanvas.captureStream(10);
+  const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm';
+  visionRecorder = new MediaRecorder(stream, { mimeType });
+  visionRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) visionRecChunks.push(e.data); };
+  visionRecorder.onstop = () => {
+    const blob = new Blob(visionRecChunks, { type: 'video/webm' });
+    if (blob.size > 0) {
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      state.visionStudio.captures = [
+        { id: crypto.randomUUID(), kind: 'video', url, name: `clip-${Date.now()}.webm`, at: stamp, width: 640, height: 480 },
+        ...state.visionStudio.captures
+      ].slice(0, 12);
+      state.visionStudio.tab = 'captures';
+      toast('Clip saved to Captures.');
+    }
+    visionRecChunks = []; visionRecorder = null; visionRecCanvas = null;
+    v.recording = false; v.recordSec = 0;
+    render();
+  };
+  v.recording = true; v.recordSec = 0;
+  visionRecorder.start();
+  visionRecTimer = setInterval(() => {
+    v.recordSec++;
+    const btn = root.querySelector('[data-op="vision-record"]');
+    if (btn) btn.textContent = `■ Stop (${v.recordSec}s)`;
+    if (v.recordSec >= 30) toggleVisionRecording();
+  }, 1000);
+  render();
+}
+
+async function sampleVisionEyedropper(event) {
+  const stage = event.target.closest('[data-vision-stage]');
+  if (!stage || !state.preview) return;
+  const v = state.visionStudio;
+  const media = stage.querySelector('#vision-mask-canvas:not(.vs-hidden), #camera-feed:not(.vs-hidden)') || stage;
+  const naturalW = media.naturalWidth || media.width || 640;
+  const naturalH = media.naturalHeight || media.height || 480;
+  const pt = clickToPoint(stage.getBoundingClientRect(), naturalW, naturalH, event.clientX, event.clientY);
+  if (!pt) return;
+  const nx = v.flipH ? 1 - pt.x : pt.x;
+  const ny = v.flipV ? 1 - pt.y : pt.y;
+  let frame = null;
+  try {
+    frame = await fetchVisionFrame();
+    const off = document.createElement('canvas'); off.width = frame.width; off.height = frame.height;
+    const ctx = off.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(frame.source, 0, 0);
+    const px = Math.max(0, Math.min(frame.width - 1, Math.round(nx * (frame.width - 1))));
+    const py = Math.max(0, Math.min(frame.height - 1, Math.round(ny * (frame.height - 1))));
+    const d = ctx.getImageData(px, py, 1, 1).data;
+    const rgb = [d[0], d[1], d[2]];
+    const lab = rgbToOpenCvLab(d[0], d[1], d[2]);
+    const range = labRangeFromSample(lab);
+    const color = state.labColor || 'red';
+    state.labValues = { ...state.labValues, [color]: range };
+    v.sampled = { rgb, lab, x: nx, y: ny };
+    v.eyedropper = false;
+    v.tab = 'lab';
+    toast(`Sampled RGB(${rgb.join(', ')}) → LAB(${lab.join(', ')}) for ${color}.`);
+    render();
+  } catch (error) { failure(error); }
+  finally { frame?.close?.(); }
+}
+
+async function applyVisionCameraSettings() {
+  const backend = $('#vision-cam-source')?.value || 'usb';
+  const [width, height] = ($('#vision-cam-res')?.value || '640x480').split('x').map(Number);
+  const fps = Number($('#vision-cam-fps')?.value || 30);
+  const values = { backend, width, height, fps };
+  const problem = checkValues(values);
+  if (problem) { toast(problem, 'error'); return; }
+  const settings = settingsToSend(values);
+  const wasOpen = state.preview;
+  return runWrite('Camera settings', async guard => {
+    if (wasOpen) {
+      await command('StopCameraPreview'); guard();
+      state.preview = false; state.streamUrl = null;
+    }
+    const saved = await saveCamera(command, settings); guard();
+    const config = saved.config || settings;
+    state.camera = { ...state.camera, config, draft: null };
+    if (state.hardware?.hardware) state.hardware = { ...state.hardware, hardware: { ...state.hardware.hardware, camera: config } };
+    if (wasOpen) {
+      const result = await command('StartCameraPreview'); guard();
+      if (!state.demo) {
+        const links = result?.stream_url ? result : await command('GetCameraStreamUrl'); guard();
+        state.streamUrl = safeCameraUrl(links?.stream_url, state.robot.ip);
+      }
+      state.cameraError = false; state.preview = true;
+    }
+  }, { message: wasOpen ? 'Camera settings saved and preview reopened.' : 'Camera settings saved.' });
+}
+
+async function moveVisionHead(axis, target) {
+  if (!active() || state.busy) return;
+  const val = Math.max(500, Math.min(2500, Math.round(Number(target) || 1500)));
+  try {
+    await command('set_pwm_servo', [150, 1, axis === 'pan' ? 2 : 1, val]);
+    state[axis === 'pan' ? 'headPan' : 'headTilt'] = val;
+  } catch (error) { failure(error); }
+}
 // Mode 1 (Manual PC and Gamepad) now uses the Walking speed popover instead of the
 // legacy inline duration table, so no background joystick duration polling is needed.
 const speedPanelOpen = () => false;
@@ -1220,6 +1510,14 @@ function loadPageData() {
   }
   if (cameraOpen && state.camera.epoch !== state.epoch && !state.camera.loading && cameraReadable()) {
     loadCamera().finally(() => { if (state.page === 'settings' && !state.busy && !root.contains(document.activeElement)) render(); });
+  }
+  if (state.page === 'vision') {
+    if (state.camera.epoch !== state.epoch && !state.camera.loading && cameraReadable()) {
+      loadCamera().finally(() => { if (state.page === 'vision' && !state.busy && !root.contains(document.activeElement)) render(); });
+    }
+    if (state.visionStudio.labEpoch !== state.epoch && !state.visionStudio.labLoading && (state.demo || hasCommand(state.catalog, 'GetLABValue', state.hardware))) {
+      loadVisionLab().finally(() => { if (state.page === 'vision' && !state.busy && !root.contains(document.activeElement)) render(); });
+    }
   }
   // Pose Designer: read GetActionDesignerConfig once per connection (read-only).
   if (poseDesignerOpen() && state.poseDesigner.configEpoch !== state.epoch && state.poseDesigner.phase !== 'loading') {
@@ -1346,6 +1644,9 @@ function resetRobotPages() {
   state.board = { data: null, source: null, etag: null, robotId: null, error: '', draft: null, epoch: null };
   state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
   state.camera = freshCamera();
+  stopVisionLoops();
+  for (const c of state.visionStudio?.captures || []) try { URL.revokeObjectURL(c.url); } catch {}
+  state.visionStudio = freshVisionStudio();
   state.ballSelection = clearBallSelection(state.ballSelection); // keeps method/color, drops points
   lineSelection.invalidate(); // Mode 4: no line point or colour carries over to another robot
   poseDesigner.reset();       // config, torque and readings belong to the previous robot
@@ -1640,6 +1941,50 @@ async function perform(op, button) {
         }
       });
     }
+    case 'vision-tab': state.visionStudio.tab = button.dataset.tab || 'lab'; render(); return;
+    case 'vision-toggle': {
+      const key = button.dataset.key;
+      if (!['grid', 'crosshair', 'flipH', 'flipV', 'eyedropper', 'detectOverlay'].includes(key)) return;
+      state.visionStudio[key] = !state.visionStudio[key];
+      if (key === 'detectOverlay' && !state.visionStudio.detectOverlay) state.visionStudio.detection = null;
+      render();
+      return;
+    }
+    case 'vision-mask-cycle': {
+      const order = ['single', 'split', 'mask'];
+      const idx = order.indexOf(state.visionStudio.maskMode);
+      state.visionStudio.maskMode = order[(idx + 1) % order.length];
+      render();
+      return;
+    }
+    case 'vision-snapshot': return captureVisionSnapshot();
+    case 'vision-record': return toggleVisionRecording();
+    case 'vision-capture-delete': {
+      const id = button.dataset.id;
+      const item = state.visionStudio.captures.find(c => c.id === id);
+      if (item) try { URL.revokeObjectURL(item.url); } catch {}
+      state.visionStudio.captures = state.visionStudio.captures.filter(c => c.id !== id);
+      render();
+      return;
+    }
+    case 'vision-captures-clear': {
+      for (const c of state.visionStudio.captures) try { URL.revokeObjectURL(c.url); } catch {}
+      state.visionStudio.captures = [];
+      render();
+      return;
+    }
+    case 'vision-lab-load': return runWrite('Load LAB profiles', loadVisionLab, { message: 'LAB profiles loaded from robot.' });
+    case 'vision-lab-color': state.labColor = button.dataset.color || 'red'; render(); return;
+    case 'vision-lab-apply': {
+      const { color, min, max } = currentLabRange(state);
+      return runWrite(`Apply LAB (${color})`, async () => {
+        await command('SetLABValue', [{ color, min, max }]);
+        state.labValues[color] = { min, max };
+      }, { message: `LAB threshold applied for ${color}.` });
+    }
+    case 'vision-lab-save': return runWrite('Save LAB profiles', () => command('SaveLABValue', ['']), { message: 'LAB profiles saved to robot.' });
+    case 'vision-cam-apply': return applyVisionCameraSettings();
+    case 'vision-head-center': return runWrite('Center head', async () => { await centerHead(); }, { message: 'Head centered.' });
     case 'start-preview': state.cameraAttempted = true; cameraChanged(); return runWrite('Camera preview', async guard => {
       const result = await command('StartCameraPreview'); guard();
       if (!state.demo) { const links = result?.stream_url ? result : await command('GetCameraStreamUrl'); guard(); state.streamUrl = safeCameraUrl(links?.stream_url, state.robot.ip); if (!state.streamUrl) throw new Error('The robot did not return a camera URL for its own address.'); }
@@ -2064,6 +2409,27 @@ document.addEventListener('input', event => {
   }
   if (target.id === 'vision-x') $('#target-x-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'vision-y') $('#target-y-output').textContent = Number(target.value).toFixed(2);
+  if (target.id === 'vision-split-slider') { state.visionStudio.splitPos = Number(target.value); visionMaskStep(); }
+  if (target.dataset?.visionLabMin !== undefined || target.dataset?.visionLabMax !== undefined) {
+    const isMin = target.dataset.visionLabMin !== undefined;
+    const ch = Number(isMin ? target.dataset.visionLabMin : target.dataset.visionLabMax);
+    const { color, min, max } = currentLabRange(state);
+    const val = Math.max(0, Math.min(255, Number(target.value) || 0));
+    if (isMin) { min[ch] = val; if (min[ch] > max[ch]) max[ch] = min[ch]; }
+    else { max[ch] = val; if (max[ch] < min[ch]) min[ch] = max[ch]; }
+    state.labValues = { ...state.labValues, [color]: { min, max } };
+    const read = root.querySelector(`[data-vision-lab-read="${ch}"]`);
+    if (read) read.textContent = `${min[ch]} – ${max[ch]}`;
+    const pairMin = root.querySelector(`[data-vision-lab-min="${ch}"]`);
+    const pairMax = root.querySelector(`[data-vision-lab-max="${ch}"]`);
+    if (pairMin) pairMin.value = min[ch];
+    if (pairMax) pairMax.value = max[ch];
+  }
+  if (target.dataset?.visionHead) {
+    const axis = target.dataset.visionHead;
+    const out = $(`#vision-head-${axis}-val`);
+    if (out) out.textContent = target.value;
+  }
   if (target.id === 'calibration-samples') state.calibrationSamples = Number(target.value);
   // Servo Workspace drafts are kept across re-renders (validated when sent).
   if (target.dataset?.wsField && target.dataset.wsField !== 'mode') setWorkspaceField(state.servoWorkspace, target.dataset.wsField, target.value);
@@ -2114,6 +2480,8 @@ document.addEventListener('change', event => {
   if (event.target.dataset?.wsField === 'mode') { setWorkspaceField(state.servoWorkspace, 'mode', event.target.value); render(); return; }
   if (event.target.id === 'step-size') state.stepSize = event.target.value;
   if (event.target.dataset?.ikSpeedRange) { event.target.blur(); return; }
+  if (event.target.dataset?.visionDetectColor !== undefined) { state.visionStudio.detectColor = event.target.value; state.visionStudio.detection = null; return; }
+  if (event.target.dataset?.visionHead) { moveVisionHead(event.target.dataset.visionHead, event.target.value); return; }
   // Pose Designer: committed values re-render (validation marks, timeline checks, unsaved tag).
   if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
   if (event.target.dataset?.poseReleaseMode !== undefined) { poseDesigner.setReleaseMode(event.target.checked); return; }
@@ -2245,6 +2613,12 @@ document.addEventListener('pointerdown', event => {
   if (button && !button.disabled && manualPC(state)) {
     event.preventDefault(); button.setPointerCapture?.(event.pointerId); headControl.start(button.dataset.head); return;
   }
+  const visionStage = event.target.closest('[data-vision-stage]');
+  if (visionStage && state.page === 'vision' && state.visionStudio.eyedropper) {
+    event.preventDefault();
+    sampleVisionEyedropper(event).catch(failure);
+    return;
+  }
   const view = event.target.closest('[data-camera-target]');
   // Mode 2: a click only counts after Select ball (Manual); it picks a draft point, nothing is sent.
   if (view && state.page === 'control' && state.robotMode === 2) {
@@ -2274,6 +2648,18 @@ document.addEventListener('pointerdown', event => {
     $('#mode-target-x').value = x.toFixed(2); $('#mode-target-y').value = y.toFixed(2);
   }
 });
+document.addEventListener('pointermove', event => {
+  if (state.page !== 'vision') return;
+  const stage = event.target.closest('[data-vision-stage]');
+  if (!stage) return;
+  const rect = stage.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+  state.visionStudio.cursor = { x, y };
+  const label = $('#vision-cursor-coord');
+  if (label) label.textContent = `(${x.toFixed(2)}, ${y.toFixed(2)})`;
+});
 document.addEventListener('pointerup', () => { headControl.stop(); releasePadWalk(); });
 document.addEventListener('pointercancel', () => { headControl.stop(); releasePadWalk(); });
 document.addEventListener('lostpointercapture', () => { headControl.stop(); releasePadWalk(); });
@@ -2283,7 +2669,7 @@ document.addEventListener('focusin', event => { if (event.target.closest('input,
 window.addEventListener('pagehide', () => {
   const token = heldMovement.token;
   if (token && !state.demo && state.robot) fetch(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: useContinuousIK() ? 'ik-stop' : 'stop', token }), keepalive: true }).catch(() => {});
-  releaseMovement(); stopHeartbeat(); clearInterval(telemetryTimer); clearInterval(registryTimer); clearInterval(calibrationTimer); clearInterval(joystickTimer); servoPoller.reset();
+  releaseMovement(); stopVisionLoops(); stopHeartbeat(); clearInterval(telemetryTimer); clearInterval(registryTimer); clearInterval(calibrationTimer); clearInterval(joystickTimer); servoPoller.reset();
   v2.dispose(); // stops V2 state/command polling (reads only)
 });
 
