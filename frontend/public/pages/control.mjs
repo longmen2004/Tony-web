@@ -23,6 +23,21 @@ import { joystickRows } from '../controls/action-timing.mjs';
 // cards: Manual PC = Body pad · Head pad · Walking speed summary; Gamepad = Controller ·
 // How it works · Walking speed summary. The full, editable Walking speed panel follows.
 
+const IK_SPEED_MAX = 1.0;
+const IK_DIRECTIONS = [
+  { id: 'forward', label: 'Forward', api: 'forward' },
+  { id: 'backward', label: 'Backward', api: 'backward' },
+  { id: 'rotate_left', label: 'Turn left', api: 'turn_left' },
+  { id: 'rotate_right', label: 'Turn right', api: 'turn_right' },
+  { id: 'shift_left', label: 'Shift left', api: 'move_left' },
+  { id: 'shift_right', label: 'Shift right', api: 'move_right' }
+];
+function ikSpeedValue(state, dir = null) {
+  const raw = dir && state.ikSpeeds && Number.isFinite(state.ikSpeeds[dir]) ? state.ikSpeeds[dir]
+    : Number.isFinite(state.ikSpeed) ? state.ikSpeed : 0.5;
+  return Math.round(Math.max(0, Math.min(IK_SPEED_MAX, raw)) * 10) / 10;
+}
+
 // Small card head: a title and an optional right-hand note.
 const cardHead = (title, note = '') => `<div class="m1-card-head"><h3>${title}</h3>${note ? `<span class="mode-hint">${note}</span>` : ''}</div>`;
 
@@ -31,7 +46,7 @@ function bodyCard(state) {
   // Paused while the robot recovers from a fall (state.recoveryLock) or while the
   // running Mode 1 input method is unknown; Stop stays available.
   const disabled = !state.controlRunning || state.busy || state.recoveryLock || state.modeInputUnknown ? 'disabled' : '';
-  return `<section class="m1-card m1-body">${cardHead('Body', 'hold a key · click = one step')}
+  return `<section class="m1-card m1-body">${cardHead('Body', 'Continuous IK')}
     <div class="m1-pad">
       <button data-op="walk" data-direction="rotate_left" aria-label="Rotate left" ${disabled}><span>↶</span><kbd>A</kbd></button>
       <button class="primary-key" data-op="walk" data-direction="forward" aria-label="Walk forward" ${disabled}><span>↑</span><kbd>W</kbd></button>
@@ -43,8 +58,6 @@ function bodyCard(state) {
       <button data-op="walk" data-direction="backward" aria-label="Walk backward" ${disabled}><span>↓</span><kbd>S</kbd></button>
       <span aria-hidden="true"></span>
     </div>
-    <p class="mode-hint">Release → the robot finishes the step and stands. Click a button for one action at the same walking speed. ■ stops walking; the mode keeps running.</p>
-    <p class="mode-hint">Speed: set by <strong>Walking speed · Action duration (seconds)</strong> below, the same setting as the gamepad. Longer is slower. Not yet validated on hardware.</p>
   </section>`;
 }
 
@@ -70,18 +83,34 @@ function headCard(state) {
   </section>`;
 }
 
-// Read-only summary of the shared Walking speed (saved seconds per action; longer = slower).
-// Bars are SVG because the page's CSP blocks inline styles. Editing is in the panel below.
-function speedCard(state) {
-  const rows = joystickRows(state.joystickTiming?.data);
-  const bars = rows.map(row => {
-    // Bar length = saved duration relative to the longest allowed one for that action.
-    const share = Number.isFinite(row.saved) && Number(row.max) > 0 ? Math.max(0.04, Math.min(1, row.saved / Number(row.max))) : 0;
-    return `<div class="m1-speed-row"><span>${esc(row.label)}</span><svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="4" rx="2"/><rect class="fill" width="${(share * 100).toFixed(1)}" height="4" rx="2"/></svg><strong class="mono">${Number.isFinite(row.saved) ? `${row.saved} s` : '—'}</strong></div>`;
-  }).join('');
-  return `<section class="m1-card m1-speed">${cardHead('Walking speed', 'keyboard + gamepad')}
-    ${bars || `<p class="mode-hint">${state.joystickTiming?.error ? esc(state.joystickTiming.error) : 'Durations are read from the robot after connecting.'}</p>`}
-    <a class="text-button" href="#walking-speed-panel">Edit durations ↓</a>
+// Gear button next to LIVE CAMERA for Manual PC walking speed popover.
+function speedGearButton(state) {
+  const open = !!state.ikSpeedOpen;
+  return `<button class="icon-button camera-speed-btn${open ? ' selected' : ''}" type="button" data-op="ik-speed-toggle" aria-expanded="${open}" aria-controls="ik-speed-popover" aria-label="Walking speed settings" title="Walking speed">${icon('sliders')}</button>`;
+}
+
+// Floating Walking speed popover (0.0–1.0) opened from the settings button next to LIVE CAMERA.
+function ikSpeedPopover(state) {
+  if (!state.ikSpeedOpen) return '';
+  const drafts = state.ikSpeedDrafts || {};
+  return `<section class="ik-speed-popover" id="ik-speed-popover" role="dialog" aria-label="Walking speed">
+    <div class="ik-popover-head"><h3>Walking speed</h3><span class="mode-hint">0.0–1.0</span></div>
+    <div class="ik-popover-rows">
+      ${IK_DIRECTIONS.map(dir => {
+        const saved = ikSpeedValue(state, dir.id);
+        const draft = drafts[dir.id];
+        const value = draft !== undefined && Number.isFinite(draft) ? draft : saved;
+        return `<label class="ik-popover-row" for="ik-pop-${dir.id}">
+          <span>${esc(dir.label)}</span>
+          <input id="ik-pop-${dir.id}" class="speed-range" type="range" min="0" max="${IK_SPEED_MAX}" step="0.1" value="${value.toFixed(1)}" data-ik-speed-range="${dir.id}">
+          <strong class="mono" data-ik-speed-val="${dir.id}">${value.toFixed(1)}</strong>
+        </label>`;
+      }).join('')}
+    </div>
+    <div class="ik-popover-foot">
+      <button class="button small" type="button" data-op="ik-speed-close">Cancel</button>
+      <button class="button small primary" type="button" data-op="ik-speed-save-all">Save</button>
+    </div>
   </section>`;
 }
 
@@ -123,49 +152,60 @@ function serviceRow(label, value, tone) {
 function controllerRail(state) {
   const status = state.programStatus;
   const service = status?.gamepadService || 'unknown';
-  return `<section class="m1-rail-card gamepad-panel"><h3>Controller</h3>
-    ${serviceRow('joystick.service', service, service === 'active' ? 'ok' : service === 'unknown' ? '' : 'off')}
-    ${serviceRow('Control link (SSH)', status ? 'available' : 'not checked', status ? 'ok' : '')}
-    ${serviceRow('Gamepad', status ? status.gamepadConnected ? (status.gamepadName || 'connected') : 'not detected' : '—', status?.gamepadConnected ? 'ok' : status ? 'off' : '')}
-    <p class="m1-rail-sub">Physical gamepad</p>
-    ${gamepadMap}
-    <div class="gamepad-mapping"><span>Left stick / D-pad: movement</span><span>L2 / R2: turn</span><span>L1 / R1: kick</span><span>Triangle: wave · Cross: bow</span></div>
-    <p class="m1-rail-note">Button map shown for reference; the exact layout comes from the robot’s gamepad program.</p>
-    <button class="button small" data-op="program-status" ${state.busy ? 'disabled' : ''}>Refresh controller status</button>
+  return `<section class="m1-rail-card gamepad-panel m1-gp-controller">
+    <div class="m1-card-head">
+      <h3>Controller</h3>
+      <button class="button small" data-op="program-status" ${state.busy ? 'disabled' : ''}>Refresh controller status</button>
+    </div>
+    <div class="m1-gp-controller-grid">
+      <div class="m1-gp-facts">
+        ${serviceRow('joystick.service', service, service === 'active' ? 'ok' : service === 'unknown' ? '' : 'off')}
+        ${serviceRow('Control link (SSH)', status ? 'available' : 'not checked', status ? 'ok' : '')}
+        ${serviceRow('Gamepad', status ? status.gamepadConnected ? (status.gamepadName || 'connected') : 'not detected' : '—', status?.gamepadConnected ? 'ok' : status ? 'off' : '')}
+      </div>
+      <div class="m1-gp-map-col">
+        <p class="m1-rail-sub">Physical gamepad</p>
+        ${gamepadMap}
+        <div class="gamepad-mapping"><span>Left stick / D-pad: movement</span><span>L2 / R2: turn</span><span>L1 / R1: kick</span><span>Triangle: wave · Cross: bow</span></div>
+      </div>
+    </div>
   </section>`;
 }
 function recoveryRail(state) {
   const r = state.recovery;
   const phase = !r ? '—' : !r.enabled ? 'Off' : r.phase ? String(r.phase).replace(/_/g, ' ') : 'Monitoring';
-  return `<section class="m1-rail-card"><h3>Fall recovery</h3>
-    ${serviceRow('AUTO stand-up', r ? r.enabled ? 'On' : 'Off' : 'unavailable', r?.enabled ? 'ok' : '')}
-    ${serviceRow('Status', phase, r?.enabled ? 'ok' : '')}
-    ${serviceRow('Approval required', canApprove(state) ? 'Yes' : 'not reported', '')}
+  return `<section class="m1-rail-card m1-gp-recovery">
+    <div class="m1-card-head"><h3>Fall recovery</h3></div>
+    <div class="m1-gp-facts">
+      ${serviceRow('AUTO stand-up', r ? r.enabled ? 'On' : 'Off' : 'unavailable', r?.enabled ? 'ok' : '')}
+      ${serviceRow('Status', phase, r?.enabled ? 'ok' : '')}
+      ${serviceRow('Approval required', canApprove(state) ? 'Yes' : 'not reported', '')}
+    </div>
     <p class="m1-rail-note">After a fall the robot stands up and waits. Return the stick to neutral before continuing.</p>
   </section>`;
 }
 function gamepadLayout(state) {
-  return `<div class="mode-stage m1-gp">
-      <div class="m1-gp-main">
-        ${controlCamera(state, { overlay: mode1Overlay(state) })}
-        <div class="mode-card">${walkingSpeedPanel(state)}</div>
+  return `<div class="mode-stage m1-stage">
+      <div class="m1-camera-wrap">
+        ${controlCamera(state, { overlay: mode1Overlay(state), headAction: speedGearButton(state) })}
+        ${ikSpeedPopover(state)}
       </div>
-      <aside class="m1-gp-rail" aria-label="Gamepad status">
+      <div class="m1-gp-bottom">
         ${controllerRail(state)}
         ${recoveryRail(state)}
-        <p class="m1-rail-dashed">Stop hands the robot back to the website and pauses the gamepad program.</p>
-      </aside>
+      </div>
     </div>`;
 }
 
 function mode1Stage(state) {
   if (state.controlMethod === 'gamepad') return gamepadLayout(state);
-  const cards = `${bodyCard(state)}${headCard(state)}${speedCard(state)}`;
   return `<div class="mode-stage m1-stage">
-      ${controlCamera(state, { overlay: mode1Overlay(state) })}
-      <div class="mode-controls m1-cards">${cards}</div>
-    </div>
-    <div class="mode-card">${walkingSpeedPanel(state)}</div>`;
+      <div class="m1-camera-wrap">
+        ${controlCamera(state, { overlay: mode1Overlay(state), headAction: speedGearButton(state) })}
+        ${ikSpeedPopover(state)}
+      </div>
+      <div class="mode-controls m1-cards two-col">${bodyCard(state)}${headCard(state)}</div>
+    </div>`;
 }
 
 // ---- Mode 2 (redesign 2026-11, slide M2): camera full width on top, then the D1-D3 cards ----

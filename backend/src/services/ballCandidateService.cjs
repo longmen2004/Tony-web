@@ -93,7 +93,17 @@ function createBallCandidateService({ repository, cameraPort = 8080, timeoutMs =
     } finally { inFlight.delete(robotId); }
   }
 
-  return { find };
+  async function snapshot(robotId) {
+    const robot = repository.requireRobot(robotId);
+    if (!robot.ip) throw new AppError('ROBOT_STALE', 'The robot has no current address; run discovery again', 503);
+    const bytes = await fetchSnapshot(robot);
+    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+      throw new AppError('SNAPSHOT_INVALID', 'The camera did not send a JPEG image', 502);
+    }
+    return bytes;
+  }
+
+  return { find, snapshot };
 }
 
 module.exports = { createBallCandidateService, snapshotUrl, SNAPSHOT_PATH, MAX_SNAPSHOT_BYTES };

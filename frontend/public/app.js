@@ -87,7 +87,7 @@ const state = {
   headPan:null, headTilt:null, programStatus:null,
   // Keyboard timing of the current key press (from the gateway's start reply; see
   // controls/action-timing.mjs): { token, factor, keyboardSeconds, limited, kept }.
-  keyTiming:null, labValues:{}, labColor:'red',
+  keyTiming:null, ikSpeed: 0.5, ikSpeeds: null, ikSpeedDrafts: {}, ikSpeedOpen: false, labValues:{}, labColor:'red',
   visionDraft:{x:.5,y:.5,threshold:.3}, pickedColor:null,
   cameraError: false, cameraAttempted: false,
   calibrationJob: null, calibrationJobId: null, history: [[], [], []],
@@ -116,6 +116,7 @@ const state = {
   v2Capabilities: null
 };
 let heldCode = null;     // keyboard code of the held W/A/S/D key
+let heldPadButton = null; // on-screen body pad button currently held down
 let heldHeadKey = null;  // keyboard key of the held head arrow
 let activeActionToken = null;
 
@@ -199,27 +200,75 @@ async function playUserThenStand(actionName) {
     });
   } finally { if (activeActionToken === token) activeActionToken = null; }
 }
-// Held W/A/S/D -> the Pi's PC movement API (via the gateway). See controls/held-movement.mjs.
-// The speed comes from the shared Walking speed: the gateway sets the robot's keyboard
-// timing factor for each new key press and returns it as `timing`.
+const IK_SPEED_KEY = 'rcsa.studio.ikSpeeds';
+const IK_SPEED_MAX = 1.0;
+const IK_SPEED_DIRS = ['forward', 'backward', 'rotate_left', 'rotate_right', 'shift_left', 'shift_right'];
+function clampIkSpeed(value, fallback = 0.5) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(0, Math.min(IK_SPEED_MAX, n)) * 10) / 10;
+}
+function loadIkSpeeds() {
+  const defaults = Object.fromEntries(IK_SPEED_DIRS.map(dir => [dir, 0.5]));
+  try {
+    const parsed = JSON.parse(localStorage.getItem(IK_SPEED_KEY) || '{}');
+    if (parsed && typeof parsed === 'object') {
+      for (const dir of IK_SPEED_DIRS) {
+        if (parsed[dir] !== undefined) defaults[dir] = clampIkSpeed(parsed[dir], 0.5);
+      }
+    }
+  } catch { /* ignore storage errors */ }
+  return defaults;
+}
+function saveIkSpeeds() {
+  try { localStorage.setItem(IK_SPEED_KEY, JSON.stringify(state.ikSpeeds)); } catch { /* ignore */ }
+}
+state.ikSpeeds = loadIkSpeeds();
+state.ikSpeed = state.ikSpeeds.forward;
+function ikSpeedFor(direction) {
+  if (direction && state.ikSpeeds && Number.isFinite(state.ikSpeeds[direction])) return clampIkSpeed(state.ikSpeeds[direction]);
+  return clampIkSpeed(state.ikSpeed);
+}
+function syncIkSpeedDom() {
+  const drafts = state.ikSpeedDrafts || {};
+  for (const dir of IK_SPEED_DIRS) {
+    const saved = ikSpeedFor(dir);
+    const draft = drafts[dir];
+    const shown = draft !== undefined && Number.isFinite(draft) ? draft : saved;
+    const range = root.querySelector(`[data-ik-speed-range="${dir}"]`);
+    if (range) range.value = shown.toFixed(1);
+    const val = root.querySelector(`[data-ik-speed-val="${dir}"]`);
+    if (val) val.textContent = shown.toFixed(1);
+  }
+  updateHeldStatus();
+}
+const useContinuousIK = () => !state.demo && hasCommand(state.catalog, 'KeepMoving', state.hardware);
+// Held W/A/S/D and on-screen pad buttons -> Continuous IK gait (KeepMoving every 250 ms,
+// falling back to legacy StartPCMovement/RenewPCMovement if KeepMoving is not exposed).
 const heldMovement = createHeldMovement({
+  renewMs: 250,
+  leaseMs: 5000,
   request: async (action, token, direction) => {
+    const speed = ikSpeedFor(direction);
     if (state.demo) { // Demo: simulated in the browser, no robot request.
       if (action === 'start') {
-        // Same rule as the gateway: a new press reads Walking speed; Shift keeps the press's factor.
-        const kept = state.keyTiming?.token === token;
-        const timing = kept ? { ...state.keyTiming, direction, kept: true }
-          : keyboardTimingFor(await state.demoClient.command('GetJoystickMovementTiming'), direction);
-        if (!timing) throw new Error('Walking speed is not available for this direction. Nothing was started.');
-        state.keyTiming = { ...timing, token };
-        log('Demo PC movement start', `${direction} · ×${timing.factor.toFixed(2)}`);
-      } else if (action === 'stop') log('Demo PC movement stop', 'Pi would finish the gait and stand');
-      return { active: action !== 'stop' };
+        log('Demo Continuous IK', `${direction} · speed ${speed.toFixed(1)}`);
+      } else if (action === 'stop') log('Demo Continuous IK stop', 'Pi closes step and returns to stand_slow');
+      return { active: action !== 'stop', engine: 'ik_gait' };
+    }
+    if (useContinuousIK()) {
+      const ikAction = action === 'stop' ? 'ik-stop' : 'ik-keep';
+      return requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+        method: 'POST', timeout: action === 'start' ? 15000 : action === 'renew' ? 1500 : 10000,
+        body: JSON.stringify(ikAction === 'ik-keep'
+          ? { action: 'ik-keep', token, direction, speed }
+          : { action: 'ik-stop', token })
+      });
     }
     const reply = await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
       // Start can wait for the previous press to finish standing. A renewal answer
-      // after the 1.8 s lease is useless, so it gives up after 1 s and the next 400 ms
-      // tick sends a fresh one (held-movement.mjs decides when the press has lapsed).
+      // after the 1.8 s lease is useless, so it gives up after 1 s and the next tick
+      // sends a fresh one (held-movement.mjs decides when the press has lapsed).
       method: 'POST', timeout: action === 'start' ? 30000 : action === 'renew' ? 1000 : 10000,
       body: JSON.stringify({ action, token, ...(action === 'start' ? { direction } : {}) })
     });
@@ -227,7 +276,7 @@ const heldMovement = createHeldMovement({
     return reply;
   },
   changed: () => { syncButtons(); updateHeldStatus(); },
-  failed: error => { heldCode = null; failure(error); }
+  failed: error => { heldCode = null; heldPadButton = null; failure(error); }
 });
 // Background robot reads wait while the body moves (controls/motion-quiet.mjs).
 const motionQuiet = createMotionQuiet();
@@ -255,13 +304,22 @@ function lastHoldText() {
 }
 function updateHeldStatus() {
   const status = $('#held-movement-status');
-  if (status) status.textContent = heldMovement.active ? `Movement: ${directionLabels[heldMovement.direction] || 'stopping…'}${heldMovement.direction ? keyTimingText() : ''}`
-    : manualPC(state) ? `Hold W / A / S / D to move${lastHoldText()}`
+  const ik = useContinuousIK() || state.demo;
+  if (status) status.textContent = heldMovement.active
+    ? (ik
+      ? `IK gait: ${directionLabels[heldMovement.direction] || 'stopping…'}${heldMovement.direction ? ` · speed ${ikSpeedFor(heldMovement.direction).toFixed(1)}` : ''}`
+      : `Movement: ${directionLabels[heldMovement.direction] || 'stopping…'}${heldMovement.direction ? keyTimingText() : ''}`)
+    : manualPC(state) ? (ik ? `Hold W / A / S / D or pad buttons · IK speed ${state.ikSpeed.toFixed(1)}${lastHoldText()}` : `Hold W / A / S / D to move${lastHoldText()}`)
     : state.recoveryLock ? 'Paused for fall recovery: keys are ignored' : 'Press Start to enable PC controls';
 }
-// Release everything held (body keys and head arrows). Used on key up, blur, hidden page,
-// navigation, mode change and disconnect.
-function releaseMovement() { heldCode = null; heldHeadKey = null; const done = heldMovement.stop(); headControl.stop(); updateHeldStatus(); return done; }
+// Release everything held (body keys, pad buttons and head arrows). Used on key up, blur,
+// hidden page, navigation, mode change and disconnect.
+function releasePadWalk() {
+  if (!heldPadButton) return;
+  heldPadButton = null;
+  if (!heldCode) { heldMovement.stop(); syncButtons(); updateHeldStatus(); }
+}
+function releaseMovement() { heldCode = null; heldPadButton = null; heldHeadKey = null; const done = heldMovement.stop(); headControl.stop(); syncButtons(); updateHeldStatus(); return done; }
 const headControl = createHeadControl({
   enabled: () => manualPC(state) && active() && !state.busy && !document.hidden && Number.isInteger(state.headPan) && Number.isInteger(state.headTilt),
   read: () => ({ pan:state.headPan, tilt:state.headTilt }),
@@ -295,7 +353,7 @@ const modeController = createModeController({
   state, command, runWrite, render, toast, openEditor, centerHead,
   invalidateSelection: () => ballSelection.invalidate(), selectionApplied: point => ballSelection.applied(point),
   invalidateLine: () => lineSelection.invalidate(),
-  releaseBody: () => { heldCode = null; return heldMovement.stop(); },
+  releaseBody: () => { heldCode = null; heldPadButton = null; return heldMovement.stop(); },
   stopHead: () => { heldHeadKey = null; return headControl.stop(); }, stopHeartbeat, startHeartbeat,
   invalidateRecovery: () => recoveryMonitor.invalidate(),
   // Phase 5 step 3: Start and the stop before a mode switch may use API V2
@@ -516,15 +574,19 @@ const poseDesignerOpen = () => state.page === 'actions' && state.actionsTab === 
 const demoRefusal = error => Object.assign(error, { code: error.code || 'ROBOT_REJECTED', details: { reason: error.message } });
 
 // While this tab owns a recovery-capable mode, read status often (read-only request).
-let recoveryTimer = null, recoveryPolling = false;
+let recoveryTimer = null, recoveryPolling = false, lastRecoveryAt = 0;
 function syncRecoveryTimer() {
   const wanted = recoveryOwned(state) && active();
-  if (wanted && !recoveryTimer) recoveryTimer = setInterval(() => { if (!document.hidden) recoveryTick().catch(() => {}); }, 600);
+  if (wanted && !recoveryTimer) recoveryTimer = setInterval(() => {
+    if (document.hidden) return;
+    if (heldMovement.active && Date.now() - lastRecoveryAt < 1800) return;
+    recoveryTick().catch(() => {});
+  }, 600);
   if (!wanted && recoveryTimer) { clearInterval(recoveryTimer); recoveryTimer = null; }
 }
 async function recoveryTick() {
   if (recoveryPolling || !recoveryOwned(state)) return;
-  recoveryPolling = true; const epoch = state.epoch;
+  recoveryPolling = true; lastRecoveryAt = Date.now(); const epoch = state.epoch;
   try {
     const status = await recoveryCommand('GetAutoStandUpStatus');
     if (epoch !== state.epoch) return;                  // robot or workspace changed meanwhile
@@ -573,7 +635,10 @@ function syncButtons() {
     if (button.dataset.op === 'save-calibration') button.disabled ||= !canSaveCalibration(state.calibrationJob) || !hasCommand(state.catalog, 'SaveIMUCalibration', state.hardware);
     if (button.dataset.op === 'capture-pose') button.disabled ||= !['ready', 'awaiting_pose', 'collecting', 'started'].includes(jobState);
     if (button.dataset.initialDisabled === undefined) button.dataset.initialDisabled = String(button.disabled);
-    button.disabled = button.dataset.initialDisabled === 'true' || ((state.busy || heldMovement.active) && !alwaysAvailable.includes(button.dataset.op));
+    const keepDuringHold = button.dataset.op === 'walk';
+    button.disabled = button.dataset.initialDisabled === 'true'
+      || ((state.busy || (heldMovement.active && !keepDuringHold)) && !alwaysAvailable.includes(button.dataset.op));
+    if (keepDuringHold) button.classList.toggle('pressed', !!heldMovement.direction && heldMovement.direction === button.dataset.direction);
   });
   $('#stop-button').disabled = !active();
   const headSupported = hasCommand(state.catalog, 'set_pwm_servo', state.hardware) || state.demo;
@@ -1000,13 +1065,20 @@ async function centerHeadNow() {
 // lets the gateway request stand_slow. The selected mode keeps running.
 async function stopMovement() {
   const clickToken = activeActionToken;
+  const hadHeld = !!heldMovement.token;
   releaseMovement(); // a held-key session sends its own stop request
   const message = 'Movement stopped; stand_slow requested.';
   if (state.demo) { toast(`Demo · ${message}`); return; }
-  if (!clickToken) return;
-  return runWrite('Stop movement', () => requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
-    method: 'POST', timeout: 140000, body: JSON.stringify({ action: 'stop', token: clickToken })
-  }), { stop: true, message });
+  if (clickToken) {
+    return runWrite('Stop movement', () => requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+      method: 'POST', timeout: 140000, body: JSON.stringify({ action: 'stop', token: clickToken })
+    }), { stop: true, message });
+  }
+  if (!hadHeld && useContinuousIK()) {
+    return runWrite('Stop movement', () => requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, {
+      method: 'POST', timeout: 20000, body: JSON.stringify({ action: 'ik-stop', token: crypto.randomUUID() })
+    }), { stop: true, message });
+  }
 }
 // ---- Data a page needs once per connection (read-only requests) ----
 // Settings → Board connection, Status → Servo count and the Gamepad duration table.
@@ -1136,9 +1208,9 @@ function closeCameraPreview() {
       : { tone: 'ok', text: status ? 'Camera preview closed. You can save the camera settings now.' : 'Close request accepted, but the camera status could not be read. Press Refresh before saving.' } };
   }, { message: 'Close camera preview request accepted.' });
 }
-// The shared walking speed panel is on both Mode 1 tabs (Manual PC and Gamepad).
-const speedPanelOpen = () => state.page === 'control' && state.robotMode === 1 && active()
-  && (state.demo || hasCommand(state.catalog, 'GetJoystickMovementTiming', state.hardware));
+// Mode 1 (Manual PC and Gamepad) now uses the Walking speed popover instead of the
+// legacy inline duration table, so no background joystick duration polling is needed.
+const speedPanelOpen = () => false;
 function loadPageData() {
   if (!active()) return;
   const boardOpen = state.page === 'settings' && state.settingsTab === 'board';
@@ -1179,10 +1251,11 @@ function syncJoystickTimer() {
   }, 2000);
   if (!wanted && joystickTimer) { clearInterval(joystickTimer); joystickTimer = null; }
 }
-// Replace only the duration table (re-rendering the page would reload the camera).
+// Replace only the duration table on the Gamepad tab (never overwrite Manual PC's IK speed table).
 function updateJoystickDom() {
+  if (state.controlMethod !== 'gamepad') return;
   const panel = $('#walking-speed-panel');
-  if (panel) {
+  if (panel && !panel.classList.contains('ik-speed-panel')) {
     if (panel.contains(document.activeElement?.closest?.('input'))) return; // never under the user's typing
     panel.outerHTML = walkingSpeedPanel(state); syncButtons();
   }
@@ -1499,7 +1572,33 @@ async function perform(op, button) {
     case 'servo-focus': state.selectedServo = Number(button.dataset.id); state.servoDraft = null; navigate('control'); return;
     case 'stop': return stopAction();
     case 'movement-stop': return stopMovement();
-    case 'walk': return stepAction(button.dataset.direction);
+    case 'walk': if (useContinuousIK() || state.demo) return; return stepAction(button.dataset.direction);
+    case 'ik-speed-toggle': {
+      state.ikSpeedOpen = !state.ikSpeedOpen;
+      state.ikSpeedDrafts = {};
+      render();
+      return;
+    }
+    case 'ik-speed-close': {
+      state.ikSpeedOpen = false;
+      state.ikSpeedDrafts = {};
+      render();
+      return;
+    }
+    case 'ik-speed-save-all': {
+      for (const dir of IK_SPEED_DIRS) {
+        const range = root.querySelector(`[data-ik-speed-range="${dir}"]`);
+        const raw = state.ikSpeedDrafts[dir] ?? range?.value ?? ikSpeedFor(dir);
+        state.ikSpeeds[dir] = clampIkSpeed(raw, ikSpeedFor(dir));
+      }
+      state.ikSpeed = state.ikSpeeds.forward;
+      state.ikSpeedDrafts = {};
+      state.ikSpeedOpen = false;
+      saveIkSpeeds();
+      render();
+      toast('Walking speeds saved.');
+      return;
+    }
     case 'stand': return runWrite('Standing pose', async () => { await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]); state.lastAction = 'Standing pose'; });
     case 'head-center': return centerHeadNow();
     case 'apply-servo': {
@@ -1736,10 +1835,13 @@ document.addEventListener('click', event => {
   const filter = event.target.closest('[data-filter]'); if (filter) { state.actionFilter = filter.dataset.filter; render(); return; }
   const op = event.target.closest('[data-op]');
   if (op && !op.disabled) {
-    // Mouse/touch press on − / + is already handled by pointerdown (supports press-and-hold).
-    if (op.dataset.op === 'pose-nudge' && event.detail > 0) return;
+    // Mouse/touch press on − / + and body walk pad is already handled by pointerdown (press-and-hold).
+    if ((op.dataset.op === 'pose-nudge' || op.dataset.op === 'walk') && event.detail > 0) return;
     Promise.resolve(perform(op.dataset.op, op)).catch(failure);
     return;
+  }
+  if (state.ikSpeedOpen && !event.target.closest('#ik-speed-popover, [data-op="ik-speed-toggle"]')) {
+    state.ikSpeedOpen = false; state.ikSpeedDrafts = {}; render(); return;
   }
   // Pose Designer: clicking anywhere on a frame row selects that frame (except interactive controls).
   const frameRow = event.target.closest('[data-pose-frame-row]');
@@ -1921,7 +2023,10 @@ function setNavOpen(open) { document.body.classList.toggle('nav-open', open); $(
 $('#menu-button').addEventListener('click', () => setNavOpen(!document.body.classList.contains('nav-open')));
 document.querySelectorAll('[data-sidebar-close]').forEach(el => el.addEventListener('click', () => setNavOpen(false)));
 $('#navigation').addEventListener('click', event => { if (event.target.closest('[data-nav]')) setNavOpen(false); });
-document.addEventListener('keydown', event => { if (event.key === 'Escape' && document.body.classList.contains('nav-open')) setNavOpen(false); });
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && document.body.classList.contains('nav-open')) setNavOpen(false);
+  if (event.key === 'Escape' && state.ikSpeedOpen) { state.ikSpeedOpen = false; state.ikSpeedDrafts = {}; render(); }
+});
 $('#editor-form').addEventListener('submit', async event => { event.preventDefault(); try { await editorSubmit?.(event.target); } catch (error) { failure(error); } });
 // Connect screen: "Find by address" sends the discovery request to one private IPv4 address.
 $('#address-form').addEventListener('submit', async event => {
@@ -1951,6 +2056,12 @@ $('#discover-button').addEventListener('click', async () => {
 document.addEventListener('input', event => {
   const target = event.target;
   if (target.id === 'servo-target') { state.servoDraft = Number(target.value); $('#target-output').textContent = target.value; }
+  if (target.dataset?.ikSpeedRange) {
+    const dir = target.dataset.ikSpeedRange;
+    const v = clampIkSpeed(target.value, ikSpeedFor(dir));
+    state.ikSpeedDrafts = { ...state.ikSpeedDrafts, [dir]: v };
+    syncIkSpeedDom();
+  }
   if (target.id === 'vision-x') $('#target-x-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'vision-y') $('#target-y-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'calibration-samples') state.calibrationSamples = Number(target.value);
@@ -2002,6 +2113,7 @@ document.addEventListener('change', event => {
   if (event.target.id === 'servo-select') { state.selectedServo = Number(event.target.value); state.servoDraft = null; render(); }
   if (event.target.dataset?.wsField === 'mode') { setWorkspaceField(state.servoWorkspace, 'mode', event.target.value); render(); return; }
   if (event.target.id === 'step-size') state.stepSize = event.target.value;
+  if (event.target.dataset?.ikSpeedRange) { event.target.blur(); return; }
   // Pose Designer: committed values re-render (validation marks, timeline checks, unsaved tag).
   if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
   if (event.target.dataset?.poseReleaseMode !== undefined) { poseDesigner.setReleaseMode(event.target.checked); return; }
@@ -2107,7 +2219,7 @@ document.addEventListener('keydown', event => {
   if (event.key === 'Home') { centerHeadNow(); return; }
   if (event.key === 'Shift' && heldCode && !state.busy) { heldMovement.setDirection(movementDirection(heldCode, true)); updateHeldStatus(); return; }
   const direction = movementDirection(event.code, event.shiftKey);
-  if (!direction || !active() || state.busy || !hasCommand(state.catalog, 'StartPCMovement', state.hardware)) return;
+  if (!direction || !active() || state.busy || (!state.demo && !hasCommand(state.catalog, 'KeepMoving', state.hardware) && !hasCommand(state.catalog, 'StartPCMovement', state.hardware))) return;
   event.preventDefault(); heldCode = event.code; heldMovement.setDirection(direction); syncButtons(); updateHeldStatus();
 });
 document.addEventListener('keyup', event => {
@@ -2117,6 +2229,18 @@ document.addEventListener('keyup', event => {
   else if (event.key === 'Shift' && heldCode) { heldMovement.setDirection(movementDirection(heldCode)); updateHeldStatus(); }
 });
 document.addEventListener('pointerdown', event => {
+  const walkBtn = event.target.closest('[data-op="walk"]');
+  if (walkBtn && !walkBtn.disabled && manualPC(state) && active() && !state.busy && (event.pointerType !== 'mouse' || event.button === 0)) {
+    if (state.demo || hasCommand(state.catalog, 'KeepMoving', state.hardware) || hasCommand(state.catalog, 'StartPCMovement', state.hardware)) {
+      event.preventDefault();
+      walkBtn.setPointerCapture?.(event.pointerId);
+      heldPadButton = walkBtn;
+      heldMovement.setDirection(walkBtn.dataset.direction);
+      syncButtons();
+      updateHeldStatus();
+      return;
+    }
+  }
   const button = event.target.closest('[data-head]');
   if (button && !button.disabled && manualPC(state)) {
     event.preventDefault(); button.setPointerCapture?.(event.pointerId); headControl.start(button.dataset.head); return;
@@ -2150,15 +2274,15 @@ document.addEventListener('pointerdown', event => {
     $('#mode-target-x').value = x.toFixed(2); $('#mode-target-y').value = y.toFixed(2);
   }
 });
-document.addEventListener('pointerup', () => headControl.stop());
-document.addEventListener('pointercancel', () => headControl.stop());
-document.addEventListener('lostpointercapture', () => headControl.stop());
+document.addEventListener('pointerup', () => { headControl.stop(); releasePadWalk(); });
+document.addEventListener('pointercancel', () => { headControl.stop(); releasePadWalk(); });
+document.addEventListener('lostpointercapture', () => { headControl.stop(); releasePadWalk(); });
 window.addEventListener('blur', releaseMovement);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseMovement(); else servoPoller.sync(); });
 document.addEventListener('focusin', event => { if (event.target.closest('input,select,textarea,[contenteditable],dialog')) releaseMovement(); });
 window.addEventListener('pagehide', () => {
   const token = heldMovement.token;
-  if (token && !state.demo && state.robot) fetch(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'stop', token }), keepalive: true }).catch(() => {});
+  if (token && !state.demo && state.robot) fetch(`/api/robots/${encodeURIComponent(state.robot.id)}/manual-movement`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: useContinuousIK() ? 'ik-stop' : 'stop', token }), keepalive: true }).catch(() => {});
   releaseMovement(); stopHeartbeat(); clearInterval(telemetryTimer); clearInterval(registryTimer); clearInterval(calibrationTimer); clearInterval(joystickTimer); servoPoller.reset();
   v2.dispose(); // stops V2 state/command polling (reads only)
 });

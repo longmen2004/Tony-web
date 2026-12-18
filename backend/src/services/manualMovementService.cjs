@@ -43,6 +43,20 @@ const STEP_ACTIONS = {
   shift_left: 'left_move', shift_right: 'right_move'
 };
 
+// Map UI/PC movement direction names onto Continuous IK KeepMoving directions.
+const IK_DIRECTIONS = {
+  forward: 'forward',
+  backward: 'backward',
+  rotate_left: 'turn_left',
+  rotate_right: 'turn_right',
+  shift_left: 'move_left',
+  shift_right: 'move_right',
+  turn_left: 'turn_left',
+  turn_right: 'turn_right',
+  move_left: 'move_left',
+  move_right: 'move_right'
+};
+
 // Joint-position reads ask every servo over the same bus the walking gait writes to,
 // so they can delay gait frames. They are refused while a key press is walking and
 // while Gamepad control runs (joystick.service plays its gait on the same bus).
@@ -59,7 +73,8 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
   const playSessions = new Map();    // robotId -> action-library playback session
   const stepSessions = new Map();    // robotId -> { token, sent } for one movement-button click
   const durationSessions = new Map(); // robotId -> { token } of the last Run once request
-  const keyPresses = new Map();      // robotId -> { token, timing, seenAt } of the held key press
+  const keyPresses = new Map();      // robotId -> { token, timing, seenAt, ik? } of the held key press
+  const ikSessions = new Set();      // robotId currently prepared or walking with Continuous IK
 
   function rememberCancelled(robotId, token) {
     const now = Date.now();
@@ -201,10 +216,57 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     return { stopping: true, status: await send(robotId, 'StopPCMovement', [token]).catch(error => { throw explain(error); }) };
   }
 
+  // ---- Continuous IK walking (PrepareContinuousMovement / KeepMoving / StopMovement) ----
+  async function ikPrepare(robotId) {
+    ikSessions.add(robotId);
+    try {
+      const status = await sendMotion(robotId, 'PrepareContinuousMovement', []);
+      return { prepared: true, engine: 'ik_gait', status };
+    } catch (error) {
+      ikSessions.delete(robotId);
+      throw explain(error);
+    }
+  }
+
+  async function ikKeep(robotId, { token, direction, speed }) {
+    const ikDirection = Object.hasOwn(IK_DIRECTIONS, direction) ? IK_DIRECTIONS[direction] : null;
+    if (!ikDirection) {
+      throw new AppError('INVALID_PARAMS', 'Choose a supported direction.');
+    }
+    if (typeof speed !== 'number' || !Number.isFinite(speed) || speed < PC_MOVEMENT_RULES.continuousSpeed.min || speed > PC_MOVEMENT_RULES.continuousSpeed.max) {
+      throw new AppError('INVALID_PARAMS', `Continuous IK speed must be a number from ${PC_MOVEMENT_RULES.continuousSpeed.min} to ${PC_MOVEMENT_RULES.continuousSpeed.max}.`);
+    }
+    if (isCancelled(robotId, token)) return { stopped: true, engine: 'ik_gait' };
+    ikSessions.add(robotId);
+    if (speed > 0) keyPresses.set(robotId, { token, ik: true, direction: ikDirection, speed, seenAt: now() });
+    else if (keyPresses.get(robotId)?.token === token) keyPresses.delete(robotId);
+    try {
+      const status = await send(robotId, 'KeepMoving', [ikDirection, speed]);
+      const held = keyPresses.get(robotId);
+      if (held?.token === token) held.seenAt = now();
+      return { active: speed > 0, engine: 'ik_gait', direction: ikDirection, speed, status };
+    } catch (error) {
+      const transient = ['ROBOT_TIMEOUT', 'ROBOT_UNREACHABLE', 'ROBOT_HTTP_ERROR', 'ROBOT_BUSY'].includes(error.code);
+      if (!transient && keyPresses.get(robotId)?.token === token) keyPresses.delete(robotId);
+      throw explain(error);
+    }
+  }
+
+  async function ikStop(robotId, token) {
+    rememberCancelled(robotId, token);
+    if (keyPresses.get(robotId)?.token === token) keyPresses.delete(robotId);
+    ikSessions.delete(robotId);
+    const status = await send(robotId, 'StopMovement', []).catch(error => { throw explain(error); });
+    return { stopping: true, engine: 'ik_gait', status };
+  }
+
   // Used by Stop / mode switch / Gamepad / Reset: stop any PC session and wait until
   // the Pi reports active:false. Reports the Pi's error if that session failed.
   async function stopAll(robotId) {
+    const hadIK = ikSessions.has(robotId) || !!keyPresses.get(robotId)?.ik;
     keyPresses.delete(robotId);
+    ikSessions.delete(robotId);
+    if (hadIK) await send(robotId, 'StopMovement', []).catch(() => {});
     const play = playSessions.get(robotId);
     if (play) await stopPlay(robotId, play);
     const before = await status(robotId);
@@ -333,10 +395,10 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
   // same press (a browser/network stall shows here) and the time spent answering it.
   const lastArrival = new Map(); // token -> time the previous start/renew/stop arrived
   async function traced(robotId, body, run) {
-    if (!trace || !['start', 'renew', 'stop'].includes(body.action)) return run();
+    if (!trace || !['start', 'renew', 'stop', 'ik-keep', 'ik-stop'].includes(body.action)) return run();
     const arrived = now();
     const gapMs = lastArrival.has(body.token) ? arrived - lastArrival.get(body.token) : null;
-    if (body.action === 'stop') lastArrival.delete(body.token); else lastArrival.set(body.token, arrived);
+    if (body.action === 'stop' || body.action === 'ik-stop') lastArrival.delete(body.token); else lastArrival.set(body.token, arrived);
     if (lastArrival.size > 50) lastArrival.delete(lastArrival.keys().next().value);
     const event = { at: new Date(arrived).toISOString(), robotId, action: body.action, token: body.token.slice(0, 8), direction: body.direction, gapMs };
     try {
@@ -352,13 +414,17 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
   async function handle(robotId, body) {
     const { action, token } = body;
     const allowed = ['action', 'token', 'direction', 'library', 'actionName', 'times', 'seconds'];
-    if (!['start', 'renew', 'stop', 'step', 'play', 'play-user', 'duration'].includes(action) || typeof token !== 'string' || !PC_MOVEMENT_RULES.token.test(token)) {
-      throw new AppError('INVALID_PARAMS', 'Use start, renew, stop, step, play, play-user or duration with an 8-80 character movement token.');
+    if (action === 'ik-keep') allowed.push('speed');
+    if (!['start', 'renew', 'stop', 'step', 'play', 'play-user', 'duration', 'ik-prepare', 'ik-keep', 'ik-stop'].includes(action) || typeof token !== 'string' || !PC_MOVEMENT_RULES.token.test(token)) {
+      throw new AppError('INVALID_PARAMS', 'Use start, renew, stop, step, play, play-user, duration, ik-prepare, ik-keep or ik-stop with an 8-80 character movement token.');
     }
     if (Object.keys(body).some(key => !allowed.includes(key))) throw new AppError('INVALID_PARAMS', 'Unknown movement field.');
     if (action === 'start') return traced(robotId, body, () => start(robotId, body));
     if (action === 'renew') return traced(robotId, body, () => renew(robotId, token));
     if (action === 'stop') return traced(robotId, body, () => stop(robotId, token));
+    if (action === 'ik-prepare') return ikPrepare(robotId);
+    if (action === 'ik-keep') return traced(robotId, body, () => ikKeep(robotId, body));
+    if (action === 'ik-stop') return traced(robotId, body, () => ikStop(robotId, token));
     if (action === 'step') return step(robotId, body);
     if (action === 'duration') return duration(robotId, body);
     if (action === 'play-user') return playUser(robotId, body);

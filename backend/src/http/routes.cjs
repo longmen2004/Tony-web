@@ -221,7 +221,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
         json(200, value);
         return;
       }
-      const match = /^\/api\/robots\/([^/]+)(?:\/(commands|health|manual-movement|movement-timing|control|program-status|servo-status|servo-setup|ball-candidate))?$/.exec(pathname);
+      const match = /^\/api\/robots\/([^/]+)(?:\/(commands|health|manual-movement|movement-timing|control|program-status|servo-status|servo-setup|ball-candidate|snapshot))?$/.exec(pathname);
       if (match) {
         let id;
         try { id = decodeURIComponent(match[1]); } catch { throw new AppError("INVALID_ROBOT_ID", "Invalid robot ID"); }
@@ -246,6 +246,17 @@ function createRoutes({ config, repository, robotService, commandService, manual
           // Sends no robot command and does not take the movement/write lock.
           allow(['POST']);
           json(200, await ballCandidates.find(id, await readJson(request, config.maxBodyBytes)));
+        } else if (match[2] === 'snapshot') {
+          // Vision Studio: read-only JPEG snapshot proxy from the robot's camera server.
+          allow(['GET']);
+          repository.requireRobot(id);
+          const bytes = await ballCandidates.snapshot(id);
+          response.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': bytes.length,
+            'Cache-Control': 'no-store'
+          });
+          response.end(bytes);
         } else if (match[2] === 'servo-setup') {
           // Isolated single-servo diagnostic and ID change (USB + confirmation checked here).
           allow(['POST']);

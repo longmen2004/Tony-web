@@ -3,6 +3,8 @@
 // transition, then stand_slow. The website only says which way and how fast,
 // and keeps the lease alive. Speed profiles are timing multipliers, not measured speeds.
 const PC_DIRECTIONS = ['forward', 'backward', 'rotate_left', 'rotate_right', 'shift_left', 'shift_right'];
+const CONTINUOUS_DIRECTIONS = ['forward', 'backward', 'move_left', 'move_right', 'turn_left', 'turn_right'];
+const CONTINUOUS_SPEED = { min: 0, max: 1 };
 const PC_SPEEDS = ['slow', 'normal', 'fast'];
 // 8-80 letters, digits, "_" or "-". A fresh token is generated for every key press.
 const PC_TOKEN = /^[A-Za-z0-9_-]{8,80}$/;
@@ -72,11 +74,86 @@ module.exports = {
     defaults: { duration_ms: 500 },
     resultFormat: "vendor-array",
     notes: "Moves the head to its saved center over 100-5000 ms. Returns { targets, duration_ms }."
+  },
+  // Continuous IK movement API installed on the Raspberry Pi (api/handlers/pc_movement.py,
+  // api/services/continuous_ik_movement.py, robot_motion/continuous_walk_worker.py).
+  PrepareContinuousMovement: {
+    category: "motion",
+    parameters: [],
+    resultFormat: "vendor-array",
+    notes: "Starts the continuous IK walk worker and moves from stand_slow into the walking crouch (~1 s) so Keep* commands begin immediately."
+  },
+  IdleContinuousMovement: {
+    category: "motion",
+    parameters: [],
+    resultFormat: "vendor-array",
+    notes: "Returns the continuous IK walk worker to idle."
+  },
+  KeepMoving: {
+    category: "motion",
+    parameters: ["direction", "speed"],
+    resultFormat: "vendor-array",
+    notes: "Continuous IK walking intent (forward, backward, move_left, move_right, turn_left, turn_right) at speed 0.0-1.0 (0 stops). Resend every 100-250 ms before the 1800 ms lease expires."
+  },
+  KeepForward: {
+    category: "motion",
+    parameters: ["speed"],
+    resultFormat: "vendor-array",
+    notes: "Continuous IK forward walking shortcut at speed 0.0-1.0."
+  },
+  KeepBackward: {
+    category: "motion",
+    parameters: ["speed"],
+    resultFormat: "vendor-array",
+    notes: "Continuous IK backward walking shortcut at speed 0.0-1.0."
+  },
+  KeepMoveLeft: {
+    category: "motion",
+    parameters: ["speed"],
+    resultFormat: "vendor-array",
+    notes: "Continuous IK sidestep left shortcut at speed 0.0-1.0."
+  },
+  KeepMoveRight: {
+    category: "motion",
+    parameters: ["speed"],
+    resultFormat: "vendor-array",
+    notes: "Continuous IK sidestep right shortcut at speed 0.0-1.0."
+  },
+  KeepTurnLeft: {
+    category: "motion",
+    parameters: ["speed"],
+    resultFormat: "vendor-array",
+    notes: "Continuous IK turn left shortcut at speed 0.0-1.0."
+  },
+  KeepTurnRight: {
+    category: "motion",
+    parameters: ["speed"],
+    resultFormat: "vendor-array",
+    notes: "Continuous IK turn right shortcut at speed 0.0-1.0."
+  },
+  StopMovement: {
+    category: "motion",
+    parameters: [],
+    resultFormat: "vendor-array",
+    notes: "Gracefully closes the current IK gait step and returns legs to stand_slow."
+  },
+  GetContinuousMovementStatus: {
+    category: "motion",
+    parameters: [],
+    resultFormat: "vendor-array",
+    notes: "Returns engine ('ik_gait'), direction, speed, phase, and worker gait status."
   }
 };
 
 // Shared with validation and the movement service so the lists exist only once.
 Object.defineProperty(module.exports, 'PC_MOVEMENT_RULES', {
-  value: { directions: PC_DIRECTIONS, speeds: PC_SPEEDS, token: PC_TOKEN, multiplier: MULTIPLIER },
+  value: {
+    directions: PC_DIRECTIONS,
+    continuousDirections: CONTINUOUS_DIRECTIONS,
+    continuousSpeed: CONTINUOUS_SPEED,
+    speeds: PC_SPEEDS,
+    token: PC_TOKEN,
+    multiplier: MULTIPLIER
+  },
   enumerable: false
 });

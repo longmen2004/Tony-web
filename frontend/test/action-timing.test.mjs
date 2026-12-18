@@ -71,29 +71,32 @@ test('each action uses its own getter limits, not the forward limits', () => {
 
 // ---------- Manual PC ----------
 
-test('keyboard and gamepad share ONE walking speed input; the keyboard column shows its real timing', () => {
+test('Manual PC and Gamepad use Walking speed popover (0.0–1.0); walkingSpeedPanel keeps its table contract', () => {
   assert.equal(keyboardSupported(pageState()), true, 'gateway offers GetJoystickMovementTiming and Get/SetMovementTiming');
   assert.equal(keyboardSupported(pageState({ catalog: catalog.filter(c => c.method !== 'SetMovementTiming') })), false);
   const data = { data: timing(null) };
-  const pc = control(pageState({ joystickTiming: data }));
-  const gamepad = control(pageState({ controlMethod: 'gamepad', joystickTiming: data }));
+  const pc = control(pageState({ joystickTiming: data, ikSpeedOpen: true }));
+  const gamepad = control(pageState({ controlMethod: 'gamepad', joystickTiming: data, ikSpeedOpen: true }));
   for (const html of [pc, gamepad]) {
-    assert.equal(html.match(/id="walking-speed-panel"/g).length, 1);
-    assert.equal(html.match(/data-action-duration="/g).length, 6, 'same six inputs on both tabs');
-    assert.ok(html.includes('One setting for keyboard (W/A/S/D and the movement buttons) and gamepad walking'));
-    assert.ok(html.includes('Keyboard + gamepad'));
-    // Forward saved 1.5 s / 0.5 s original = x3.00 (exactly the keyboard maximum).
-    assert.match(html, /1\.5 s · ×3\.00<small>from the next key press/);
-    // Shift 1.3 s / 1.3 s original = x1.00.
-    assert.match(html, /1\.3 s · ×1\.00<small>from the next key press/);
+    assert.ok(!html.includes('id="walking-speed-panel"'), 'no bottom walking speed panel on Mode 1');
+    assert.ok(html.includes('data-op="ik-speed-toggle"'), 'settings button next to camera');
+    assert.equal(html.match(/data-ik-speed-range="/g).length, 6, 'six IK speed sliders in popover');
+    assert.ok(html.includes('data-op="ik-speed-save-all"'), 'single Save button in popover');
+    assert.ok(!html.includes('runtime: null'), 'no joystick runtime clutter on Mode 1');
+    assert.ok(!html.includes('data-speed='));
   }
-  // Same markup for the shared table on both tabs (one component, one state).
-  const table = html => html.slice(html.indexOf('id="walking-speed-panel"'), html.indexOf('</details>', html.indexOf('id="walking-speed-panel"')));
-  assert.equal(table(pc), table(gamepad));
-  assert.ok(!/data-joystick-duration|pc-duration-panel/.test(pc + gamepad), 'no separate per-device inputs');
-  // No separate keyboard speed selector any more.
-  assert.ok(!pc.includes('data-speed='));
   assert.ok(pc.includes('Shift+A') && pc.includes('data-head="up"') && pc.includes('data-op="head-center"'));
+  assert.ok(gamepad.includes('Controller') && gamepad.includes('Physical gamepad'));
+  assert.ok(gamepad.includes('Fall recovery'), 'Fall recovery card sits beside Controller below the camera');
+
+  const panel = walkingSpeedPanel(pageState({ controlMethod: 'gamepad', joystickTiming: data }));
+  assert.equal(panel.match(/id="walking-speed-panel"/g).length, 1);
+  assert.equal(panel.match(/data-action-duration="/g).length, 6);
+  assert.ok(panel.includes('One setting for keyboard (W/A/S/D and the movement buttons) and gamepad walking'));
+  assert.ok(panel.includes('Keyboard + gamepad'));
+  assert.match(panel, /1\.5 s · ×3\.00<small>from the next key press/);
+  assert.match(panel, /1\.3 s · ×1\.00<small>from the next key press/);
+  assert.ok(!/data-joystick-duration|pc-duration-panel/.test(pc + gamepad), 'no separate per-device inputs');
   // A saved forward value beyond the keyboard range says what the keyboard uses.
   const slow = timing(null); slow.actions.go_forward.duration_seconds = 2.5;
   assert.match(walkingSpeedPanel(pageState({ joystickTiming: { data: slow } })), /1\.5 s · ×3\.00<small>keyboard maximum \(saved 2\.5 s\)/);

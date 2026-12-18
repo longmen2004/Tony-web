@@ -286,6 +286,18 @@ function validateCommand(method, input = [], hardware) {
       break;
     case "RenewPCMovement": pcToken(first); break;
     case "StopPCMovement": if (first !== null) pcToken(first); break;
+    case "KeepMoving":
+      oneOf(first, PC_MOVEMENT_RULES.continuousDirections, "direction");
+      number(second, "speed", PC_MOVEMENT_RULES.continuousSpeed.min, PC_MOVEMENT_RULES.continuousSpeed.max);
+      break;
+    case "KeepForward":
+    case "KeepBackward":
+    case "KeepMoveLeft":
+    case "KeepMoveRight":
+    case "KeepTurnLeft":
+    case "KeepTurnRight":
+      number(first, "speed", PC_MOVEMENT_RULES.continuousSpeed.min, PC_MOVEMENT_RULES.continuousSpeed.max);
+      break;
     case "RunActionWithSpeed":
       component(first, "action");
       multiplier(second, "duration_multiplier");

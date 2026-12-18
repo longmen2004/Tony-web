@@ -370,3 +370,62 @@ test('saving profiles validates, then stops movement and waits for idle before S
   assert.ok(order.indexOf('StopPCMovement') < order.indexOf('SetMovementTiming'));
   assert.equal(order[order.indexOf('SetMovementTiming') - 1], 'GetPCMovementStatus', 'saved right after an idle status');
 });
+
+test('Continuous IK prepare, keep (direction mapping + speed), bus read pause, and stop', async () => {
+  const calls = [];
+  let clock = 1000;
+  const service = createManualMovementService({
+    now: () => clock,
+    commandService: {
+      async sendCommand(id, method, params = []) {
+        calls.push([method, ...params]);
+        if (method === 'GetPCMovementStatus') return { active: false };
+        return { engine: 'ik_gait', ok: true };
+      }
+    }
+  });
+  const prep = await service.handle('robot', { action: 'ik-prepare', token: 'ik-prep-01' });
+  assert.equal(prep.prepared, true);
+  assert.deepEqual(calls.at(-1), ['PrepareContinuousMovement']);
+
+  const map = [
+    ['forward', 'forward'],
+    ['backward', 'backward'],
+    ['rotate_left', 'turn_left'],
+    ['rotate_right', 'turn_right'],
+    ['shift_left', 'move_left'],
+    ['shift_right', 'move_right']
+  ];
+  for (const [uiDir, ikDir] of map) {
+    const res = await service.handle('robot', { action: 'ik-keep', token: 'ik-hold-01', direction: uiDir, speed: 0.5 });
+    assert.equal(res.active, true);
+    assert.equal(res.direction, ikDir);
+    assert.deepEqual(calls.at(-1), ['KeepMoving', ikDir, 0.5]);
+  }
+  assert.equal(service.isWalking('robot'), true, 'bus reads pause while Continuous IK walks');
+  assert.throws(() => service.checkBusRead('robot', 'GetBusServosPulse'), { code: 'MOTION_ACTIVE' });
+
+  await service.handle('robot', { action: 'ik-stop', token: 'ik-hold-01' });
+  assert.deepEqual(calls.at(-1), ['StopMovement']);
+  assert.equal(service.isWalking('robot'), false);
+
+  // Late renewal after stop is ignored and never restarts the robot.
+  const countBefore = calls.length;
+  const late = await service.handle('robot', { action: 'ik-keep', token: 'ik-hold-01', direction: 'forward', speed: 0.5 });
+  assert.equal(late.stopped, true);
+  assert.equal(calls.length, countBefore);
+
+  // Invalid Continuous IK params are rejected before reaching the robot.
+  for (const bad of [
+    { action: 'ik-keep', token: 'ik-bad-001', direction: 'sideways', speed: 0.5 },
+    { action: 'ik-keep', token: 'ik-bad-001', direction: 'forward', speed: 1.1 },
+    { action: 'ik-keep', token: 'ik-bad-001', direction: 'forward', speed: -0.1 },
+    { action: 'ik-keep', token: 'ik-bad-001', direction: 'forward', speed: 'fast' }
+  ]) await assert.rejects(service.handle('robot', bad), { code: 'INVALID_PARAMS' });
+
+  // stopAll sends StopMovement when Continuous IK was prepared or active.
+  await service.handle('robot', { action: 'ik-prepare', token: 'ik-prep-02' });
+  calls.length = 0;
+  await service.stopAll('robot');
+  assert.deepEqual(calls[0], ['StopMovement']);
+});

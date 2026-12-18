@@ -250,13 +250,20 @@ test('head stop waits for the in-flight write so Center cannot be overtaken', as
   assert.equal(h.timers.length, 0, 'no further step after release');
 });
 
-test('Manual PC has no Slow / Normal / Fast selector: speed comes from Walking speed', () => {
-  const html = control(pageState({ controlRunning: true }));
-  assert.ok(!html.includes('data-speed='), 'no speed profile buttons');
-  assert.ok(!/>Slow\b|>Fast\b/.test(html));
-  assert.match(html, /Speed: set by <strong>Walking speed · Action duration \(seconds\)<\/strong> below/);
-  assert.match(html, /id="walking-speed-panel"/);
-  assert.match(html, /at the same walking speed/);
+test('Manual PC uses Continuous IK controls with Walking speed popover (0.0–1.0) next to LIVE CAMERA', () => {
+  const closed = control(pageState({ controlRunning: true, ikSpeedOpen: false }));
+  assert.ok(!closed.includes('data-speed='), 'no speed profile buttons');
+  assert.ok(!/>Slow\b|>Fast\b/.test(closed));
+  assert.ok(!closed.includes('id="walking-speed-panel"'), 'no inline walking speed panel in Manual PC');
+  assert.ok(closed.includes('data-op="ik-speed-toggle"'), 'settings button next to LIVE CAMERA');
+  assert.ok(!closed.includes('id="ik-speed-popover"'), 'popover hidden until opened');
+  assert.match(closed, /Continuous IK/);
+
+  const open = control(pageState({ controlRunning: true, ikSpeedOpen: true }));
+  assert.ok(open.includes('id="ik-speed-popover"'));
+  assert.equal(open.match(/data-ik-speed-range="/g).length, 6);
+  assert.ok(open.includes('data-op="ik-speed-save-all"'));
+  assert.ok(open.includes('0.0–1.0'));
 });
 
 test('head controls stay disabled when the robot reports no calibrated head centers', () => {

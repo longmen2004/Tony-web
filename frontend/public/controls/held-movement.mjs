@@ -71,7 +71,7 @@ export function createHeldMovement({
       if (!current || current.renewing || current.stopSent) return;
       current.renewing = true;
       try {
-        await request('renew', current.token);
+        await request('renew', current.token, current.direction);
         current.renewals++; confirmed(current);
       } catch (error) {
         if (session !== current || !desired) return;
