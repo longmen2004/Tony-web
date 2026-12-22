@@ -18,7 +18,7 @@
 import { readArray, hasCommand } from '../ui-core.mjs';
 import { ready } from '../shared/view-helpers.mjs';
 import { classifyError } from './servo-status.mjs';
-import { BODY_GROUPS, GROUP_IDS, statusJointName, statusJointGroup } from '../shared/servo-joints.mjs';
+import { BODY_GROUPS, GROUP_IDS, statusJointName, statusJointGroup, pairPartnerOf } from '../shared/servo-joints.mjs';
 
 export const SCHEMA_VERSION = 1;
 export const DURATION = { min: 100, max: 30000, default: 500 };
@@ -51,9 +51,9 @@ export function freshDesigner() {
   return {
     phase: 'idle', configEpoch: null, config: null, error: '',
     project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: 0,
-    selectedFrame: -1, group: null, selected: [], jointTab: 'release', releaseMode: false, jogMode: false, activeJogId: null, diagramAction: null, viewFilter: 'all', autoApply: true,
+    selectedFrame: -1, group: null, selected: [], jointTab: 'release', releaseMode: false, jogMode: false, pairMode: 'off', activeJogId: null, activeJogPairId: null, diagramAction: null, viewFilter: 'all', autoApply: true,
     nextFrameLabel: '', draft: {},
-    measured: {}, measuredAt: null, torque: {},
+    measured: {}, measuredAt: null, torque: {}, heldByButton: {},
     activity: null, running: null, failedIds: [], failures: [], notice: null,
     libraryOpen: false, actions: null, actionsEpoch: null, actionsError: '', actionsLoading: false
   };
@@ -380,7 +380,8 @@ const V2_ACTION_ERROR = /^V2_ACTION_/;
 export function createPoseDesigner(ctx) {
   const { state, command, runWrite, changed = () => {}, toast = () => {}, confirm = async () => false, promptName = async () => null,
     now = Date.now, schedule = setTimeout, unschedule = clearTimeout, listActions = null, saveAction = null,
-    beforeCommand = null, verifyPlayStarted = null, resetRobotPose = null, standAfterPose = null, onLiveNudge = null } = ctx;
+    beforeCommand = null, verifyPlayStarted = null, resetRobotPose = null, standAfterPose = null, onLiveNudge = null,
+    zeroPointSettleMs = 1200 } = ctx;
   if (!state.poseDesigner) state.poseDesigner = freshDesigner();
   const view = () => state.poseDesigner;
   const set = changes => { state.poseDesigner = { ...view(), ...changes }; };
@@ -475,10 +476,54 @@ export function createPoseDesigner(ctx) {
     set({ jointTab: next }); changed();
   }
   function setReleaseMode(on) {
-    set(on ? { jointTab: 'release', releaseMode: true, jogMode: false, activeJogId: null, diagramAction: null } : { releaseMode: false, diagramAction: null }); changed();
+    set(on ? { releaseMode: true, jogMode: false, activeJogId: null, activeJogPairId: null, diagramAction: null } : { releaseMode: false, diagramAction: null }); changed();
   }
   function setJogMode(on) {
-    set(on ? { jointTab: 'move', jogMode: true, releaseMode: false, activeJogId: null, diagramAction: null } : { jogMode: false, activeJogId: null }); changed();
+    set(on ? { jogMode: true, releaseMode: false, activeJogId: null, activeJogPairId: null, diagramAction: null } : { jogMode: false, activeJogId: null, activeJogPairId: null }); changed();
+  }
+  function setPairMode(mode) {
+    const next = mode === 'mirror' || mode === 'same' ? mode : 'off';
+    const d = view();
+    if (next !== 'off' && d.selected.length && d.config) {
+      const selected = new Set(d.selected);
+      for (const id of d.selected) {
+        const partnerId = pairPartnerOf(id);
+        if (partnerId && servoById(d.config, partnerId)) selected.add(partnerId);
+      }
+      set({ pairMode: next, selected: [...selected].sort((a, b) => a - b) });
+    } else {
+      set({ pairMode: next });
+    }
+    changed();
+  }
+  async function refreshPositions({ silent = false, domOnly = false } = {}) {
+    if (!usable()) return false;
+    try { need('GetBusServosPulse'); } catch (error) { if (!silent) notice('error', describeError(error, 'GetBusServosPulse')); return false; }
+    const epoch = state.epoch;
+    try {
+      if (typeof beforeCommand === 'function') await beforeCommand();
+      const result = await command('GetBusServosPulse', ['angularReadback']);
+      if (epoch !== state.epoch) return false;
+      const d = view(), read = pulsesFromReadback(result, d.config);
+      const ts = now();
+      if (Array.isArray(state.positions)) {
+        for (const [idStr, val] of Object.entries(read.measured)) {
+          if (Number.isFinite(val)) state.positions[Number(idStr) - 1] = val;
+        }
+        state.positionsAt = ts;
+      }
+      set({
+        measured: read.measured,
+        measuredAt: ts,
+        ...(silent ? {} : { notice: { tone: 'ok', text: `Read current positions for ${Object.keys(read.measured).length} servos.` } })
+      });
+      if (domOnly && typeof onLiveNudge === 'function') onLiveNudge();
+      else changed();
+      return true;
+    } catch (error) {
+      if (!silent && epoch === state.epoch) notice('error', describeError(error, 'GetBusServosPulse'));
+      return false;
+    }
   }
   function effectiveLimits(servo) {
     const hw = state.hardware?.servos?.[servo.id];
@@ -494,10 +539,55 @@ export function createPoseDesigner(ctx) {
     if (Number.isFinite(captured)) return captured;
     return Number.isFinite(live) ? live : null;
   }
+  function buildPairMoves(id, base, next) {
+    const d = view();
+    const moves = [{ id, pulse: next }];
+    if (d.pairMode !== 'mirror' && d.pairMode !== 'same') return moves;
+    const partnerId = pairPartnerOf(id);
+    if (!partnerId) return moves;
+    const partner = servoById(d.config, partnerId);
+    if (!partner) return moves;
+    const pCur = currentMeasured(partnerId);
+    if (!Number.isFinite(pCur) || !Number.isFinite(base)) return moves;
+    const { min: pMin, max: pMax } = effectiveLimits(partner);
+    const pBase = Math.round(pCur);
+    if (pBase < pMin || pBase > pMax) return moves;
+    const actualDelta = next - Math.round(base);
+    if (actualDelta === 0) return moves;
+    const pDelta = d.pairMode === 'mirror' ? -actualDelta : actualDelta;
+    const pNext = Math.max(pMin, Math.min(pMax, pBase + pDelta));
+    moves.push({ id: partnerId, pulse: pNext });
+    return moves;
+  }
+  function buildPulseArgs(durationMs, moves) {
+    const args = [durationMs, moves.length];
+    for (const m of moves) args.push(m.id, m.pulse);
+    return args;
+  }
+  function applyMovedPositions(moves, primaryId) {
+    const ts = now();
+    const nextMeasured = { ...view().measured };
+    const movedIds = [];
+    for (const m of moves) {
+      if (Array.isArray(state.positions)) state.positions[m.id - 1] = m.pulse;
+      nextMeasured[m.id] = m.pulse;
+      movedIds.push(m.id);
+    }
+    if (Array.isArray(state.positions)) state.positionsAt = ts;
+    setTorque(movedIds, 'held');
+    const pairEntry = moves.find(m => m.id !== primaryId);
+    set({
+      measured: nextMeasured,
+      measuredAt: ts,
+      activeJogId: primaryId,
+      activeJogPairId: pairEntry ? pairEntry.id : null
+    });
+  }
   async function nudgeServo(id, delta, { liveOnly = false } = {}) {
     if (!usable()) return false;
     const d = view();
     if (!d.jogMode) { notice('error', 'Turn Move joints ON first to move servos with − / +.'); return false; }
+    if (!d.selected.includes(id)) { notice('error', 'Tick Pick on this joint first to move it.'); return false; }
     if (d.running) { notice('error', 'Wait for playback to finish before moving servos.'); return false; }
     if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > JOG_STEP) return false;
     const servo = servoById(d.config, id);
@@ -505,7 +595,7 @@ export function createPoseDesigner(ctx) {
     const { min, max } = effectiveLimits(servo);
     const current = currentMeasured(id);
     if (!Number.isFinite(current)) {
-      notice('error', `No live reading for ${servo.name} (ID ${id}) yet. Wait for Measured to update first.`);
+      notice('error', `No current reading for ${servo.name} (ID ${id}) yet. Press Read positions first.`);
       return false;
     }
     const base = Math.round(current);
@@ -519,6 +609,11 @@ export function createPoseDesigner(ctx) {
       return false;
     }
     try { need('SetBusServoPulse'); } catch (error) { notice('error', describeError(error, 'SetBusServoPulse')); return false; }
+    const moves = buildPairMoves(id, base, next);
+    const pulseArgs = buildPulseArgs(110, moves);
+    const summary = moves.length > 1
+      ? `ID ${moves[0].id} → ${moves[0].pulse} & ID ${moves[1].id} → ${moves[1].pulse}`
+      : `${servo.name} (ID ${id}) → ${next}`;
     if (liveOnly) {
       if (state.busy || jogBusy) return false;
       jogBusy = true;
@@ -526,39 +621,32 @@ export function createPoseDesigner(ctx) {
       try {
         if (typeof beforeCommand === 'function') await beforeCommand();
         if (epoch !== state.epoch || !view().jogMode || view().running) return false;
-        await command('SetBusServoPulse', [110, 1, id, next]);
+        await command('SetBusServoPulse', pulseArgs);
         if (epoch !== state.epoch) return false;
-        const ts = now();
-        if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
-        setTorque([id], 'held');
-        set({ measured: { ...view().measured, [id]: next }, measuredAt: ts, activeJogId: id });
-        if (typeof onLiveNudge === 'function') onLiveNudge(id, next);
+        applyMovedPositions(moves, id);
+        if (typeof onLiveNudge === 'function') onLiveNudge(id, next, moves);
         return true;
       } catch (error) {
         if (epoch === state.epoch) notice('error', describeError(error, 'SetBusServoPulse'));
         return false;
       } finally { jogBusy = false; }
     }
-    const ok = await write(`Move ID ${id} to ${next}`, 'SetBusServoPulse', async guard => {
+    const ok = await write(`Move ${summary}`, 'SetBusServoPulse', async guard => {
       if (typeof beforeCommand === 'function') await beforeCommand();
-      await command('SetBusServoPulse', [110, 1, id, next]);
+      await command('SetBusServoPulse', pulseArgs);
       guard();
-      const ts = now();
-      if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
-      setTorque([id], 'held');
+      applyMovedPositions(moves, id);
       set({
-        measured: { ...view().measured, [id]: next },
-        measuredAt: ts,
-        activeJogId: id,
-        notice: { tone: 'ok', text: `${servo.name} (ID ${id}) moved to ${next} (${min}–${max}).` }
+        notice: { tone: 'ok', text: moves.length > 1 ? `Paired move: ${summary}.` : `${servo.name} (ID ${id}) moved to ${next} (${min}–${max}).` }
       });
-    }, { activity: 'preview', message: `${servo.name} (ID ${id}) → ${next}` });
+    }, { activity: 'preview', message: summary });
     return ok;
   }
   async function setServoPulse(id, target, { liveOnly = false } = {}) {
     if (!usable()) return false;
     const d = view();
     if (!d.jogMode) { notice('error', 'Turn Move joints ON first to move servos.'); return false; }
+    if (!d.selected.includes(id)) { notice('error', 'Tick Pick on this joint first to move it.'); return false; }
     if (d.running) { notice('error', 'Wait for playback to finish before moving servos.'); return false; }
     const servo = servoById(d.config, id);
     if (!servo) return false;
@@ -567,6 +655,12 @@ export function createPoseDesigner(ctx) {
     if (!Number.isFinite(val)) return false;
     const next = Math.max(min, Math.min(max, val));
     try { need('SetBusServoPulse'); } catch (error) { notice('error', describeError(error, 'SetBusServoPulse')); return false; }
+    const base = currentMeasured(id);
+    const moves = buildPairMoves(id, base, next);
+    const pulseArgs = buildPulseArgs(200, moves);
+    const summary = moves.length > 1
+      ? `ID ${moves[0].id} → ${moves[0].pulse} & ID ${moves[1].id} → ${moves[1].pulse}`
+      : `${servo.name} (ID ${id}) → ${next}`;
     if (liveOnly) {
       if (state.busy || jogBusy) return false;
       jogBusy = true;
@@ -574,33 +668,25 @@ export function createPoseDesigner(ctx) {
       try {
         if (typeof beforeCommand === 'function') await beforeCommand();
         if (epoch !== state.epoch || !view().jogMode || view().running) return false;
-        await command('SetBusServoPulse', [200, 1, id, next]);
+        await command('SetBusServoPulse', pulseArgs);
         if (epoch !== state.epoch) return false;
-        const ts = now();
-        if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
-        setTorque([id], 'held');
-        set({ measured: { ...view().measured, [id]: next }, measuredAt: ts, activeJogId: id });
-        if (typeof onLiveNudge === 'function') onLiveNudge(id, next);
+        applyMovedPositions(moves, id);
+        if (typeof onLiveNudge === 'function') onLiveNudge(id, next, moves);
         return true;
       } catch (error) {
         if (epoch === state.epoch) notice('error', describeError(error, 'SetBusServoPulse'));
         return false;
       } finally { jogBusy = false; }
     }
-    return write(`Move ID ${id} to ${next}`, 'SetBusServoPulse', async guard => {
+    return write(`Move ${summary}`, 'SetBusServoPulse', async guard => {
       if (typeof beforeCommand === 'function') await beforeCommand();
-      await command('SetBusServoPulse', [200, 1, id, next]);
+      await command('SetBusServoPulse', pulseArgs);
       guard();
-      const ts = now();
-      if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
-      setTorque([id], 'held');
+      applyMovedPositions(moves, id);
       set({
-        measured: { ...view().measured, [id]: next },
-        measuredAt: ts,
-        activeJogId: id,
-        notice: { tone: 'ok', text: `${servo.name} (ID ${id}) moved to ${next} (${min}–${max}).` }
+        notice: { tone: 'ok', text: moves.length > 1 ? `Paired move: ${summary}.` : `${servo.name} (ID ${id}) moved to ${next} (${min}–${max}).` }
       });
-    }, { activity: 'preview', message: `${servo.name} (ID ${id}) → ${next}` });
+    }, { activity: 'preview', message: summary });
   }
   function clearSelection() {
     set({ group: null, selected: [], diagramAction: null }); changed();
@@ -612,9 +698,31 @@ export function createPoseDesigner(ctx) {
   function setAutoApply(on) {
     set({ autoApply: !!on }); changed();
   }
+  function setGroupSelected(group, on) {
+    const d = view(); if (!d.config) return;
+    const baseIds = d.config.servos.filter(s => (group === 'other' ? !GROUP_IDS.includes(s.group) : s.group === group)).map(s => s.id);
+    if (!baseIds.length) return;
+    const selected = new Set(d.selected);
+    const ids = [...baseIds];
+    if (d.pairMode === 'mirror' || d.pairMode === 'same') {
+      for (const id of baseIds) {
+        const partnerId = pairPartnerOf(id);
+        if (partnerId && servoById(d.config, partnerId)) ids.push(partnerId);
+      }
+    }
+    ids.forEach(item => (on ? selected.add(item) : selected.delete(item)));
+    set({ group: 'custom', selected: [...selected].sort((a, b) => a - b), diagramAction: null });
+    changed();
+  }
   function toggleServo(id, on) {
     const d = view(); if (!servoById(d.config, id)) return;
-    const selected = new Set(d.selected); on ? selected.add(id) : selected.delete(id);
+    const selected = new Set(d.selected);
+    const ids = [id];
+    if (d.pairMode === 'mirror' || d.pairMode === 'same') {
+      const partnerId = pairPartnerOf(id);
+      if (partnerId && servoById(d.config, partnerId)) ids.push(partnerId);
+    }
+    ids.forEach(item => (on ? selected.add(item) : selected.delete(item)));
     set({ group: 'custom', selected: [...selected].sort((a, b) => a - b), diagramAction: null }); changed();
   }
   function setDraft(id, text) {
@@ -693,16 +801,52 @@ export function createPoseDesigner(ctx) {
       pulses[servo.id] = Math.max(servo.min, Math.min(servo.max, base));
     }
     const label = cleanFrameLabel(d.nextFrameLabel) || 'Zero point';
-    const { project, index } = insertFrame(d.project, makeFrame(pulses, defaultDuration(), label), d.selectedFrame + 1);
+    const frame = { ...makeFrame(pulses, defaultDuration(), label), zeroPoint: true };
+    const { project, index } = insertFrame(d.project, frame, d.selectedFrame + 1);
     mutate(project, {
       selectedFrame: index,
       nextFrameLabel: '',
       draft: { ...pulses },
       failedIds: [],
       failures: [],
-      notice: { tone: 'ok', text: `Added ${label} (stand_slow) as frame ${index + 1}. Robot torque unchanged.` }
+      notice: { tone: 'ok', text: `Added ${label} (stand_slow) as frame ${index + 1}. Press ▶ to run it.` }
     });
     changed();
+  }
+  async function standLegsOnly(durationMs = 2000) {
+    if (!usable()) return false;
+    try { need('StandLegsOnly'); } catch (error) { notice('error', describeError(error, 'StandLegsOnly')); return false; }
+    const ms = Math.max(100, Math.min(30000, Math.round(Number(durationMs) || 2000)));
+    const d = view();
+    const legIds = (d.config?.servos || [])
+      .filter(s => s.group === 'left_leg' || s.group === 'right_leg')
+      .map(s => s.id);
+    return write('Stand object', 'StandLegsOnly', async guard => {
+      if (typeof beforeCommand === 'function') await beforeCommand();
+      await command('StandLegsOnly', [ms]);
+      guard();
+      if (legIds.length) setTorque(legIds, 'held');
+      if (zeroPointSettleMs > 0) {
+        await new Promise(resolve => schedule(resolve, Math.min(ms + 200, 2500)));
+        guard();
+      }
+      if (has('GetBusServosPulse')) {
+        try {
+          const result = await command('GetBusServosPulse', ['angularReadback']);
+          guard();
+          const current = view(), read = pulsesFromReadback(result, current.config);
+          const ts = now();
+          if (Array.isArray(state.positions)) {
+            for (const [idStr, val] of Object.entries(read.measured)) {
+              if (Number.isFinite(val)) state.positions[Number(idStr) - 1] = val;
+            }
+            state.positionsAt = ts;
+          }
+          set({ measured: read.measured, measuredAt: ts });
+        } catch { /* ignore readback failure after successful stand */ }
+      }
+      set({ notice: { tone: 'ok', text: `Stand object complete (StandLegsOnly ${ms} ms) — legs stood up, arms unchanged.` } });
+    }, { activity: 'moving', message: `Stand object complete (${ms} ms).` });
   }
   function applyToFrame() {
     if (!usable()) return;
@@ -761,7 +905,9 @@ export function createPoseDesigner(ctx) {
       try { await command('UnloadBusServoIDs', ids); }
       catch (error) { if (error.details?.outcomeUnknown) setTorque(ids, 'unknown'); throw error; }
       guard(); setTorque(ids, 'released');
-      set({ diagramAction: 'released', notice: { tone: 'ok', text: 'Released. Move the joints by hand, then press Capture current pose.' } });
+      const heldByButton = { ...view().heldByButton };
+      ids.forEach(id => { delete heldByButton[id]; });
+      set({ heldByButton, diagramAction: 'released', notice: { tone: 'ok', text: 'Released. Move the joints by hand, then press Capture current pose.' } });
     }, { activity: 'releasing', message: 'Release requested for the selected joints.' });
   }
   async function hold() {
@@ -773,7 +919,9 @@ export function createPoseDesigner(ctx) {
       try { await command('HoldBusServoIDs', ids); }
       catch (error) { if (error.details?.outcomeUnknown) setTorque(ids, 'unknown'); throw error; }
       guard(); setTorque(ids, 'held');
-      set({ diagramAction: 'held', notice: { tone: 'ok', text: 'Hold requested. The robot does not report torque back, so check the joints by hand.' } });
+      const heldByButton = { ...view().heldByButton };
+      ids.forEach(id => { heldByButton[id] = true; });
+      set({ heldByButton, diagramAction: 'held', notice: { tone: 'ok', text: 'Hold requested. The robot does not report torque back, so check the joints by hand.' } });
     }, { activity: 'holding', message: 'Hold requested for the selected joints.' });
   }
   // One position read for every configured servo. All or nothing: a missing or invalid
@@ -802,10 +950,22 @@ export function createPoseDesigner(ctx) {
     if (!usable()) return;
     const d = view(), frame = d.project.frames[d.selectedFrame];
     if (!frame) { notice('error', 'Select a frame to preview.'); return; }
+    const index = d.selectedFrame;
+    if (frame.zeroPoint || frame.label === 'Zero point') {
+      try { need('RunActionFrom'); } catch (error) { notice('error', describeError(error, 'RunActionFrom')); return; }
+      const ids = configIds(d.config);
+      await write(`Preview frame ${index + 1} (stand_slow)`, 'RunActionFrom', async guard => {
+        if (typeof beforeCommand === 'function') await beforeCommand();
+        await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
+        guard(); markRunning('preview', frame.duration_ms);
+        if (ids.length) setTorque(ids, 'held');
+        set({ notice: { tone: 'ok', text: `Preview of frame ${index + 1} (stand_slow) requested.` } });
+      }, { activity: 'preview', message: 'Stand slow (Zero point) requested.' });
+      return;
+    }
     const problem = frameProblems(frame, d.config);
     if (problem.errors.length) { notice('error', `Not previewed. ${problem.errors.join(' ')}`, { failedIds: problem.failedIds, failures: problem.failures }); return; }
     try { need('PreviewPose'); } catch (error) { notice('error', describeError(error, 'PreviewPose')); return; }
-    const index = d.selectedFrame;
     await write(`Preview frame ${index + 1}`, 'PreviewPose', async guard => {
       if (typeof beforeCommand === 'function') await beforeCommand();
       await command('PreviewPose', [canonicalFrame(frame)]);
@@ -909,7 +1069,7 @@ export function createPoseDesigner(ctx) {
     clearPoseStandTimer();
     if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
     set({ project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: view().rev + 1, selectedFrame: -1, draft: {},
-      group: null, selected: [], releaseMode: false, jogMode: false, activeJogId: null, diagramAction: null, running: null, failedIds: [], failures: [],
+      group: null, selected: [], releaseMode: false, jogMode: false, activeJogId: null, activeJogPairId: null, heldByButton: {}, diagramAction: null, running: null, failedIds: [], failures: [],
       notice: { tone: 'info', text: 'New action. Capture a pose to add the first frame.' } });
     changed();
     if (!stand || !ready(state) || state.demo) return;
@@ -1072,6 +1232,6 @@ export function createPoseDesigner(ctx) {
       selectedFrame: d.project.frames.length ? Math.max(0, d.selectedFrame) : -1, draft: d.draft };
   }
 
-  return { loadConfig, selectGroup, toggleGroup, setJointTab, setReleaseMode, setJogMode, nudgeServo, setServoPulse, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, setNextFrameLabel, setFrameLabel, selectFrame, addFrame, addZeroPointFrame, applyToFrame, frameOp, clearFrames, moveFrameTo,
+  return { loadConfig, selectGroup, toggleGroup, setGroupSelected, setJointTab, setReleaseMode, setJogMode, setPairMode, refreshPositions, nudgeServo, setServoPulse, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, setNextFrameLabel, setFrameLabel, selectFrame, addFrame, addZeroPointFrame, standLegsOnly, applyToFrame, frameOp, clearFrames, moveFrameTo,
     release, hold, capture, preview, previewFrame, play, stop, refreshList, toggleLibrary, newProject, open, save, rename, remove, reset };
 }

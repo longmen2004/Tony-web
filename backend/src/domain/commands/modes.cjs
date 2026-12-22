@@ -55,5 +55,12 @@ module.exports = {
     resultFormat: "vendor-array",
     timeoutMs: 15000,
     notes: "Starts physical joystick/gamepad mode on the robot directly via RPC."
+  },
+  StopJoystickMode: {
+    category: "modes",
+    parameters: [],
+    resultFormat: "vendor-array",
+    timeoutMs: 15000,
+    notes: "Stops physical joystick/gamepad mode on the robot directly via RPC."
   }
 };

@@ -35,7 +35,7 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
 test('start runs one mode only after stopping the previous task', async () => {
   const { service, calls } = setup();
   assert.deepEqual(await service.handle('r', { action: 'start', mode: 5, method: 'pc' }), { started: true, mode: 5, method: null });
-  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
+  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopJoystickMode', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
 });
 
 test('gamepad start stops previous tasks and calls StartJoystickMode via RPC without SSH', async () => {
@@ -45,6 +45,14 @@ test('gamepad start stops previous tasks and calls StartJoystickMode via RPC wit
   assert.equal(calls.at(-1), 'StartJoystickMode');
   assert.ok(!calls.includes('ssh:status') && !calls.includes('ssh:startGamepad'), 'no SSH needed to start Gamepad');
   assert.ok(!calls.includes('LoadFunc') && !calls.includes('StartFunc'), 'runs StartJoystickMode directly');
+});
+
+test('stop calls StopJoystickMode and ignores ROBOT_METHOD_MISSING on older robots', async () => {
+  const { service, calls } = setup();
+  assert.deepEqual(await service.handle('r', { action: 'stop' }), { stopped: true });
+  assert.ok(calls.includes('StopJoystickMode'));
+  const legacy = setup({ send: async method => { if (method === 'StopJoystickMode') throw new AppError('ROBOT_METHOD_MISSING', 'missing', 501); } });
+  assert.deepEqual(await legacy.service.handle('r', { action: 'stop' }), { stopped: true });
 });
 
 test('invalid control requests never reach the robot', async () => {
@@ -221,7 +229,7 @@ test('Mode 7 AprilTag: start is LoadFunc(7) + StartFunc only, and Stop Task (res
   const params = [];
   const { service, calls } = setup({ send: async (method, args) => { params.push([method, args]); } });
   assert.deepEqual(await service.handle('r', { action: 'start', mode: 7, method: 'pc' }), { started: true, mode: 7, method: null });
-  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
+  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopJoystickMode', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
   assert.deepEqual(params.find(([m]) => m === 'LoadFunc')[1], [7]);
   // No AprilTag-specific, LAB, target or recovery-approval RPC exists in the gateway contract.
   for (const forbidden of ['SetPoint', 'SetThreshold', 'SetLABValue', 'ApproveRecovery', 'DeclineRecovery', 'SetAutoStandUp', 'RunActionFrom:bow', 'RunActionFrom:stepping', 'RunActionFrom:twist'])
@@ -238,7 +246,7 @@ test('Mode 8 Transport: start is LoadFunc(8) + StartFunc only, and Stop Task (re
   const params = [];
   const { service, calls } = setup({ send: async (method, args) => { params.push([method, args]); } });
   assert.deepEqual(await service.handle('r', { action: 'start', mode: 8, method: 'pc' }), { started: true, mode: 8, method: null });
-  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
+  assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopJoystickMode', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
   assert.deepEqual(params.find(([m]) => m === 'LoadFunc')[1], [8]);
   // No colour, tag, LAB, target or recovery RPC exists for Mode 8 in the gateway contract.
   for (const forbidden of ['SetPoint', 'SetThreshold', 'GetRGBValue', 'SetLABValue', 'SaveLABValue', 'ApproveRecovery', 'DeclineRecovery', 'GetRecoveryStatus', 'SetAutoStandUp'])

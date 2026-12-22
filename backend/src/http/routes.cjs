@@ -53,6 +53,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     "/settings": ["index.html", "text/html; charset=utf-8"],
     "/settings/imu-calibration": ["index.html", "text/html; charset=utf-8"],
     "/settings/joint-calibration": ["index.html", "text/html; charset=utf-8"],
+    "/settings/stand-pitch-calibration": ["index.html", "text/html; charset=utf-8"],
     "/settings/servo-setup": ["index.html", "text/html; charset=utf-8"],
     "/settings/board-connection": ["index.html", "text/html; charset=utf-8"],
     "/settings/camera": ["index.html", "text/html; charset=utf-8"],
@@ -95,7 +96,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'components/control-camera.mjs', 'controls/held-movement.mjs',
     'controls/modes.mjs', 'controls/head-control.mjs', 'controls/mode-controller.mjs',
     'components/mode-settings.mjs', 'controls/movement-timing.mjs',
-    'components/imu-calibration.mjs', 'components/joint-calibration.mjs', 'components/imu-validation.mjs',
+    'components/imu-calibration.mjs', 'components/joint-calibration.mjs', 'components/stand-pitch-calibration.mjs', 'components/imu-validation.mjs',
     'controls/recovery-monitor.mjs', 'components/recovery-status.mjs', 'components/recovery-panel.mjs', 'components/feedback-panel.mjs',
     // Status page, servo setup, board connection and per-action durations.
     'pages/status.mjs', 'components/servo-diagram.mjs', 'components/servo-setup.mjs', 'components/board-communication.mjs',

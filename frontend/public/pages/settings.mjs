@@ -12,6 +12,7 @@ import { icon, esc, hasCommand, settingsTabs } from '../ui-core.mjs';
 import { panelHead } from '../shared/view-helpers.mjs';
 import { imuCalibration } from '../components/imu-calibration.mjs';
 import { jointCalibration } from '../components/joint-calibration.mjs';
+import { standPitchCalibration } from '../components/stand-pitch-calibration.mjs';
 import { boardPanel } from '../components/board-communication.mjs';
 import { cameraPanel } from '../components/camera-settings.mjs';
 import { boardSelectPanel } from '../components/board-select.mjs';
@@ -36,6 +37,7 @@ export function settings(state) {
   const setupSupported = state.demo || (hasCommand(catalog, 'GetSingleBusServoStatus', state.hardware) && hasCommand(catalog, 'SetBusServoID', state.hardware) && hasCommand(catalog, 'GetBoardCommunication', state.hardware));
   const body = current === 'imu' ? imuCalibration(state)
     : current === 'joint-calibration' ? jointCalibration(state)
+    : current === 'stand-pitch' ? standPitchCalibration(state)
     : current === 'servo-setup' ? `<div class="settings-single">${servoSetupPanel({ ...state, servoSetup: state.servoSetup || freshSetup() }, { supported: setupSupported })}</div>`
     : current === 'board' ? `<div class="settings-single">${boardSelectPanel(state)}${boardPanel(state)}${servoCountPanel(state, { supported: countSupported })}</div>`
     : current === 'camera' ? `<div class="settings-single">${cameraPanel(state)}</div>`
@@ -54,7 +56,7 @@ function generalSettings(state) {
         </div>
         <button class="button" data-op="connect">Change robot ${icon('arrow')}</button>
         </div>
-        <p class="inline-note">More tools: <a href="/settings/board-connection" data-nav="settings" data-settings-tab="board">Board connection ↗</a> · <a href="/settings/camera" data-nav="settings" data-settings-tab="camera">Camera ↗</a> · <a href="/settings/imu-calibration" data-nav="settings" data-settings-tab="imu">IMU Calibration ↗</a> · <a href="/settings/joint-calibration" data-nav="settings" data-settings-tab="joint-calibration">Joint Calibration ↗</a> · <a href="/settings/servo-setup" data-nav="settings" data-settings-tab="servo-setup">Servo Setup ↗</a></p>
+        <p class="inline-note">More tools: <a href="/settings/board-connection" data-nav="settings" data-settings-tab="board">Board connection ↗</a> · <a href="/settings/camera" data-nav="settings" data-settings-tab="camera">Camera ↗</a> · <a href="/settings/imu-calibration" data-nav="settings" data-settings-tab="imu">IMU Calibration ↗</a> · <a href="/settings/joint-calibration" data-nav="settings" data-settings-tab="joint-calibration">Joint Calibration ↗</a> · <a href="/settings/stand-pitch-calibration" data-nav="settings" data-settings-tab="stand-pitch">Stand Pitch Calibration ↗</a> · <a href="/settings/servo-setup" data-nav="settings" data-settings-tab="servo-setup">Servo Setup ↗</a></p>
         </section>
         </div>`;
 }

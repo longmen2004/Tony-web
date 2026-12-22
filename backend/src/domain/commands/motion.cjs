@@ -26,6 +26,15 @@ module.exports = {
     resultFormat: "vendor-array"
   },
 
+  StandLegsOnly: {
+    category: "motion",
+    parameters: ["durationMs"],
+    resultFormat: "vendor-array",
+    defaults: { durationMs: 2000 },
+    timeoutMs: 15000,
+    notes: "Moves only the leg servos to standing pose over durationMs (ms) without changing arm poses."
+  },
+
   SingAndDance: {
     category: "motion",
     parameters: ["number"],

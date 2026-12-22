@@ -80,6 +80,7 @@ export const settingsTabs = [
   { id: 'camera', path: '/settings/camera', title: 'Camera', label: 'Camera' },
   { id: 'imu', path: '/settings/imu-calibration', title: 'IMU Calibration', label: 'IMU Calibration' },
   { id: 'joint-calibration', path: '/settings/joint-calibration', title: 'Joint Calibration', label: 'Joint Calibration' },
+  { id: 'stand-pitch', path: '/settings/stand-pitch-calibration', title: 'Stand Pitch Calibration', label: 'Stand Pitch Calibration' },
   { id: 'servo-setup', path: '/settings/servo-setup', title: 'Servo Setup', label: 'Servo Setup' }
 ];
 // Status (Diagnostics) has two focused tabs: Positions (detailed read-only table) and Joint Test.

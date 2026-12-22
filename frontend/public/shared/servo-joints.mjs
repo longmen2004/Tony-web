@@ -30,3 +30,19 @@ export function statusJointGroup(id) {
   const side = match[1].toLowerCase();
   return `${side}_${/shoulder|arm|elbow|hand|wrist/i.test(match[2]) ? 'arm' : 'leg'}`;
 }
+
+// Left ↔ Right physical twin servo IDs on TonyPi (16-servo humanoid).
+export const SERVO_PAIR_MAP = Object.freeze({
+  1: 9, 9: 1,     // Ankle roll
+  2: 10, 10: 2,   // Ankle pitch
+  3: 11, 11: 3,   // Knee
+  4: 12, 12: 4,   // Hip pitch
+  5: 13, 13: 5,   // Hip roll
+  6: 14, 14: 6,   // Elbow
+  7: 15, 15: 7,   // Shoulder outer
+  8: 16, 16: 8    // Shoulder inner
+});
+
+export function pairPartnerOf(id) {
+  return SERVO_PAIR_MAP[Number(id)] ?? null;
+}

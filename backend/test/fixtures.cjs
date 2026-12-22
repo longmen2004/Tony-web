@@ -7,7 +7,7 @@ const hardware = {
 // One contract example per method, taken from the inspected robot API.
 const validParams = {
   RunAction: ["stand_slow", 1], RunActionFrom: ["ActionGroups", "stand_slow", 1],
-  StopActionGroup: ["stopActionGroup"], StandUp: [], SingAndDance: [0],
+  StopActionGroup: ["stopActionGroup"], StandUp: [], StandLegsOnly: [2000], SingAndDance: [0],
   SetAutoStandUp: [false], GetAutoStandUpStatus: [],
   GetRecoveryStatus: [], ApproveRecovery: ["0123456789abcdef0123456789abcdef"], DeclineRecovery: ["0123456789abcdef0123456789abcdef"],
   StartPCMovement: ["forward", "normal", "test-token-1"], RenewPCMovement: ["test-token-1"],
@@ -26,7 +26,7 @@ const validParams = {
   SetBusServoDeviation: [1, 0], GetBusServosDeviation: ["readDeviation"],
   SaveBusServosDeviation: ["downloadDeviation"],
   LoadFunc: [5], UnloadFunc: [], StartFunc: [], StopFunc: [], FinishFunc: [],
-  Heartbeat: [], GetRunningFunc: [], GetModeSession: [], StartJoystickMode: [],
+  Heartbeat: [], GetRunningFunc: [], GetModeSession: [], StartJoystickMode: [], StopJoystickMode: [],
   GetCameraStreamUrl: [], GetCameraConfig: [], SetCameraConfig: [{ backend: "usb", usb_device: "auto" }],
   GetCameraStatus: [], StartCameraPreview: [], StopCameraPreview: [],
   GetIMUCalibrationSettings: [], GetIMUCalibration: [], GetIMUData: [], StartIMUCalibration: ["gyro", 200],
@@ -55,7 +55,9 @@ const validParams = {
   StopUserAction: [], StopUserActionAndStand: [],
   // Joint Calibration wizard (Settings -> Joint Calibration).
   StartJointCalibration: [], PreviewJointPulse: ["left_ankle_roll", 500], SaveJointReference: ["left_ankle_roll", 500],
-  TestJointDirection: ["left_ankle_roll", 10], SaveJointDirection: ["left_ankle_roll", 1], FinishJointCalibration: [true, 3000]
+  TestJointDirection: ["left_ankle_roll", 10], SaveJointDirection: ["left_ankle_roll", 1], FinishJointCalibration: [true, 3000],
+  StartStandPitchCalibration: [], MeasureStandPitch: [], PreviewStandPitchCorrection: [3000],
+  SaveStandPitchCalibration: [], CancelStandPitchCalibration: []
 };
 
 module.exports = { robot, hardware, validParams };

@@ -177,7 +177,7 @@ function harness({ reply = () => [], confirmAnswer = true, name = 'my_first_acti
   const designer = createPoseDesigner({ state, command, runWrite: fakeRunWrite(state, log),
     confirm: async question => { confirms.push(question); return typeof confirmAnswer === 'function' ? confirmAnswer(question) : confirmAnswer; },
     promptName: async question => { prompts.push(question); return name; },
-    schedule: () => 1, unschedule: () => {}, ...designerOptions });
+    schedule: () => 1, unschedule: () => {}, zeroPointSettleMs: 0, ...designerOptions });
   return { state, designer, calls, log, confirms, prompts, d: () => state.poseDesigner, methods: () => calls.map(([m]) => m) };
 }
 const robotReply = overrides => (method, params, n) => {
@@ -519,36 +519,30 @@ test('Actions & dance has a Library tab and an addressable Pose Designer tab', (
   assert.doesNotMatch(designer, /Run a move with one click/);
 });
 
-test('ready page: toolbar, joint selector, joint table and timeline; names are escaped', async () => {
+test('ready page: unified Release + Move joints view, pulse inputs, pair controls and timeline; names are escaped', async () => {
   const h = await readyHarness({ overrides: { GetActionDesignerConfig: () => ({ ...structuredClone(CONFIG), servos: CONFIG.servos.map(s => s.id === 1 ? { ...s, name: '<b>x</b>' } : s) }) } });
   await h.designer.capture({ asNewFrame: true });
   const html = poseDesignerPanel(h.state);
   for (const op of ['pose-new', 'pose-load', 'pose-save', 'pose-stop',
     'pose-release', 'pose-hold', 'pose-capture-frame', 'pose-frame-duplicate', 'pose-frame-delete',
-    'pose-frame-preview', 'pose-play-all', 'pose-joint-tab']) assert.match(html, new RegExp(`data-op="${op}"`), op);
-  for (const removed of ['pose-save-as', 'pose-play', 'pose-stop-stand', 'pose-capture', 'pose-add-frame', 'pose-apply-frame', 'pose-frame-up', 'pose-frame-down', 'pose-preview', 'pose-restore']) {
+    'pose-frame-preview', 'pose-play-all', 'pose-nudge', 'pose-pair-mode']) assert.match(html, new RegExp(`data-op="${op}"`), op);
+  assert.doesNotMatch(html, /data-op="pose-read-positions"/, 'Read positions button removed');
+  for (const removed of ['pose-save-as', 'pose-play', 'pose-stop-stand', 'pose-capture', 'pose-add-frame', 'pose-apply-frame', 'pose-frame-up', 'pose-frame-down', 'pose-preview', 'pose-restore', 'pose-joint-tab']) {
     assert.doesNotMatch(html, new RegExp(`data-op="${removed}"`), `${removed} removed`);
   }
   assert.doesNotMatch(html, /data-pose-autosync/, 'auto-apply checkbox removed');
   assert.doesNotMatch(html, /Target pulse|data-pose-pulse|data-pose-slider/, 'Target pulse inputs removed');
   assert.match(html, /data-pose-release-mode/, 'Release ON/OFF switch rendered');
-  assert.doesNotMatch(html, /data-op="pose-nudge"/, 'Release mode tab is read-only (no −/+ buttons)');
+  assert.match(html, /data-pose-jog-mode/, 'Move joints ON/OFF switch rendered on the same page');
+  assert.match(html, /data-joint-move-table="pose-designer"/, 'shared Move joints component rendered alongside Release mode');
   assert.match(html, /data-pose-select-all/, 'All checkbox rendered below robot');
-  assert.ok(html.indexOf('class="pose-view-filter"') < html.indexOf('<table class="pose-table">'), 'SHOW bar sits directly above the joints table');
+  assert.ok(html.indexOf('class="pose-view-filter"') < html.indexOf('<table class="pose-table jm-table">'), 'SHOW bar sits directly above the unified joints table');
   assert.match(html, /href="\/imag\/robot_front\.jpg"/, 'robot diagram rendered');
   for (const group of ['all', 'left_leg', 'right_leg', 'left_arm', 'right_arm']) assert.match(html, new RegExp(`data-view-filter="${group}"`), group);
-  assert.match(html, /data-pose-measured="6" data-min="150" data-max="850">575</);
-  assert.match(html, /data-pose-bar="6"/, 'limit gauge bar rendered');
+  assert.match(html, /value="575"[^>]*data-joint-move-input="6"[^>]*data-pose-measured="6" data-min="150" data-max="850"/, 'editable pulse input shows current reading');
+  assert.match(html, /data-pose-step-dec="6"[^>]*disabled/, 'jog off by default: minus disabled');
+  assert.match(html, /data-pose-step-inc="6"[^>]*disabled/, 'jog off by default: plus disabled');
   assert.doesNotMatch(html, /<th>Frame<\/th><\/tr><\/thead><tbody/, 'Frame column removed from Joints table');
-  // Switching to Move joints tab shows the shared jointMoveTable with sliders and −/+ buttons (disabled until toggled ON).
-  h.designer.setJointTab('move');
-  const moveHtml = poseDesignerPanel(h.state);
-  assert.match(moveHtml, /data-joint-move-table="pose-designer"/, 'shared Move joints component rendered');
-  assert.match(moveHtml, /data-pose-jog-mode/, 'Move joints ON/OFF switch rendered on Move joints tab');
-  assert.match(moveHtml, /data-op="pose-nudge"/, '−/+ nudge buttons rendered on Move joints tab');
-  assert.match(moveHtml, /data-pose-step-dec="6"[^>]*disabled/, 'jog off by default: minus disabled');
-  assert.match(moveHtml, /data-pose-step-inc="6"[^>]*disabled/, 'jog off by default: plus disabled');
-  h.designer.setJointTab('release');
   assert.match(html, /data-pose-duration="0" min="100" max="30000"/);
   assert.match(html, /&lt;b&gt;x&lt;\/b&gt;/); assert.doesNotMatch(html, /<b>x<\/b>/);
   assert.match(text(html), /Unsaved changes/);
@@ -574,7 +568,7 @@ test('Release switch ON unlocks whole-limb clicking (outline selected) and turns
   const selectedHtml = poseDesignerPanel(h.state);
   assert.match(selectedHtml, /class="pose-limb-zone selected interactive" data-op="pose-limb" data-group="right_arm"/);
   assert.doesNotMatch(selectedHtml, /class="pose-limb-zone selected released/);
-  assert.doesNotMatch(selectedHtml, /data-op="pose-joint-dot"/, 'clicking anywhere on a limb selects the whole limb');
+  assert.match(selectedHtml, /data-op="pose-joint-dot"/, 'individual servo ID circles are clickable in Release mode');
   assert.doesNotMatch(selectedHtml, /data-pose-select-all[^>]*disabled/);
   assert.doesNotMatch(selectedHtml, /style="/, 'no inline styles (CSP)');
 
@@ -905,14 +899,18 @@ test('Move joints (±10) switch unlocks live − / + click/hold and blocks out-o
   assert.equal(await h.designer.nudgeServo(6, 10), false);
   assert.ok(!h.methods().includes('SetBusServoPulse'));
 
-  // Turn Move joints ON -> moves ID 6 by ±10 (575 -> 585 -> 575), highlighting ID 6 dot green.
+  // Turn Move joints ON: unpicked joint stays locked until Pick is ticked, and diagram dots never get green jog-active highlight.
   h.designer.setJogMode(true);
   assert.equal(h.d().jogMode, true);
   assert.equal(h.d().releaseMode, false);
   assert.match(poseDesignerPanel(h.state), /<strong>Move joints<\/strong>/);
+  assert.equal(await h.designer.nudgeServo(6, 10), false, 'must tick Pick on ID 6 first');
+  assert.match(poseDesignerPanel(h.state), /data-pose-step-inc="6"[^>]*disabled/, 'unpicked row controls stay disabled');
+  h.designer.toggleServo(6, true);
   assert.equal(await h.designer.nudgeServo(6, 10), true);
   assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 585]]);
   assert.equal(h.d().activeJogId, 6);
+  assert.doesNotMatch(poseDesignerPanel(h.state), /jog-active/, 'diagram joint dots do not light up green in Move joints');
   assert.match(poseDesignerPanel(h.state), /value="585" data-joint-move-slider="6"/);
   assert.equal(h.state.positions[5], 585);
   assert.equal(await h.designer.nudgeServo(6, -10, { liveOnly: true }), true);
@@ -949,7 +947,7 @@ test('Move joints (±10) switch unlocks live − / + click/hold and blocks out-o
   assert.equal(h.calls.length, callsBeforeBounds, 'nothing sent when out of range');
 });
 
-test('Set zero point inserts a stand_slow initial-pose frame without moving or locking the robot', async () => {
+test('Set zero point adds a Zero point frame without moving the robot, and runs RunActionFrom(ActionGroups, stand_slow, 1) only when played', async () => {
   const h = await readyHarness({ overrides: withConfig(VERIFIED) });
   h.designer.selectGroup('left_arm');
   await h.designer.release();
@@ -959,14 +957,114 @@ test('Set zero point inserts a stand_slow initial-pose frame without moving or l
   assert.match(poseDesignerPanel(h.state), /data-op="pose-frame-zero"[^>]*>Set zero point<\/button>/);
   h.designer.addZeroPointFrame();
 
-  assert.equal(h.calls.length, callsBefore, 'sends zero robot commands (does not move or lock robot)');
-  assert.equal(h.d().torque[6], 'released', 'released arm stays released for hand posing');
+  assert.equal(h.calls.length, callsBefore, 'clicking Set zero point sends zero robot commands');
+  assert.equal(h.d().torque[6], 'released', 'released arm stays released until played');
   assert.equal(h.d().project.frames.length, 2, 'appends new frame without clearing existing frames');
   assert.equal(h.d().selectedFrame, 1);
   assert.equal(h.d().project.frames[1].label, 'Zero point');
-  assert.deepEqual(h.d().project.frames[1].servos, fullPulses());
+  assert.equal(h.d().project.frames[1].zeroPoint, true);
+
+  // Pressing ▶ (previewFrame) on the Zero point frame runs RunActionFrom('ActionGroups', 'stand_slow', 1).
+  await h.designer.previewFrame(1);
+  assert.deepEqual(h.calls.slice(callsBefore), [['RunActionFrom', ['ActionGroups', 'stand_slow', 1]]]);
+  assert.equal(h.d().torque[6], 'held', 'stand_slow energizes servos when played');
 
   // Capturing after Zero point counts separately: Frame 1 -> Zero point -> Frame 2 (not Frame 3).
   await h.designer.capture({ asNewFrame: true });
   assert.deepEqual(h.d().project.frames.map(f => f.label), ['Frame 1', 'Zero point', 'Frame 2']);
+});
+
+test('Release mode allows clicking individual servo IDs on the robot diagram, and Pair move synchronizes L↔R twins', async () => {
+  const h = await readyHarness({ overrides: withConfig(VERIFIED) });
+  h.state.positions = [...POSE];
+  h.state.positionsAt = Date.now();
+
+  // Release mode ON exposes individual servo dot click targets (data-op="pose-joint-dot").
+  h.designer.setReleaseMode(true);
+  const relHtml = poseDesignerPanel(h.state);
+  assert.match(relHtml, /data-pose-dot-id="3" data-op="pose-joint-dot" data-id="3"/);
+  h.designer.toggleServo(3, true);
+  h.designer.toggleServo(11, true);
+  assert.deepEqual(h.d().selected, [3, 11]);
+  assert.match(poseDesignerPanel(h.state), /ID 03[\s\S]*ID 11/);
+
+  // Turn Move joints ON + Mirror pair mode: selecting ID 06 automatically selects its twin ID 14 (and untoggling removes both).
+  h.designer.clearSelection();
+  h.designer.setJogMode(true);
+  h.designer.setPairMode('mirror');
+  h.designer.toggleServo(6, true);
+  assert.deepEqual(h.d().selected, [6, 14], 'toggling ID 06 in Pair mode also ticks partner ID 14');
+  h.designer.toggleServo(6, false);
+  assert.deepEqual(h.d().selected, [], 'untoggling ID 06 in Pair mode also unticks partner ID 14');
+  // Switching from Single to Mirror while ID 03 is already selected adds its twin ID 11 automatically.
+  h.designer.setPairMode('off');
+  h.designer.toggleServo(3, true);
+  assert.deepEqual(h.d().selected, [3]);
+  h.designer.setPairMode('mirror');
+  assert.deepEqual(h.d().selected, [3, 11]);
+
+  assert.match(poseDesignerPanel(h.state), /↔ ID 11 ±/);
+  assert.equal(await h.designer.nudgeServo(3, 10, { liveOnly: true }), true);
+  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 2, 3, 510, 11, 490]]);
+  assert.equal(h.state.positions[2], 510);
+  assert.equal(h.state.positions[10], 490);
+  assert.equal(h.d().activeJogId, 3);
+  assert.equal(h.d().activeJogPairId, 11);
+
+  // Typing an exact pulse in Same (+/+) pair mode moves both twin servos by the same delta.
+  h.designer.setPairMode('same');
+  assert.equal(await h.designer.setServoPulse(3, 560, { liveOnly: true }), true);
+  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [200, 2, 3, 560, 11, 540]]);
+  assert.equal(h.state.positions[2], 560);
+  assert.equal(h.state.positions[10], 540);
+
+  // On-demand snapshot refresh reads GetBusServosPulse once and updates displayed values.
+  const beforeRefresh = h.calls.length;
+  assert.equal(await h.designer.refreshPositions(), true);
+  assert.deepEqual(h.calls.slice(beforeRefresh), [['GetBusServosPulse', ['angularReadback']]]);
+  assert.equal(h.state.positions[2], 500);
+});
+
+test('Stand object button sits next to Set zero point and calls StandLegsOnly(2000) without changing arm torque', async () => {
+  const h = await readyHarness({ overrides: withConfig(VERIFIED) });
+  h.designer.selectGroup('left_arm');
+  await h.designer.release();
+  assert.equal(h.d().torque[6], 'released');
+
+  const html = poseDesignerPanel(h.state);
+  assert.match(html, /data-op="pose-frame-zero"[^>]*>Set zero point<\/button>\s*<button[^>]*data-op="pose-stand-legs"[^>]*>Stand object<\/button>/);
+
+  const callsBefore = h.calls.length;
+  assert.equal(await h.designer.standLegsOnly(2000), true);
+  assert.deepEqual(h.calls.slice(callsBefore), [
+    ['StandLegsOnly', [2000]],
+    ['GetBusServosPulse', ['angularReadback']]
+  ]);
+  assert.equal(h.d().torque[1], 'held', 'leg servo marked held');
+  assert.equal(h.d().torque[11], 'held', 'right leg servo marked held');
+  assert.equal(h.d().torque[6], 'released', 'released arm stays released');
+
+  // Torque badge visibility: Released hides when Move joints is ON, and Holding appears ONLY after pressing Hold.
+  assert.match(poseDesignerPanel(h.state), /ID 06[\s\S]*?Released/, 'Released badge visible outside Move joints');
+  assert.doesNotMatch(poseDesignerPanel(h.state), />Holding</, 'Holding badge does not appear from StandLegsOnly or Move joints');
+  h.designer.setJogMode(true);
+  assert.doesNotMatch(poseDesignerPanel(h.state), />Released</, 'Released badge hidden when Move joints is ON');
+  h.designer.toggleServo(6, true);
+  await h.designer.nudgeServo(6, 10, { liveOnly: true });
+  assert.doesNotMatch(poseDesignerPanel(h.state), />Holding</, 'nudging in Move joints does not show Holding badge');
+  h.designer.selectGroup('left_arm');
+  await h.designer.hold();
+  assert.match(poseDesignerPanel(h.state), />Holding</, 'Holding badge appears after pressing Hold');
+
+  // Per-group All checkbox next to group headers (Left arm, Right arm, Left leg, Right leg).
+  h.designer.clearSelection();
+  h.designer.setPairMode('off');
+  assert.match(poseDesignerPanel(h.state), /data-pose-group-all="left_arm"/);
+  h.designer.setGroupSelected('left_arm', true);
+  assert.deepEqual(h.d().selected, [6, 7, 8]);
+  assert.match(poseDesignerPanel(h.state), /data-pose-group-all="left_arm" checked/);
+  h.designer.setGroupSelected('right_arm', true);
+  assert.deepEqual(h.d().selected, [6, 7, 8, 14, 15, 16]);
+  h.designer.setGroupSelected('left_arm', false);
+  assert.deepEqual(h.d().selected, [14, 15, 16]);
 });

@@ -191,6 +191,13 @@ export function createDemo() {
         }
         case 'FinishJointCalibration': return { applied: !!params[0], duration_ms: params[1] ?? 3000, finished: true };
         case 'StartJoystickMode': return { started: true, demo: true };
+        case 'StopJoystickMode': return { stopped: true, demo: true };
+        case 'StandLegsOnly': return { standing: true, duration_ms: params[0] ?? 2000, demo: true };
+        case 'StartStandPitchCalibration': return { started: true, demo: true };
+        case 'MeasureStandPitch': return { pitch_deg: -2.4, target_pitch_deg: 0.0, error_deg: -2.4, correction_deg: 2.4, correction_pulse: 10, demo: true };
+        case 'PreviewStandPitchCorrection': return { previewed: true, duration_ms: params[0] ?? 3000, demo: true };
+        case 'SaveStandPitchCalibration': return { saved: true, demo: true };
+        case 'CancelStandPitchCalibration': return { cancelled: true, demo: true };
         case 'DemoTiltNextSet': tiltNextSet = !!params[0]; return { tilt: tiltNextSet }; // demo/test only
         case 'DemoPlaceRobot': demoPlacement = params[0] || null; return { placed: demoPlacement }; // demo/test only
         case 'NetWorkTest': return true;

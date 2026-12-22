@@ -38,9 +38,13 @@
 .pose-limb-zone.selected.released .pose-limb-label { fill:#15803d; }
 .pose-limb-zone.selected.held .pose-limb-label { fill:#dc2626; }
 .pose-joint-dot { pointer-events:none; }
+.pose-limb-zone.interactive .pose-joint-dot { pointer-events:all; cursor:pointer; }
+.pose-limb-zone.interactive .pose-joint-dot:hover .pose-joint-ring { fill:rgba(59, 130, 246, .28); stroke:#3b82f6; }
 .pose-joint-ring { fill:transparent; stroke:transparent; stroke-width:7; transition:fill .15s, stroke .15s; }
 .pose-joint-core { fill:#1e293b; stroke:#ffffff; stroke-width:5; transition:fill .15s, stroke .15s; }
 .pose-joint-num { font-size:24px; font-weight:700; fill:#ffffff; pointer-events:none; font-family:var(--mono); }
+.pose-selected-chips { display:flex; flex-wrap:wrap; gap:5px; }
+.pose-id-chip { display:inline-flex; align-items:center; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; background:var(--primary-soft); color:var(--primary-text); border:1px solid var(--primary-border); }
 .pose-joint-dot.selected .pose-joint-ring { fill:rgba(59, 130, 246, .18); stroke:#3b82f6; }
 .pose-joint-dot.selected .pose-joint-core { fill:#1e293b; stroke:#3b82f6; }
 .pose-joint-dot.selected.released .pose-joint-core { fill:#22c55e; stroke:#ffffff; }
@@ -99,6 +103,8 @@
 .pose-table thead th { font-size:11px; font-weight:600; color:var(--text-3, var(--muted)); text-transform:uppercase; letter-spacing:.04em; }
 .pose-table .tag { font-size:10px; display:inline-flex; padding:1px 6px; }
 .pose-group-row th { background:var(--surface-2); font-size:11px; font-weight:600; color:var(--text, var(--ink)); }
+.pose-group-pick { display:inline-flex; align-items:center; gap:8px; cursor:pointer; user-select:none; }
+.pose-group-all-tag { font-size:10px; font-weight:600; color:var(--text-3, var(--muted)); text-transform:uppercase; letter-spacing:.04em; }
 .pose-table tr.chosen td { background:var(--surface-2); }
 .pose-table tr.selected td { background:var(--primary-soft); }
 .pose-table tr.failed td, .pose-table tr.invalid td { background:var(--danger-soft); }

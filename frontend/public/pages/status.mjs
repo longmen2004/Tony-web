@@ -43,14 +43,15 @@ function positions(state) {
 
 function jointTest(state) {
   const options = workspaceOptions(state);
-  const jt = state.jointTest || { viewFilter: 'all', jogMode: false };
+  const jt = state.jointTest || { viewFilter: 'all', jogMode: false, pairMode: 'off' };
   const connected = ready(state);
   return `<section class="panel">
-    ${panelHead('Move joints', 'Individual joint slider and fine − / + testing for repair and calibration. Turn Move joints ON to unlock movement.', tag(jt.jogMode ? 'Unlocked' : 'Locked', jt.jogMode ? 'amber' : 'neutral'))}
+    ${panelHead('Move joints', 'Individual or paired joint sliders, − / + buttons, and pulse entry. Turn Move joints ON to unlock movement.', tag(jt.jogMode ? 'Unlocked' : 'Locked', jt.jogMode ? 'amber' : 'neutral'))}
     ${jointMoveTable(state, {
       context: 'diagnostics',
       viewFilter: jt.viewFilter,
       jogMode: jt.jogMode,
+      pairMode: jt.pairMode || 'off',
       disabled: !connected || state.busy
     })}
   </section>

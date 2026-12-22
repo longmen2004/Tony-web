@@ -6,6 +6,7 @@ import { createDemo } from './demo.mjs';
 import { sixPoseCheck, canSaveCalibration } from './components/imu-validation.mjs';
 import { liveCheck, dotPercent, calibrationAccel, recordCalibrationStillness, capturedPoses, isSampling, nextStep, currentStep, jobState, jobError, ACTIVE_STATES } from './components/imu-calibration.mjs';
 import { freshJointCalibration, parseJointCalibrationStart, jointNameFor, LEG_JOINT_IDS } from './components/joint-calibration.mjs';
+import { freshStandPitchCalibration, parseStandPitchMeasure } from './components/stand-pitch-calibration.mjs';
 import { renderers, activityList } from './views.mjs';
 import { createHeldMovement, movementDirection } from './controls/held-movement.mjs';
 import { createMotionQuiet } from './controls/motion-quiet.mjs';
@@ -24,6 +25,7 @@ import { createLineSelection, freshLineSelection, lineApplyBlocker } from './con
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale, cameraFromReply } from './controls/camera-settings.mjs';
 import { freshVisionStudio, rgbToOpenCvLab, labRangeFromSample, currentLabRange } from './controls/vision-studio.mjs';
 import { createPoseDesigner, freshDesigner, userActionRecords } from './controls/pose-designer.mjs';
+import { pairPartnerOf } from './shared/servo-joints.mjs';
 import { loadBoardChoice, boardCatalog, boardDraft, boardProfile, boardTransport } from './controls/board-choice.mjs';
 import { SEQUENCE_KEY, MAX_STEPS, isAction, cleanSequence, addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, resolveSteps } from './controls/sequence.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
@@ -80,6 +82,7 @@ const state = {
   selectedServo: 1, servoDraft: null, stepSize: 'small', modelView: 'front',
   jointTest: { viewFilter: 'all', jogMode: false },
   jointCalibration: freshJointCalibration(),
+  standPitch: freshStandPitchCalibration(),
   // Actions → Sequence (controls/sequence.mjs): action shortcuts played in a row; this browser only.
   // Settings → Board connection: controller board chosen in this browser (no Pi API yet).
   boardChoice: loadBoardChoice(),
@@ -491,15 +494,39 @@ async function moveJointTestServo(id, target) {
   const max = Number.isFinite(hw?.limit_max) ? hw.limit_max : 1000;
   const val = Math.max(min, Math.min(max, Math.round(Number(target))));
   if (!Number.isFinite(val)) return;
+  const readPos = sid => Number.isFinite(state.positions?.[sid - 1])
+    ? state.positions[sid - 1]
+    : state.servoStatus?.byId?.[sid]?.state === 'ok' ? state.servoStatus.byId[sid].position : null;
+  const base = readPos(id);
+  const moves = [{ id, pulse: val }];
+  const pairMode = state.jointTest?.pairMode || 'off';
+  if ((pairMode === 'mirror' || pairMode === 'same') && Number.isFinite(base)) {
+    const partnerId = pairPartnerOf(id);
+    const pBase = partnerId ? readPos(partnerId) : null;
+    if (partnerId && Number.isFinite(pBase)) {
+      const pHw = state.hardware?.servos?.[partnerId];
+      const pMin = Number.isFinite(pHw?.limit_min) ? pHw.limit_min : 0;
+      const pMax = Number.isFinite(pHw?.limit_max) ? pHw.limit_max : 1000;
+      const delta = val - Math.round(base);
+      if (delta !== 0) {
+        const pNext = Math.max(pMin, Math.min(pMax, Math.round(pBase) + (pairMode === 'mirror' ? -delta : delta)));
+        moves.push({ id: partnerId, pulse: pNext });
+      }
+    }
+  }
+  const args = [200, moves.length];
+  for (const m of moves) args.push(m.id, m.pulse);
   try {
-    await command('SetBusServoPulse', [200, 1, id, val]);
+    await command('SetBusServoPulse', args);
     const ts = Date.now();
-    if (Array.isArray(state.positions)) { state.positions[id - 1] = val; state.positionsAt = ts; }
-    if (state.servoStatus?.byId?.[id]) state.servoStatus.byId[id] = { ...state.servoStatus.byId[id], state: 'ok', position: val };
-    const out = root.querySelector(`[data-pose-measured="${id}"]`);
-    if (out) out.textContent = String(val);
-    const slider = root.querySelector(`[data-joint-move-slider="${id}"]`);
-    if (slider) slider.value = String(val);
+    for (const m of moves) {
+      if (Array.isArray(state.positions)) { state.positions[m.id - 1] = m.pulse; state.positionsAt = ts; }
+      if (state.servoStatus?.byId?.[m.id]) state.servoStatus.byId[m.id] = { ...state.servoStatus.byId[m.id], state: 'ok', position: m.pulse };
+      const out = root.querySelector(`[data-pose-measured="${m.id}"]`);
+      if (out) { if (out.tagName === 'INPUT') out.value = String(m.pulse); else out.textContent = String(m.pulse); }
+      const slider = root.querySelector(`[data-joint-move-slider="${m.id}"]`);
+      if (slider) slider.value = String(m.pulse);
+    }
   } catch (error) { failure(error); }
 }
 function stepJointTestServo(id, delta) {
@@ -715,6 +742,7 @@ function updateChrome() {
   updateApiStatus();
   $('#sync-label').textContent = state.syncedAt ? `${state.demo ? 'Demo updated' : 'Last received'} ${new Date(state.syncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Awaiting telemetry';
   $('#stop-button').disabled = !active();
+  $('#stop-button').hidden = state.page === 'control';
 }
 // Mode 2 / Mode 4: size the marker layer to the visible picture (object-fit: contain letterbox).
 // The page's CSP (default-src 'self') ignores style="…" attributes in rendered HTML, so the
@@ -762,6 +790,7 @@ function render() {
   syncCalibrationTimer();
   servoPoller.sync();      // Status → Positions polling starts/stops with the page
   syncJoystickTimer();     // Gamepad tab: saved vs applied durations
+  syncPoseReleasePoller(); // Pose Designer: live servo position readback while posing by hand in Release mode
   syncVisionLoops();       // Vision Studio: dry-run detection loop
   paintVisionCaptures();   // Vision Studio: paint captured thumbnails onto canvases (CSP-safe)
   loadPageData();          // board connection / servo count / joystick timing, once per connection
@@ -825,7 +854,14 @@ function updateSensorDom() {
     const id = Number(el.dataset.poseMeasured);
     const live = state.positions[id - 1];
     if (!Number.isFinite(live)) return;
-    el.textContent = String(live);
+    const rowJogAllowed = jogAllowed && (isJointTest || (pd?.selected || []).includes(id));
+    const rounded = Math.round(live);
+    if (el.tagName === 'INPUT') {
+      if (document.activeElement !== el) el.value = String(rounded);
+      el.disabled = !rowJogAllowed;
+    } else {
+      el.textContent = String(rounded);
+    }
     const min = Number(el.dataset.min), max = Number(el.dataset.max);
     const hasBounds = Number.isFinite(min) && Number.isFinite(max);
     const out = hasBounds && (live < min || live > max);
@@ -845,17 +881,18 @@ function updateSensorDom() {
     }
     const row = el.closest('[data-pose-joint-row]');
     if (row) row.classList.toggle('invalid', out);
-    const rounded = Math.round(live);
     const dec = root.querySelector(`[data-pose-step-dec="${id}"]`);
     const inc = root.querySelector(`[data-pose-step-inc="${id}"]`);
-    if (dec) { const off = !jogAllowed || out || rounded <= min; dec.dataset.initialDisabled = String(off); dec.disabled = off; }
-    if (inc) { const off = !jogAllowed || out || rounded >= max; inc.dataset.initialDisabled = String(off); inc.disabled = off; }
+    if (dec) { const off = !rowJogAllowed || out || rounded <= min; dec.dataset.initialDisabled = String(off); dec.disabled = off; }
+    if (inc) { const off = !rowJogAllowed || out || rounded >= max; inc.dataset.initialDisabled = String(off); inc.disabled = off; }
     const slider = root.querySelector(`[data-joint-move-slider="${id}"]`);
-    if (slider && document.activeElement !== slider) slider.value = String(Math.max(min, Math.min(max, rounded)));
+    if (slider) {
+      slider.disabled = !rowJogAllowed || out;
+      if (document.activeElement !== slider) slider.value = String(Math.max(min, Math.min(max, rounded)));
+    }
   });
   $$('[data-pose-dot-id]').forEach(dot => {
-    const id = Number(dot.dataset.poseDotId);
-    dot.classList.toggle('jog-active', !!pd?.jogMode && pd.activeJogId === id);
+    dot.classList.remove('jog-active');
   });
   const recovery = $('#control-recovery-status');
   if (recovery) recovery.textContent = state.recovery ? state.recovery.enabled ? 'Enabled' : 'Off' : 'Unavailable';
@@ -1663,9 +1700,14 @@ function loadPageData() {
       loadVisionLab().finally(() => { if (state.page === 'vision' && !state.busy && !root.contains(document.activeElement)) render(); });
     }
   }
-  // Pose Designer: read GetActionDesignerConfig once per connection (read-only).
+  // Pose Designer: read GetActionDesignerConfig once per connection (read-only),
+  // then capture one initial snapshot of current servo positions (no continuous polling).
   if (poseDesignerOpen() && state.poseDesigner.configEpoch !== state.epoch && state.poseDesigner.phase !== 'loading') {
-    queueMicrotask(() => poseDesigner.loadConfig().catch(() => {}));
+    queueMicrotask(() => poseDesigner.loadConfig().then(() => {
+      if (poseDesignerOpen() && state.poseDesigner.phase === 'ready' && !state.poseDesigner.measuredAt) {
+        return poseDesigner.refreshPositions({ silent: true });
+      }
+    }).catch(() => {}));
   }
   // Actions → Library: load saved Pose Designer UserActions once per connection so Custom shows them.
   if (state.page === 'actions' && state.actionsTab === 'library' && !state.demo
@@ -1685,6 +1727,27 @@ function loadPageData() {
 // While the walking speed panel is shown, re-read saved vs applied durations every 2 s
 // so the "applied" column follows the joystick program. Read-only; never while typing.
 let joystickTimer = null;
+let poseReleaseTimer = null, poseReleaseReading = false;
+function syncPoseReleasePoller() {
+  const pd = state.poseDesigner;
+  const hasReleased = Object.values(pd?.torque || {}).includes('released');
+  const wanted = poseDesignerOpen() && active() && !state.demo && pd?.phase === 'ready'
+    && !pd.jogMode && (pd.releaseMode || hasReleased) && !pd.running && !pd.activity && !document.hidden;
+  if (wanted && !poseReleaseTimer) {
+    poseReleaseTimer = setInterval(() => {
+      const cur = state.poseDesigner;
+      const stillReleased = Object.values(cur?.torque || {}).includes('released');
+      if (!poseDesignerOpen() || !active() || state.demo || state.busy || poseReleaseReading
+        || cur?.jogMode || !(cur?.releaseMode || stillReleased) || cur?.running || cur?.activity || document.hidden) return;
+      poseReleaseReading = true;
+      poseDesigner.refreshPositions({ silent: true, domOnly: true }).catch(() => {}).finally(() => { poseReleaseReading = false; });
+    }, 800);
+  } else if (!wanted && poseReleaseTimer) {
+    clearInterval(poseReleaseTimer);
+    poseReleaseTimer = null;
+  }
+}
+
 function syncJoystickTimer() {
   const wanted = speedPanelOpen();
   if (wanted && !joystickTimer) joystickTimer = setInterval(() => {
@@ -1785,6 +1848,7 @@ async function toggleDemo() {
 function resetRobotPages() {
   servoPoller.reset(); servoPoller.setLive(false); servoSetup.reset(); servoWorkspace.reset();
   state.jointCalibration = freshJointCalibration();
+  state.standPitch = freshStandPitchCalibration();
   state.servoCount = null; state.servoCountEpoch = null;
   state.board = { data: null, source: null, etag: null, robotId: null, error: '', draft: null, epoch: null };
   state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
@@ -2294,6 +2358,8 @@ async function perform(op, button) {
       return poseDesigner.toggleServo(id, !state.poseDesigner.selected.includes(id));
     }
     case 'pose-joint-tab': return poseDesigner.setJointTab(button.dataset.jointTab);
+    case 'pose-pair-mode': return poseDesigner.setPairMode(button.dataset.pairMode);
+    case 'pose-read-positions': return poseDesigner.refreshPositions();
     case 'jc-start': {
       const jc = state.jointCalibration || freshJointCalibration();
       if (jc.active) {
@@ -2302,6 +2368,7 @@ async function perform(op, button) {
           guard();
           await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
           state.jointCalibration = freshJointCalibration();
+  state.standPitch = freshStandPitchCalibration();
         }, { message: 'Calibration cancelled — robot returned to starting pose.' });
       }
       return runWrite('Start joint calibration', async () => {
@@ -2376,9 +2443,47 @@ async function perform(op, button) {
         state.jointCalibration = { ...jc, active: false, finished: true, lastNote: 'Joint calibration finished and applied (3000 ms).' };
       }, { message: 'Joint calibration finished and applied.' });
     }
+    case 'sp-start': {
+      return runWrite('Start stand pitch calibration', async () => {
+        await command('StartStandPitchCalibration', []);
+        state.standPitch = { ...freshStandPitchCalibration(), active: true, durationMs: state.standPitch?.durationMs || 3000, lastNote: 'Stand pitch calibration session started. Press Measure to read IMU.' };
+      }, { message: 'Stand pitch calibration session started.' });
+    }
+    case 'sp-measure': {
+      const sp = state.standPitch || freshStandPitchCalibration();
+      return runWrite('Measure stand pitch', async () => {
+        const reply = await command('MeasureStandPitch', []);
+        const measurement = parseStandPitchMeasure(reply);
+        state.standPitch = { ...sp, active: true, measured: true, measurement, lastNote: 'IMU pitch measured and correction calculated.' };
+      }, { message: 'Stand pitch measured.' });
+    }
+    case 'sp-preview': {
+      const sp = state.standPitch || freshStandPitchCalibration();
+      const durationMs = Math.max(100, Math.min(30000, Math.round(Number(sp.durationMs) || 3000)));
+      return runWrite(`Preview stand pitch correction (${durationMs} ms)`, async () => {
+        await command('PreviewStandPitchCorrection', [durationMs]);
+        state.standPitch = { ...sp, durationMs, previewed: true, lastNote: `Preview correction applied (${durationMs} ms, not saved yet).` };
+      }, { message: `Preview correction applied (${durationMs} ms).` });
+    }
+    case 'sp-save': {
+      const sp = state.standPitch || freshStandPitchCalibration();
+      return runWrite('Save stand pitch calibration', async () => {
+        await command('SaveStandPitchCalibration', []);
+        state.standPitch = { ...sp, active: false, saved: true, lastNote: 'Stand pitch calibration saved to file and standing pose.' };
+      }, { message: 'Stand pitch calibration saved.' });
+    }
+    case 'sp-cancel': {
+      const sp = state.standPitch || freshStandPitchCalibration();
+      return runWrite('Cancel stand pitch calibration', async () => {
+        await command('CancelStandPitchCalibration', []);
+        state.standPitch = { ...freshStandPitchCalibration(), durationMs: sp.durationMs || 3000, lastNote: 'Stand pitch calibration cancelled (no changes saved).' };
+      }, { message: 'Stand pitch calibration cancelled.' });
+    }
     case 'pose-clear-selection': return poseDesigner.clearSelection();
     case 'pose-view-filter': return poseDesigner.setViewFilter(button.dataset.viewFilter);
     case 'joint-test-filter': state.jointTest = { ...state.jointTest, viewFilter: button.dataset.viewFilter || 'all' }; render(); return;
+    case 'joint-test-pair-mode': state.jointTest = { ...state.jointTest, pairMode: button.dataset.pairMode || 'off' }; render(); return;
+    case 'joint-test-refresh': return telemetry({ rerender: true, includeServos: true });
     case 'joint-test-step': return stepJointTestServo(Number(button.dataset.id), Number(button.dataset.delta));
     case 'pose-release': return poseDesigner.release();
     case 'pose-nudge': return poseDesigner.nudgeServo(Number(button.dataset.id), Number(button.dataset.delta), { liveOnly: true });
@@ -2393,6 +2498,7 @@ async function perform(op, button) {
     case 'pose-frame-duplicate': return poseDesigner.frameOp('duplicate');
     case 'pose-frame-delete': return poseDesigner.frameOp('delete');
     case 'pose-frame-zero': return poseDesigner.addZeroPointFrame();
+    case 'pose-stand-legs': return poseDesigner.standLegsOnly(2000);
     case 'pose-frames-clear': return poseDesigner.clearFrames();
     case 'pose-frame-up': return poseDesigner.frameOp('up');
     case 'pose-frame-down': return poseDesigner.frameOp('down');
@@ -2607,6 +2713,7 @@ $('#navigation').addEventListener('click', event => { if (event.target.closest('
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && document.body.classList.contains('nav-open')) setNavOpen(false);
   if (event.key === 'Escape' && state.ikSpeedOpen) { state.ikSpeedOpen = false; state.ikSpeedDrafts = {}; render(); }
+  if (event.key === 'Enter' && event.target?.dataset?.jointMoveInput) { event.preventDefault(); event.target.blur(); }
 });
 $('#editor-form').addEventListener('submit', async event => { event.preventDefault(); try { await editorSubmit?.(event.target); } catch (error) { failure(error); } });
 // Connect screen: "Find by address" sends the discovery request to one private IPv4 address.
@@ -2699,10 +2806,15 @@ document.addEventListener('input', event => {
     const pair = target.dataset.jcPulseRange !== undefined ? $('#jc-pulse-input') : $('#jc-pulse-range');
     if (pair && target.value !== '') pair.value = String(pulse);
   }
+  if (target.dataset?.spDuration !== undefined) {
+    const durationMs = Math.max(100, Math.min(30000, Math.round(Number(target.value) || 3000)));
+    state.standPitch = { ...(state.standPitch || freshStandPitchCalibration()), durationMs };
+  }
   if (target.dataset?.jointMoveSlider) {
     const id = Number(target.dataset.jointMoveSlider);
+    const val = String(Math.round(Number(target.value)));
     const out = root.querySelector(`[data-pose-measured="${id}"]`);
-    if (out) out.textContent = String(Math.round(Number(target.value)));
+    if (out) { if (out.tagName === 'INPUT') out.value = val; else out.textContent = val; }
   }
   if (target.dataset?.poseName !== undefined) poseDesigner.setName(target.value);
   if (target.dataset?.poseNextLabel !== undefined) poseDesigner.setNextFrameLabel(target.value);
@@ -2740,18 +2852,27 @@ document.addEventListener('change', event => {
     render();
     return;
   }
-  if (event.target.dataset?.jointMoveSlider) {
-    const id = Number(event.target.dataset.jointMoveSlider);
+  if (event.target.dataset?.jointMoveSlider || event.target.dataset?.jointMoveInput) {
+    const id = Number(event.target.dataset.jointMoveSlider || event.target.dataset.jointMoveInput);
     const ctx = event.target.dataset.jointMoveContext;
-    const val = Number(event.target.value);
+    const raw = event.target.value;
+    if (raw === '' || !Number.isFinite(Number(raw))) return;
+    const val = Number(raw);
     if (ctx === 'pose-designer') poseDesigner.setServoPulse(id, val, { liveOnly: true });
     else moveJointTestServo(id, val);
     return;
   }
   // Pose Designer: committed values re-render (validation marks, timeline checks, unsaved tag).
+  if (event.target.dataset?.poseGroupAll) { poseDesigner.setGroupSelected(event.target.dataset.poseGroupAll, event.target.checked); return; }
   if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
   if (event.target.dataset?.poseReleaseMode !== undefined) { poseDesigner.setReleaseMode(event.target.checked); return; }
-  if (event.target.dataset?.poseJogMode !== undefined) { poseDesigner.setJogMode(event.target.checked); return; }
+  if (event.target.dataset?.poseJogMode !== undefined) {
+    poseDesigner.setJogMode(event.target.checked);
+    if (event.target.checked && active() && !state.demo) {
+      poseDesigner.refreshPositions({ silent: true, domOnly: true }).catch(() => {});
+    }
+    return;
+  }
   if (event.target.dataset?.poseSelectAll !== undefined) {
     if (event.target.checked) poseDesigner.selectGroup('all'); else poseDesigner.clearSelection();
     return;

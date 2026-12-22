@@ -65,6 +65,7 @@
 .mode-status.running { background:var(--success-soft); color:var(--success-text); }
 .mode-status.running::before { background:var(--success); animation:pulse 1.6s ease-in-out infinite; }
 .mode-heading .button.primary { min-height:42px; padding:8px 20px; font-size:14px; }
+.mode-heading .mode-stop { min-height:42px; padding:8px 18px; font-size:14px; }
 @keyframes pulse { 50% { opacity:.35; } }
 
 /* Stage: camera + control rail */

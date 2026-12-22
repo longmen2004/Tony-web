@@ -292,7 +292,7 @@ export function control(state) {
   return `${connectionNotice(state)}<div class="mode-studio">
     <div class="mode-global-bar">
       <button class="mode-auto" data-op="confirm-auto" role="switch" aria-checked="${!!state.recovery?.enabled}" ${autoDisabled}><span class="mode-switch" aria-hidden="true"></span><span class="mode-auto-text">AUTO stand up <small>Stands up after a fall</small></span><strong id="mode-auto-state">${state.recovery ? state.recovery.enabled?'On':'Off':'Unavailable'}</strong></button>
-      <div class="mode-button-row"><button class="mode-stop" data-op="mode-stop" ${!connected?'disabled':''}>■ Stop</button><button data-op="confirm-reboot" ${!connected||busy?'disabled':''}>${icon('power')} Reboot system</button></div>
+      <div class="mode-button-row"><button data-op="confirm-reboot" ${!connected||busy?'disabled':''}>${icon('power')} Reboot system</button></div>
     </div>
     <div class="mode-layout">
       ${modePicker(mode)}
@@ -301,6 +301,7 @@ export function control(state) {
           ${mode.id===1?inputTabs(state):''}
           <span class="mode-status ${state.controlRunning?'running':''}" id="mode-status">${state.controlRunning?'Started':'Ready'}</span>
           <button class="button primary" data-op="mode-start" ${!connected||busy||state.controlRunning?'disabled':''}>${icon('play')} Start</button>
+          <button class="mode-stop" data-op="mode-stop" ${!connected?'disabled':''}>■ Stop</button>
         </div>
         ${inputUnknownNotice(state)}
         ${RECOVERY_MODES.includes(mode.id) ? recoveryStatus(state, { supported: canApprove(state) }) : ''}

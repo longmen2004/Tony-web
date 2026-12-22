@@ -10,7 +10,7 @@ function createCommandService({ repository = defaultRepository, callRobot = defa
   const revisions = new Map();
   // Priority methods skip the one-write-at-a-time lock. Stops must never wait, and
   // keepalives (Heartbeat, RenewPCMovement) must not fail because a head move is in flight.
-  const priority = new Set(["StopActionGroup", "StopBusServo", "StopFunc", "UnloadFunc", "FinishFunc", "StopPCMovement", "StopMovement",
+  const priority = new Set(["StopActionGroup", "StopBusServo", "StopFunc", "UnloadFunc", "FinishFunc", "StopJoystickMode", "StopPCMovement", "StopMovement",
     "Heartbeat", "RenewPCMovement", "KeepMoving", "KeepForward", "KeepBackward", "KeepMoveLeft", "KeepMoveRight", "KeepTurnLeft", "KeepTurnRight",
     // Pose Designer stops (a running PreviewPose can hold the write lock for its whole duration).
     "StopUserAction", "StopUserActionAndStand"]);

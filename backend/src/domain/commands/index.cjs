@@ -14,7 +14,8 @@ const commands = {
   ...require("./ai.cjs"),
   ...require("./system.cjs"),
   ...require("./actionDesigner.cjs"),
-  ...require("./jointCalibration.cjs")
+  ...require("./jointCalibration.cjs"),
+  ...require("./standPitchCalibration.cjs")
 };
 
 for (const [method, definition] of Object.entries(commands)) {

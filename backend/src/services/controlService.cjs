@@ -28,6 +28,9 @@ function createControlService({ commandService, manualMovement, programService }
         // No SSH configuration means this gateway can neither start nor stop the
         // gamepad service. That is reported by program-status, not as a stop failure.
         if (label === 'gamepad service' && error.code === 'PROGRAM_CONTROL_UNAVAILABLE') return;
+        // Older Pi services may not implement StopJoystickMode; ignore method-not-found
+        // so normal Stop still succeeds cleanly.
+        if (label === 'StopJoystickMode' && error.code === 'ROBOT_METHOD_MISSING') return;
         failed.push(label);
       }
     }
@@ -35,11 +38,12 @@ function createControlService({ commandService, manualMovement, programService }
     //    (joystick.service), so StopFunc alone cannot stop it.
     await Promise.all([
       attempt('gamepad service', () => programService.run(id, 'pauseGamepad')),
+      attempt('StopJoystickMode', () => send(id, 'StopJoystickMode')),
       attempt('StopFunc', () => send(id, 'StopFunc')),
       attempt('StopActionGroup', () => send(id, 'StopActionGroup', ['stopActionGroup']))
     ]);
     // The gamepad no longer walks (or its stop failed and was reported): joint reads may run again.
-    if (!failed.includes('gamepad service')) manualMovement.setGamepad?.(id, false);
+    if (!failed.includes('gamepad service') && !failed.includes('StopJoystickMode')) manualMovement.setGamepad?.(id, false);
     // 2. A held/one-click movement session stops its action and then requests
     //    stand_slow. This runs AFTER StopActionGroup so nothing cancels the stand.
     await attempt('manual movement', () => manualMovement.stopAll(id));

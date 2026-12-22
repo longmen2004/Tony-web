@@ -503,9 +503,26 @@ input[readonly], input:disabled, select:disabled { background: var(--surface-3);
 .pose-mode-tab:hover { color: var(--text); }
 .pose-mode-tab.selected { background: var(--primary-soft); color: var(--primary-text); }
 .jm-shared { display: flex; flex-direction: column; gap: 10px; }
-.jm-control-row { display: grid; grid-template-columns: 28px minmax(110px, 1fr) 28px 44px 66px; align-items: center; gap: 8px; }
+.jm-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.jm-pair-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.jm-pair-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.jm-pair-hint { margin: 0; font-size: 11.5px; }
+.jm-pair-chip { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; background: var(--primary-soft); color: var(--primary-text); border: 1px solid var(--primary-border); font-family: var(--mono); }
+.jm-control-row { display: grid; grid-template-columns: 28px minmax(96px, 1fr) 28px 66px 64px; align-items: center; gap: 8px; }
 .jm-slider { width: 100%; accent-color: var(--primary); cursor: pointer; }
 .jm-slider:disabled { opacity: .45; cursor: not-allowed; }
+.jm-pulse-input { width: 66px; height: 30px; padding: 3px 6px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text); font-family: var(--mono); font-size: 13px; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; }
+.jm-pulse-input:focus { outline: none; border-color: var(--primary); }
+.jm-pulse-input:disabled { opacity: .75; background: var(--surface-2); cursor: default; }
+.jm-pulse-input.near-limit { color: var(--warning-text, #f59e0b); border-color: var(--warning-text, #f59e0b); }
+.jm-pulse-input.out-of-range { color: var(--danger-text); border-color: var(--danger); }
+.sp-head-actions, .jc-step-head > .sp-head-actions { flex: 0 0 auto; min-width: 0; display: inline-flex; flex-direction: row; align-items: center; gap: 8px; }
+.sp-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-top: 10px; }
+.sp-metric { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--border); }
+.sp-metric-label { font-size: 11px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; }
+.sp-metric-val { font-size: 15px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.sp-preview-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 10px; }
+.sp-duration-field { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
 
 .ov-side { display: flex; flex-direction: column; border-radius: var(--r-lg); background: var(--surface); overflow: hidden; }
 .ov-section { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }

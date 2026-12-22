@@ -267,6 +267,7 @@ function validateCommand(method, input = [], hardware) {
     case "GetBusServosDeviation": oneOf(first, ["readDeviation"], "command"); break;
     case "SaveBusServosDeviation": oneOf(first, ["downloadDeviation"], "command"); break;
     case "SingAndDance": integer(first, "number", 0, 4); break;
+    case "StandLegsOnly": integer(first, "duration_ms", 100, 30000); break;
     case "SetAutoStandUp": check(typeof first === "boolean", "enabled must be boolean"); break;
     case "ApproveRecovery":
     case "DeclineRecovery": recoveryId(first); break;
@@ -411,6 +412,9 @@ function validateCommand(method, input = [], hardware) {
     case "FinishJointCalibration":
       check(typeof first === "boolean", "apply must be a boolean");
       integer(second, "durationMs", 100, 10000);
+      break;
+    case "PreviewStandPitchCorrection":
+      integer(first, "durationMs", 100, 30000);
       break;
     case "SetAPIKey":
     case "SetLLMKey":
