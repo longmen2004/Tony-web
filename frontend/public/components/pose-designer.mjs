@@ -5,6 +5,7 @@ import { esc, icon, hasCommand } from '../ui-core.mjs';
 import { ready, panelHead, tag } from '../shared/view-helpers.mjs';
 import { BODY_GROUPS } from '../shared/servo-joints.mjs';
 import { JOINTS } from './servo-diagram.mjs';
+import { jointMoveTable } from './joint-move-table.mjs';
 import { freshDesigner, designerBlocker, torqueSummary, frameProblems, pulseError, totalDuration, DEMO_TEXT, releaseBlocker, nextDefaultFrameLabel, JOG_STEP } from '../controls/pose-designer.mjs';
 
 const pad = id => String(id).padStart(2, '0');
@@ -128,23 +129,17 @@ function robotPicker(d, off, isPlaying) {
     </div>`;
 }
 
-function tableToolbar(state, d, off, isPlaying, canSetPulse) {
+function releaseFilterBar(d, off) {
   const current = d.viewFilter || 'all';
   const filters = [{ id: 'all', label: 'All joints' }, ...BODY_GROUPS];
   return `<div class="pose-table-toolbar">
       <div class="pose-view-filter" role="group" aria-label="Filter visible joints"><span class="pose-bar-label">Show:</span>${filters.map(g =>
         `<button class="pose-filter-pill${current === g.id ? ' active' : ''}" type="button" data-op="pose-view-filter" data-view-filter="${g.id}" aria-pressed="${current === g.id}" ${off}>${esc(g.label)}</button>`).join('')}</div>
-      <div class="pose-jog-toggle">
-        <strong>Move joints</strong>
-        <label class="switch">
-          <input type="checkbox" data-pose-jog-mode ${d.jogMode ? 'checked' : ''} ${off || isPlaying || !canSetPulse ? 'disabled' : ''} aria-label="Toggle Move joints mode">
-          <span></span>
-        </label>
-      </div>
     </div>`;
 }
 
-function jointRow(state, d, servo, off, isPlaying) {
+// Read-only joint row used in the Release mode tab (live tick readback only, no −/+ controls).
+function readOnlyJointRow(state, d, servo, off) {
   const live = state.positions?.[servo.id - 1];
   const captured = d.measured[servo.id];
   const measured = (state.positionsAt || 0) >= (d.measuredAt || 0) && Number.isFinite(live)
@@ -154,19 +149,11 @@ function jointRow(state, d, servo, off, isPlaying) {
   const min = Number.isFinite(hw?.limit_min) ? Math.max(servo.min, hw.limit_min) : servo.min;
   const max = Number.isFinite(hw?.limit_max) ? Math.min(servo.max, hw.limit_max) : servo.max;
   const hasReading = Number.isFinite(measured);
-  const rounded = hasReading ? Math.round(measured) : NaN;
   const measuredOut = hasReading && (measured < min || measured > max);
   const pct = hasReading ? Math.max(0, Math.min(1, (measured - min) / Math.max(1, max - min))) : 0.5;
   const nearLimit = hasReading && !measuredOut && (pct <= 0.1 || pct >= 0.9);
   const fillW = hasReading ? (pct * 112).toFixed(1) : '0';
   const dotX = (4 + pct * 112).toFixed(1);
-  const canNudge = !off && !isPlaying && !!d.jogMode && hasReading && !measuredOut && hasCommand(state.catalog, 'SetBusServoPulse', state.hardware);
-  const minusOff = !canNudge || rounded <= min;
-  const plusOff = !canNudge || rounded >= max;
-  const minusTarget = hasReading ? Math.max(min, rounded - JOG_STEP) : min;
-  const plusTarget = hasReading ? Math.min(max, rounded + JOG_STEP) : max;
-  const minusTitle = !d.jogMode ? 'Turn Move joints ON first' : measuredOut ? `Out of range (${min}–${max})` : !hasReading ? 'Waiting for live reading' : rounded <= min ? `At minimum limit (${min})` : `Hold or click to move ID ${servo.id} to ${minusTarget}`;
-  const plusTitle = !d.jogMode ? 'Turn Move joints ON first' : measuredOut ? `Out of range (${min}–${max})` : !hasReading ? 'Waiting for live reading' : rounded >= max ? `At maximum limit (${max})` : `Hold or click to move ID ${servo.id} to ${plusTarget}`;
   const failed = d.failedIds.includes(servo.id);
   const reason = d.failures.find(f => f.id === servo.id)?.reason;
   const torqueTag = TORQUE[d.torque[servo.id]] ? tag(...TORQUE[d.torque[servo.id]]) : '';
@@ -182,9 +169,7 @@ function jointRow(state, d, servo, off, isPlaying) {
       </td>
       <td class="mono pose-col-measured">
         <div class="pose-measured-control">
-          <button class="button small pose-step-btn" type="button" data-op="pose-nudge" data-id="${servo.id}" data-delta="-${JOG_STEP}" data-pose-step-dec="${servo.id}" ${minusOff ? 'disabled' : ''} aria-label="Decrease ${esc(servo.name)} (ID ${servo.id}) by ${JOG_STEP}" title="${esc(minusTitle)}">−</button>
-          <span class="pose-measured-val${measuredOut ? ' out-of-range' : nearLimit ? ' near-limit' : ''}" data-pose-measured="${servo.id}" data-min="${min}" data-max="${max}">${hasReading ? measured : '—'}</span>
-          <button class="button small pose-step-btn" type="button" data-op="pose-nudge" data-id="${servo.id}" data-delta="${JOG_STEP}" data-pose-step-inc="${servo.id}" ${plusOff ? 'disabled' : ''} aria-label="Increase ${esc(servo.name)} (ID ${servo.id}) by ${JOG_STEP}" title="${esc(plusTitle)}">+</button>
+          <span class="pose-measured-val ov-num${measuredOut ? ' out-of-range' : nearLimit ? ' near-limit' : ''}" data-pose-measured="${servo.id}" data-min="${min}" data-max="${max}">${hasReading ? measured : '—'}</span>
           <svg class="pose-limit-bar${measuredOut ? ' out-of-range' : nearLimit ? ' near-limit' : ''}${hasReading ? '' : ' empty'}" data-pose-bar="${servo.id}" viewBox="0 0 120 14" aria-hidden="true">
             <rect class="pose-limit-track" x="4" y="5" width="112" height="4" rx="2"/>
             <line class="pose-limit-mid" x1="60" y1="2" x2="60" y2="12"/>
@@ -205,12 +190,15 @@ function joints(state, d, off) {
   const groups = viewFilter === 'all' ? allGroups : allGroups.filter(g => g.id === viewFilter);
   const isPlaying = d.running?.kind === 'action' || d.activity === 'playing';
   const blocked = d.selected.length ? releaseBlocker(d) : '';
-  const canSetPulse = hasCommand(state.catalog, 'SetBusServoPulse', state.hardware);
+  const jointTab = d.jointTab === 'move' ? 'move' : 'release';
   const mapping = config.mappingVerified ? '' : `<p class="status-warning" role="alert" data-pose-mapping="unverified"><strong>Joint mapping not verified.</strong> ${esc(config.mappingNotice || 'The robot reports that its servo ID to body-part mapping has not been verified. Joint names and groups may not match the real robot.')}${config.groupTorqueRelease ? '' : ' Group buttons only select joints for editing; to release torque, tick the exact servo IDs individually.'}</p>`;
-  return `<section class="panel pose-joints${isPlaying ? ' playing' : ''}">
-      ${panelHead('Joints', '')}
-      ${mapping}
-      <div class="pose-picker-layout${isPlaying ? ' playing' : ''}">
+
+  const tabSwitcher = `<div class="pose-mode-tabs" role="tablist" aria-label="Joint editing mode">
+    <button type="button" role="tab" class="pose-mode-tab${jointTab === 'release' ? ' selected' : ''}" aria-selected="${jointTab === 'release'}" data-op="pose-joint-tab" data-joint-tab="release">Release mode</button>
+    <button type="button" role="tab" class="pose-mode-tab${jointTab === 'move' ? ' selected' : ''}" aria-selected="${jointTab === 'move'}" data-op="pose-joint-tab" data-joint-tab="move">Move joints</button>
+  </div>`;
+
+  const releaseBody = `<div class="pose-picker-layout${isPlaying ? ' playing' : ''}">
         ${robotPicker(d, off, isPlaying)}
         <div class="pose-picker-controls">
           <div class="pose-release-switch-row">
@@ -235,11 +223,31 @@ function joints(state, d, off) {
           ${config.invalidIds.length ? `<p class="status-message error">The robot configuration has invalid limits for ID ${esc(config.invalidIds.join(', '))}; those servos are not editable.</p>` : ''}
         </div>
       </div>
-      ${tableToolbar(state, d, off, isPlaying, canSetPulse)}
+      ${releaseFilterBar(d, off)}
       <div class="pose-table-wrap"><table class="pose-table">
         <thead><tr><th>Pick</th><th>Joint</th><th>Measured (live)</th></tr></thead>
-        ${groups.map(g => `<tbody><tr class="pose-group-row"><th colspan="3">${esc(g.label)}</th></tr>${g.servos.map(s => jointRow(state, d, s, off, isPlaying)).join('')}</tbody>`).join('')}
-      </table></div>
+        ${groups.map(g => `<tbody><tr class="pose-group-row"><th colspan="3">${esc(g.label)}</th></tr>${g.servos.map(s => readOnlyJointRow(state, d, s, off)).join('')}</tbody>`).join('')}
+      </table></div>`;
+
+  const moveBody = `<p class="mode-hint">Fine-tune individual joints with the sliders or − / +, then press <strong>+ Capture</strong> in Timeline to save the frame.</p>
+      ${jointMoveTable(state, {
+        context: 'pose-designer',
+        servos: config.servos,
+        viewFilter,
+        jogMode: !!d.jogMode,
+        disabled: !!off,
+        isPlaying,
+        measured: d.measured,
+        measuredAt: d.measuredAt,
+        torque: d.torque,
+        failedIds: d.failedIds,
+        failures: d.failures
+      })}`;
+
+  return `<section class="panel pose-joints${isPlaying ? ' playing' : ''}">
+      ${panelHead('Joints', '', tabSwitcher)}
+      ${mapping}
+      ${jointTab === 'move' ? moveBody : releaseBody}
     </section>`;
 }
 

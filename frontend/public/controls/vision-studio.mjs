@@ -23,8 +23,7 @@ export function freshVisionStudio() {
     flipH: false,
     flipV: false,
     eyedropper: false,
-    maskMode: 'single',   // 'single' | 'split' | 'mask'
-    splitPos: 50,         // 0..100
+    labMask: false,
     detectOverlay: false,
     detectColor: 'red',
     detection: null,      // { found, color, center, bounds, capturedAt }
@@ -32,10 +31,8 @@ export function freshVisionStudio() {
     sampled: null,        // { rgb: [r,g,b], lab: [l,a,b], x, y }
     labEpoch: null,
     labLoading: false,
-    fps: null,
-    recording: false,
-    recordSec: 0,
-    captures: []          // [{ id, kind: 'image'|'video', url, name, at, width, height }]
+    countdown: null,      // null | 1 | 2 | 3
+    captures: []          // [{ id, kind: 'image', url, name, at, width, height }]
   };
 }
 

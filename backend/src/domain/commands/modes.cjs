@@ -48,5 +48,12 @@ module.exports = {
     parameters: [],
     resultFormat: "vendor-array",
     notes: "Authoritative Pi lifecycle: loaded_mode_id, running, phase, last_error, revision and updated_at."
+  },
+  StartJoystickMode: {
+    category: "modes",
+    parameters: [],
+    resultFormat: "vendor-array",
+    timeoutMs: 15000,
+    notes: "Starts physical joystick/gamepad mode on the robot directly via RPC."
   }
 };

@@ -525,14 +525,14 @@ test('ready page: toolbar, joint selector, joint table and timeline; names are e
   const html = poseDesignerPanel(h.state);
   for (const op of ['pose-new', 'pose-load', 'pose-save', 'pose-stop',
     'pose-release', 'pose-hold', 'pose-capture-frame', 'pose-frame-duplicate', 'pose-frame-delete',
-    'pose-frame-preview', 'pose-play-all', 'pose-nudge']) assert.match(html, new RegExp(`data-op="${op}"`), op);
+    'pose-frame-preview', 'pose-play-all', 'pose-joint-tab']) assert.match(html, new RegExp(`data-op="${op}"`), op);
   for (const removed of ['pose-save-as', 'pose-play', 'pose-stop-stand', 'pose-capture', 'pose-add-frame', 'pose-apply-frame', 'pose-frame-up', 'pose-frame-down', 'pose-preview', 'pose-restore']) {
     assert.doesNotMatch(html, new RegExp(`data-op="${removed}"`), `${removed} removed`);
   }
   assert.doesNotMatch(html, /data-pose-autosync/, 'auto-apply checkbox removed');
   assert.doesNotMatch(html, /Target pulse|data-pose-pulse|data-pose-slider/, 'Target pulse inputs removed');
   assert.match(html, /data-pose-release-mode/, 'Release ON/OFF switch rendered');
-  assert.match(html, /data-pose-jog-mode/, 'Step adjust (±1) ON/OFF switch rendered');
+  assert.doesNotMatch(html, /data-op="pose-nudge"/, 'Release mode tab is read-only (no −/+ buttons)');
   assert.match(html, /data-pose-select-all/, 'All checkbox rendered below robot');
   assert.ok(html.indexOf('class="pose-view-filter"') < html.indexOf('<table class="pose-table">'), 'SHOW bar sits directly above the joints table');
   assert.match(html, /href="\/imag\/robot_front\.jpg"/, 'robot diagram rendered');
@@ -540,8 +540,15 @@ test('ready page: toolbar, joint selector, joint table and timeline; names are e
   assert.match(html, /data-pose-measured="6" data-min="150" data-max="850">575</);
   assert.match(html, /data-pose-bar="6"/, 'limit gauge bar rendered');
   assert.doesNotMatch(html, /<th>Frame<\/th><\/tr><\/thead><tbody/, 'Frame column removed from Joints table');
-  assert.match(html, /data-pose-step-dec="6"[^>]*disabled/, 'jog off by default: minus disabled');
-  assert.match(html, /data-pose-step-inc="6"[^>]*disabled/, 'jog off by default: plus disabled');
+  // Switching to Move joints tab shows the shared jointMoveTable with sliders and −/+ buttons (disabled until toggled ON).
+  h.designer.setJointTab('move');
+  const moveHtml = poseDesignerPanel(h.state);
+  assert.match(moveHtml, /data-joint-move-table="pose-designer"/, 'shared Move joints component rendered');
+  assert.match(moveHtml, /data-pose-jog-mode/, 'Move joints ON/OFF switch rendered on Move joints tab');
+  assert.match(moveHtml, /data-op="pose-nudge"/, '−/+ nudge buttons rendered on Move joints tab');
+  assert.match(moveHtml, /data-pose-step-dec="6"[^>]*disabled/, 'jog off by default: minus disabled');
+  assert.match(moveHtml, /data-pose-step-inc="6"[^>]*disabled/, 'jog off by default: plus disabled');
+  h.designer.setJointTab('release');
   assert.match(html, /data-pose-duration="0" min="100" max="30000"/);
   assert.match(html, /&lt;b&gt;x&lt;\/b&gt;/); assert.doesNotMatch(html, /<b>x<\/b>/);
   assert.match(text(html), /Unsaved changes/);
@@ -906,7 +913,7 @@ test('Move joints (±10) switch unlocks live − / + click/hold and blocks out-o
   assert.equal(await h.designer.nudgeServo(6, 10), true);
   assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 585]]);
   assert.equal(h.d().activeJogId, 6);
-  assert.match(poseDesignerPanel(h.state), /class="pose-joint-dot jog-active" data-pose-dot-id="6"/);
+  assert.match(poseDesignerPanel(h.state), /value="585" data-joint-move-slider="6"/);
   assert.equal(h.state.positions[5], 585);
   assert.equal(await h.designer.nudgeServo(6, -10, { liveOnly: true }), true);
   assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 575]]);

@@ -30,13 +30,14 @@ function timers() {
 
 // ---------- Navigation ----------
 
-test('Status is a main page with three addressable tabs', () => {
+test('Status (Diagnostics) has two focused tabs: Positions and Joint Test; old set-id/servo-count routes redirect to Settings', () => {
   assert.ok(pages.some(page => page.id === 'status' && page.path === '/status'));
-  assert.deepEqual(statusTabs.map(t => t.id), ['positions', 'set-id', 'servo-count']);
+  assert.deepEqual(statusTabs.map(t => t.id), ['positions', 'joint-test']);
   assert.deepEqual(routeFromPath('/status'), { page: 'status', tab: 'positions' });
-  assert.deepEqual(routeFromPath('/status/set-id/'), { page: 'status', tab: 'set-id' });
-  assert.deepEqual(routeFromPath('/status/servo-count'), { page: 'status', tab: 'servo-count' });
-  assert.equal(pathFor('status', 'set-id'), '/status/set-id');
+  assert.deepEqual(routeFromPath('/status/joint-test'), { page: 'status', tab: 'joint-test' });
+  assert.deepEqual(routeFromPath('/status/set-id/'), { page: 'settings', tab: 'servo-setup' });
+  assert.deepEqual(routeFromPath('/status/servo-count'), { page: 'settings', tab: 'board' });
+  assert.equal(pathFor('status', 'joint-test'), '/status/joint-test');
   assert.equal(pathFor('status', 'nope'), '/status');
 });
 
@@ -108,26 +109,27 @@ test('a reset (new robot or new count) ignores a late answer and reads the new I
 
 // ---------- Diagram and list ----------
 
-test('the diagram has 16 read-only ID cards, uses the verified mapping, and has no language buttons', () => {
+test('Diagnostics Positions renders ID reference photo beside detailed read-only table without redundant toolbar buttons', () => {
   assert.equal(MAPPING_VERIFIED, true);
   assert.equal(Object.keys(JOINTS).length, 16);
   const state = statusState({ servoStatus: { ...freshServoStatus(), phase: 'ok', ids: configuredIds(20), readAt: 1,
     byId: Object.fromEntries(configuredIds(20).map(id => [id, id === 7 ? { id, state: 'no_response', position: null, error: 'timeout' } : { id, state: 'ok', position: 400 + id }])) } });
   state.hardware = { ...state.hardware, servo_count: 20 };
   const html = renderers.status(state);
-  assert.equal(html.match(/class="servo-card /g).length, 16);
-  assert.ok(html.includes('Physical ID mapping verified'));
-  assert.ok(html.includes('/imag/robot_front.jpg'));
-  assert.equal(html.match(/<li class="state-/g).length, 20, 'the ID list includes every configured ID, also beyond 16');
+  assert.ok(!/ style="/.test(html), 'strict CSP: no inline styles');
+  assert.ok(html.includes('class="diag-ref-svg"') && html.includes('/imag/robot_front.jpg'), 'compact ID reference map rendered');
+  assert.ok(!html.includes('data-op="servo-status-live"'), 'real-time Live readback toggle removed');
+  assert.ok(html.includes('data-op="servo-status-refresh"'), 'on-demand Refresh button kept');
+  assert.equal(html.match(/class="diag-row /g).length, 20, 'the diagnostic table includes every configured ID, also beyond 16');
+  assert.ok(html.includes('<th>Current Tick</th>') && html.includes('<th>Min–Max</th>') && html.includes('<th>Deviation / Offset</th>') && html.includes('<th>Status</th>'));
   assert.ok(html.includes('ID 20') && html.includes('>420<'));
-  assert.match(html, /servo-card right state-no_response/);
+  assert.match(html, /diag-row state-no_response/);
   assert.ok(!/English|中文|Chinese|language/i.test(html), 'no language selection');
   assert.ok(!/data-op="(walk|apply-servo|hold-servo|release-servo)"/.test(html), 'no movement controls on Status');
-  // The Servo Workspace panel below has its own inputs; the diagram cards have none.
-  const diagram = html.match(/<svg class="servo-diagram"[\s\S]*?<\/svg>/)[0];
-  assert.ok(!/<input/.test(diagram), 'cards are read-only');
-  // Selecting IDs sends nothing, so it needs no API V2: cards are ID toggles here.
-  assert.ok(/data-op="servo-ws-toggle"/.test(diagram), 'cards are ID toggles even without API V2');
+  assert.ok(!/<input/.test(html.match(/<table class="diag-table"[\s\S]*?<\/table>/)[0]), 'table is read-only');
+  assert.ok(!html.includes('ws-panel'), 'Servo Workspace moved to Joint Test tab');
+  const jtHtml = renderers.status({ ...state, statusTab: 'joint-test' });
+  assert.ok(jtHtml.includes('data-joint-move-table="diagnostics"') && jtHtml.includes('data-op="servo-ws-assembly"'), 'Joint Test tab renders shared Move joints table and Servo workspace');
 });
 
 test('offline Status shows Disconnected instead of values', () => {
@@ -139,7 +141,7 @@ test('offline Status shows Disconnected instead of values', () => {
 // ---------- Set ID ----------
 
 function setupHarness({ board = { active: { channel: 'usb' } }, confirm = true, diag, write } = {}) {
-  const state = statusState({ statusTab: 'set-id' });
+  const state = statusState({ page: 'settings', settingsTab: 'servo-setup' });
   const requests = [];
   const setup = createServoSetup({
     state,
@@ -156,8 +158,8 @@ function setupHarness({ board = { active: { channel: 'usb' } }, confirm = true, 
 
 test('ID editing starts disabled and unlocks only after USB, confirmation and a valid diagnostic', async () => {
   const locked = setupHarness();
-  assert.match(renderers.status(locked.state), /id="setup-new-id"[^>]*disabled/);
-  assert.match(renderers.status(locked.state), /id="setup-current-id"[^>]*disabled/);
+  assert.match(renderers.settings(locked.state), /id="setup-new-id"[^>]*disabled/);
+  assert.match(renderers.settings(locked.state), /id="setup-current-id"[^>]*disabled/);
 
   const gpio = setupHarness({ board: { active: { channel: 'gpio' } } });
   await gpio.setup.getStatus();
@@ -183,7 +185,7 @@ test('ID editing starts disabled and unlocks only after USB, confirmation and a 
   await good.setup.getStatus();
   assert.equal(good.state.servoSetup.phase, 'ready');
   assert.equal(good.state.servoSetup.currentId, 17, 'prefilled with the actual ID');
-  const html = renderers.status(good.state);
+  const html = renderers.settings(good.state);
   assert.match(html, /id="setup-current-id"[^>]*value="17"(?![^>]*disabled)/);
   for (const text of ['40 °C', '12.00 V', '505 ticks']) assert.ok(html.includes(text), text);
   assert.deepEqual(good.requests.map(r => r[0]), ['confirm', 'diagnose']);
@@ -241,14 +243,16 @@ test('a robot change, disconnect or channel change invalidates an enabled setup'
 
 // ---------- Servo count and Settings ----------
 
-test('servo count lives on Status; Settings links to it instead of a second form', () => {
-  const count = renderers.status(statusState({ statusTab: 'servo-count', servoCount: 16 }));
-  assert.ok(count.includes('id="servo-count-form"'));
-  assert.match(count, /id="servo-count-setting"[^>]*min="1" max="253"/);
+test('servo count lives under Settings → Board connection; Set servo ID lives under Settings → Servo Setup', () => {
   const demo = createDemo();
-  const settings = renderers.settings({ demo: true, robot: demo.robot, hardware: demo.hardware, catalog, positions: [], imu: null, records: [], logs: [], catalogSearch: '', settingsTab: 'general', board: { data: null } });
-  assert.ok(!settings.includes('id="servo-count-form"'), 'only one editable servo count');
-  assert.ok(!settings.includes('servo-count-form'));
+  const base = { demo: true, robot: demo.robot, hardware: demo.hardware, catalog, positions: [], imu: null, records: [], logs: [], catalogSearch: '', board: { data: null }, servoCount: 16 };
+  const board = renderers.settings({ ...base, settingsTab: 'board' });
+  assert.ok(board.includes('id="servo-count-form"'));
+  assert.match(board, /id="servo-count-setting"[^>]*min="1" max="253"/);
+  const setup = renderers.settings({ ...base, settingsTab: 'servo-setup' });
+  assert.ok(setup.includes('id="servo-id-form"') || setup.includes('Set servo ID'));
+  const general = renderers.settings({ ...base, settingsTab: 'general' });
+  assert.ok(!general.includes('servo-count-form'), 'General remains connection-only');
 });
 
 // ---------- Demo stays honest ----------

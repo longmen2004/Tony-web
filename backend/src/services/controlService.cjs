@@ -93,15 +93,15 @@ function createControlService({ commandService, manualMovement, programService }
     const gamepad = mode === 1 && method === 'gamepad';
     const work = (async () => {
       try {
-        if (gamepad) {
-          const status = await programService.run(id, 'status'); guard();
-          if (!status.gamepadConnected) throw new AppError('GAMEPAD_DISCONNECTED', 'No physical gamepad is connected to the robot.', 409);
-        }
         await stopEverything(id); guard();
+        if (gamepad) {
+          // Marked before starting: joint reads must not hit the bus while it walks.
+          manualMovement.setGamepad?.(id, true);
+          await send(id, 'StartJoystickMode'); guard();
+          return { started: true, mode, method: 'gamepad' };
+        }
         await send(id, 'LoadFunc', [mode]); guard();
         await send(id, 'StartFunc'); guard();
-        // Marked before starting: joint reads must not hit the bus while it walks.
-        if (gamepad) { manualMovement.setGamepad?.(id, true); await programService.run(id, 'startGamepad'); guard(); }
         return { started: true, mode, method: mode === 1 ? method : null };
       } catch (error) {
         // Never leave a half-started mode running.

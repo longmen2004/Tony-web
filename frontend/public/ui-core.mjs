@@ -72,30 +72,33 @@ const paths = {
 export function icon(name, className = '') { return `<svg class="icon ${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.chip}</svg>`; }
 export function esc(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 export function format(value, digits = 2, fallback = '—') { return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : fallback; }
-// Settings has tabs (redesign: General, Board connection, Camera, IMU Calibration).
+// Settings has tabs (General, Board connection, Camera, IMU Calibration, Joint Calibration, Servo Setup).
 // Each tab has its own address, so it can be bookmarked.
 export const settingsTabs = [
   { id: 'general', path: '/settings', title: 'Settings', label: 'General' },
   { id: 'board', path: '/settings/board-connection', title: 'Board connection', label: 'Board connection' },
   { id: 'camera', path: '/settings/camera', title: 'Camera', label: 'Camera' },
-  { id: 'imu', path: '/settings/imu-calibration', title: 'IMU Calibration', label: 'IMU Calibration' }
+  { id: 'imu', path: '/settings/imu-calibration', title: 'IMU Calibration', label: 'IMU Calibration' },
+  { id: 'joint-calibration', path: '/settings/joint-calibration', title: 'Joint Calibration', label: 'Joint Calibration' },
+  { id: 'servo-setup', path: '/settings/servo-setup', title: 'Servo Setup', label: 'Servo Setup' }
 ];
-// Status has tabs too: positions, isolated single-servo ID setup and the configured count.
+// Status (Diagnostics) has two focused tabs: Positions (detailed read-only table) and Joint Test.
 export const statusTabs = [
   { id: 'positions', path: '/status', title: 'Servo status', label: 'Positions' },
-  { id: 'set-id', path: '/status/set-id', title: 'Set servo ID', label: 'Set ID' },
-  { id: 'servo-count', path: '/status/servo-count', title: 'Servo count', label: 'Servo count' }
+  { id: 'joint-test', path: '/status/joint-test', title: 'Joint Test', label: 'Joint Test' }
 ];
 // Actions & dance has two tabs: the movement library and Pose Designer.
 export const actionsTabs = [
   { id: 'library', path: '/actions', title: 'Action library', label: 'Library' },
   { id: 'pose-designer', path: '/actions/pose-designer', title: 'Pose Designer', label: 'Pose Designer' }
 ];
-// Old addresses that still work. /sensors was the old Sensors page, now Settings → IMU Calibration.
+// Old addresses that still work. /sensors -> IMU Calibration; /status/set-id -> Servo Setup; /status/servo-count -> Board connection.
 const legacyPaths = {
   '/index.html': { page: 'overview' }, '/robots.html': { page: 'overview' },
   '/motion.html': { page: 'actions' }, '/controls.html': { page: 'control' },
-  '/sensors': { page: 'settings', tab: 'imu' }
+  '/sensors': { page: 'settings', tab: 'imu' },
+  '/status/set-id': { page: 'settings', tab: 'servo-setup' },
+  '/status/servo-count': { page: 'settings', tab: 'board' }
 };
 // Browser address -> { page, tab }. Unknown addresses open Overview.
 export function routeFromPath(pathname) {

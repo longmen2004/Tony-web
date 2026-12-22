@@ -63,7 +63,7 @@ function setup({ flag = 'v2', routes = {}, polls } = {}) {
 
 function pageState(extra = {}) {
   const demo = createDemo();
-  return { demo: false, robot: { id: 'R1', status: 'online', ip: '192.168.0.205' }, hardware: demo.hardware, catalog, page: 'status', statusTab: 'positions',
+  return { demo: false, robot: { id: 'R1', status: 'online', ip: '192.168.0.205' }, hardware: demo.hardware, catalog, page: 'status', statusTab: 'joint-test',
     busy: false, servoStatus: freshServoStatus(), servoWorkspace: freshWorkspace(), servoWorkspaceV2: true, ...extra };
 }
 
@@ -227,16 +227,16 @@ test('a gateway refusal is certain; a robot refusal keeps its reason and is neve
 
 // ---------- Panel ----------
 
-test('the Positions tab keeps the diagram and adds the workspace panel with all controls', () => {
+test('the Joint Test tab renders the shared Move joints table and Servo workspace with all controls', () => {
   const state = pageState();
   state.servoWorkspace.selected = [1, 9];
   const html = status(state);
-  assert.match(html, /servo-diagram/);
+  assert.match(html, /data-joint-move-table="diagnostics"/);
   assert.match(html, /Servo workspace/);
   for (const op of ['servo-ws-toggle', 'servo-ws-select-all', 'servo-ws-clear', 'servo-ws-apply', 'servo-ws-release', 'servo-ws-reset', 'servo-ws-assembly']) {
     assert.ok(html.includes(`data-op="${op}"`), op);
   }
-  assert.match(html, /class="servo-card [a-z]+ state-[a-z_]+ selectable selected"[^>]*data-id="1"/);
+  assert.match(html, /class="ws-id selected"[^>]*data-op="servo-ws-toggle" data-id="1"/);
   assert.doesNotMatch(html, /style=/, 'no inline styles (CSP)');
 });
 
@@ -292,7 +292,7 @@ test('default startup: Positions lets you select IDs (buttons and diagram) and o
   assert.match(html, /data-op="servo-ws-toggle" data-id="1"[^>]*>01</);
   assert.ok(!disabledOp(html, 'servo-ws-select-all'), 'Select all is enabled');
   assert.doesNotMatch(html, /class="ws-id[^"]*"[^>]*disabled/, 'ID buttons are enabled');
-  assert.match(html, /class="servo-card [a-z]+ state-[a-z_]+ selectable"[^>]*data-op="servo-ws-toggle"/, 'diagram cards are selectable');
+  assert.match(html, /data-joint-move-table="diagnostics"/, 'shared Move joints table rendered on Joint Test tab');
   assert.doesNotMatch(html, /data-ws-field="pulse"[^>]*disabled/);
   assert.doesNotMatch(html, /data-ws-field="durationMs"[^>]*disabled/);
   // Writes still need an API V2 session; the page shows how to get one right here.

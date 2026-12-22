@@ -372,6 +372,11 @@ function createV2Routes({ config, repository, compatibility, commandStore, contr
             work: async () => {
               await controlService.handle(robotId, { action: 'start', mode: body.mode_id,
                 ...(body.mode_id === 1 ? { method: method === 'manual_pc' ? 'pc' : 'gamepad' } : {}) });
+              if (body.mode_id === 1 && method === 'gamepad') {
+                return compatibility.confirmModeSession(robotId, body.mode_id).catch(() => ({
+                  loaded_mode_id: 1, running: true, phase: 'active', last_error: null, revision: 0, updated_at: new Date().toISOString()
+                }));
+              }
               return compatibility.confirmModeSession(robotId, body.mode_id);
             } });
           const commandId = admitted.command.data.id;

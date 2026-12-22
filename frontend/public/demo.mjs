@@ -159,6 +159,38 @@ export function createDemo() {
         case 'GetPCMovementStatus': return timingSim.pcStatus();
         case 'CenterHead': return { targets: { ...hardware.head_centers }, duration_ms: params[0] ?? 500 };
         case 'GetHeadCalibration': return { centers: { ...hardware.head_centers }, unit: 'microseconds' };
+        case 'SetHeadCalibration': {
+          const tilt = Number(params[0]), pan = Number(params[1]);
+          if (!Number.isInteger(tilt) || tilt < 500 || tilt > 2500 || !Number.isInteger(pan) || pan < 500 || pan > 2500) {
+            throw new Error('Head calibration values must be integers between 500 and 2500 µs');
+          }
+          hardware.head_centers = { servo1: tilt, servo2: pan };
+          return { centers: { ...hardware.head_centers }, unit: 'microseconds' };
+        }
+        case 'StartJointCalibration': return {
+          started: true, demo: true,
+          joints: positions.map((p, i) => ({ servo_id: i + 1, joint_name: `joint_${i + 1}`, reference_pulse: p, sign: 1 }))
+        };
+        case 'PreviewJointPulse': {
+          const [name, pulse] = params;
+          if (typeof name !== 'string' || !name.trim()) throw new Error('joint_name must be a non-empty string');
+          return { joint_name: name, pulse, previewed: true };
+        }
+        case 'SaveJointReference': {
+          if (typeof params[0] !== 'string' || !params[0].trim()) throw new Error('joint_name must be a non-empty string');
+          return { joint_name: params[0], pulse: params[1], saved: true };
+        }
+        case 'TestJointDirection': {
+          const [name, delta = 10] = params;
+          if (typeof name !== 'string' || !name.trim()) throw new Error('joint_name must be a non-empty string');
+          return { joint_name: name, delta, tested: true };
+        }
+        case 'SaveJointDirection': {
+          if (typeof params[0] !== 'string' || !params[0].trim()) throw new Error('joint_name must be a non-empty string');
+          return { joint_name: params[0], sign: params[1], saved: true };
+        }
+        case 'FinishJointCalibration': return { applied: !!params[0], duration_ms: params[1] ?? 3000, finished: true };
+        case 'StartJoystickMode': return { started: true, demo: true };
         case 'DemoTiltNextSet': tiltNextSet = !!params[0]; return { tilt: tiltNextSet }; // demo/test only
         case 'DemoPlaceRobot': demoPlacement = params[0] || null; return { placed: demoPlacement }; // demo/test only
         case 'NetWorkTest': return true;

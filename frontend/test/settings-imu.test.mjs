@@ -28,20 +28,33 @@ test('addresses map to pages and Settings tabs; old /sensors opens IMU Calibrati
   assert.equal(pathFor('settings', 'unknown'), '/settings');
   assert.equal(pathFor('actions'), '/actions');
   assert.deepEqual(pages.map(p => p.id), ['overview', 'control', 'actions', 'vision', 'status', 'settings']);
-  assert.deepEqual(settingsTabs.map(t => t.label), ['General', 'Board connection', 'Camera', 'IMU Calibration']);
+  assert.deepEqual(settingsTabs.map(t => t.label), ['General', 'Board connection', 'Camera', 'IMU Calibration', 'Joint Calibration', 'Servo Setup']);
   assert.deepEqual(routeFromPath('/settings/board-connection'), { page: 'settings', tab: 'board' });
   assert.deepEqual(routeFromPath('/settings/camera'), { page: 'settings', tab: 'camera' });
+  assert.deepEqual(routeFromPath('/settings/joint-calibration'), { page: 'settings', tab: 'joint-calibration' });
+  assert.deepEqual(routeFromPath('/settings/servo-setup'), { page: 'settings', tab: 'servo-setup' });
+  assert.equal(pathFor('settings', 'joint-calibration'), '/settings/joint-calibration');
+  assert.equal(pathFor('settings', 'servo-setup'), '/settings/servo-setup');
 });
 
-test('Settings shows two tab links and marks the open one', () => {
+test('Settings shows tab links, removes Pose Designer link, and renders Joint Calibration wizard', () => {
   const general = renderers.settings(demoState());
   const imu = renderers.settings(demoState({ settingsTab: 'imu' }));
-  for (const html of [general, imu]) {
+  const jc = renderers.settings(demoState({ settingsTab: 'joint-calibration' }));
+  for (const html of [general, imu, jc]) {
     assert.match(html, /href="\/settings" data-nav="settings" data-settings-tab="general"/);
     assert.match(html, /href="\/settings\/imu-calibration" data-nav="settings" data-settings-tab="imu"/);
+    assert.match(html, /href="\/settings\/joint-calibration" data-nav="settings" data-settings-tab="joint-calibration"/);
+    assert.ok(!html.includes('Pose Designer'), 'Pose Designer link removed from Settings');
   }
   assert.match(general, /data-settings-tab="general" class="selected" aria-current="page"/);
   assert.match(imu, /data-settings-tab="imu" class="selected" aria-current="page"/);
+  assert.match(jc, /data-settings-tab="joint-calibration" class="selected" aria-current="page"/);
+  assert.ok(!/ style="/.test(jc), 'strict CSP: no inline styles in Joint Calibration');
+  for (const op of ['jc-start', 'jc-select-joint', 'jc-pulse-nudge', 'jc-save-ref', 'jc-test-dir', 'jc-save-dir', 'jc-finish']) {
+    assert.ok(jc.includes(`data-op="${op}"`), op);
+  }
+  assert.ok(!jc.includes('data-op="jc-preview"'), 'Preview button removed; nudge/slider previews live');
   // General is intentionally reduced to one clear connection panel.
   assert.ok(general.includes('Your connection'));
   for (const text of ['Hardware that fits', 'AI connections', 'Your workspace', 'API coverage']) assert.ok(!general.includes(text), text);

@@ -5,6 +5,7 @@ import { pages, navHtml, icon, esc, format, routeFromPath, pathFor, settingsTabs
 import { createDemo } from './demo.mjs';
 import { sixPoseCheck, canSaveCalibration } from './components/imu-validation.mjs';
 import { liveCheck, dotPercent, calibrationAccel, recordCalibrationStillness, capturedPoses, isSampling, nextStep, currentStep, jobState, jobError, ACTIVE_STATES } from './components/imu-calibration.mjs';
+import { freshJointCalibration, parseJointCalibrationStart, jointNameFor, LEG_JOINT_IDS } from './components/joint-calibration.mjs';
 import { renderers, activityList } from './views.mjs';
 import { createHeldMovement, movementDirection } from './controls/held-movement.mjs';
 import { createMotionQuiet } from './controls/motion-quiet.mjs';
@@ -21,7 +22,7 @@ import { walkingSpeedPanel } from './components/action-timing.mjs';
 import { createBallSelection, freshBallSelection, clearBallSelection, applyBlocker, clickToPoint, contentBox } from './controls/ball-selection.mjs';
 import { createLineSelection, freshLineSelection, lineApplyBlocker } from './controls/line-selection.mjs';
 import { freshCamera, updateDraft, formValues, checkValues, settingsToSend, saveBlocker, readCamera, saveCamera, closePreview, describeCamera, previewIsStale, cameraFromReply } from './controls/camera-settings.mjs';
-import { freshVisionStudio, rgbToOpenCvLab, labRangeFromSample, computeLabMask, currentLabRange } from './controls/vision-studio.mjs';
+import { freshVisionStudio, rgbToOpenCvLab, labRangeFromSample, currentLabRange } from './controls/vision-studio.mjs';
 import { createPoseDesigner, freshDesigner, userActionRecords } from './controls/pose-designer.mjs';
 import { loadBoardChoice, boardCatalog, boardDraft, boardProfile, boardTransport } from './controls/board-choice.mjs';
 import { SEQUENCE_KEY, MAX_STEPS, isAction, cleanSequence, addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, resolveSteps } from './controls/sequence.mjs';
@@ -74,8 +75,11 @@ const state = {
   statusTab: routeFromPath(location.pathname).page === 'status' ? routeFromPath(location.pathname).tab : 'positions',
   actionsTab: routeFromPath(location.pathname).tab === 'pose-designer' ? 'pose-designer' : 'library', catalog: [], robots: [], robot: null, hardware: null,
   positions: [], imu: null, recovery: null, demo: false, demoClient: null, gateway: false,
-  busy: false, polling: false, epoch: 0, revision: 0, latency: null, syncedAt: null,
+  busy: false, polling: false, epoch: 0, revision: 0, latency: null, latencyHistory: [], syncedAt: null,
+  imuAngles: null, imuAnglesHistory: { roll: [], pitch: [], yaw: [] }, imuYaw: 0, imuYawAt: null,
   selectedServo: 1, servoDraft: null, stepSize: 'small', modelView: 'front',
+  jointTest: { viewFilter: 'all', jogMode: false },
+  jointCalibration: freshJointCalibration(),
   // Actions → Sequence (controls/sequence.mjs): action shortcuts played in a row; this browser only.
   // Settings → Board connection: controller board chosen in this browser (no Pi API yet).
   boardChoice: loadBoardChoice(),
@@ -418,7 +422,7 @@ const robotPath = suffix => `/api/robots/${encodeURIComponent(state.robot.id)}/$
 // Phase 4 step 2: the read goes through the V2 bridge, which uses V2 only in mode
 // 'v2' and otherwise sends the same V1 request as before (at most one V1 fallback
 // read after a failed V2 read, and only while a read is still wanted).
-const servoReadWanted = () => state.page === 'status' && state.statusTab === 'positions' && active() && !document.hidden && !state.busy && !busQuiet();
+const servoReadWanted = () => state.page === 'status' && ['positions', 'joint-test'].includes(state.statusTab) && active() && !document.hidden && !state.busy && !busQuiet();
 const servoPoller = createServoStatusPoller({
   state,
   wanted: servoReadWanted,
@@ -431,8 +435,9 @@ const servoPoller = createServoStatusPoller({
       v1Read: ids => requestApi(path, { method: 'POST', timeout: 30000, body: JSON.stringify({ ids }) })
     });
   },
-  changed: () => { if (state.page === 'status' && state.statusTab === 'positions' && !root.contains(document.activeElement?.closest?.('input,select,textarea'))) render(); }
+  changed: () => { if (state.page === 'status' && ['positions', 'joint-test'].includes(state.statusTab) && !root.contains(document.activeElement?.closest?.('input,select,textarea'))) render(); }
 });
+servoPoller.setLive(false);
 
 // ---- Status → Set ID: isolated single-servo ID change (controls/servo-setup.mjs) ----
 // Asked every time Get Status is pressed. Closing the dialog is "not confirmed".
@@ -473,12 +478,53 @@ const servoWorkspace = createServoWorkspace({
   state,
   send: request => v2.servoWorkspace({ robotId: state.robot?.id, ...request }),
   confirm: request => poseConfirm(request),
-  changed: () => { if (state.page === 'status' && state.statusTab === 'positions' && !root.contains(document.activeElement?.closest?.('input:not([type=radio]),select,textarea'))) render(); }
+  changed: () => { if (state.page === 'status' && ['positions', 'joint-test'].includes(state.statusTab) && !root.contains(document.activeElement?.closest?.('input:not([type=radio]),select,textarea'))) render(); }
 });
 const SERVO_WORKSPACE_LABELS = { 'servo-ws-apply': 'Move selected servos', 'servo-ws-release': 'Release servo torque', 'servo-ws-reset': 'Reset initial pose', 'servo-ws-assembly': 'Assembly pose' };
 const SERVO_WORKSPACE_TASKS = { 'servo-ws-apply': 'applyPulses', 'servo-ws-release': 'releaseTorque', 'servo-ws-reset': 'resetPose', 'servo-ws-assembly': 'assemblyPose' };
 // Same busy rules as runWrite (the page is busy, so the position readback pauses),
 // but a cancelled confirmation is logged as nothing sent.
+async function moveJointTestServo(id, target) {
+  if (!active() || state.busy || !state.jointTest?.jogMode) return;
+  const hw = state.hardware?.servos?.[id];
+  const min = Number.isFinite(hw?.limit_min) ? hw.limit_min : 0;
+  const max = Number.isFinite(hw?.limit_max) ? hw.limit_max : 1000;
+  const val = Math.max(min, Math.min(max, Math.round(Number(target))));
+  if (!Number.isFinite(val)) return;
+  try {
+    await command('SetBusServoPulse', [200, 1, id, val]);
+    const ts = Date.now();
+    if (Array.isArray(state.positions)) { state.positions[id - 1] = val; state.positionsAt = ts; }
+    if (state.servoStatus?.byId?.[id]) state.servoStatus.byId[id] = { ...state.servoStatus.byId[id], state: 'ok', position: val };
+    const out = root.querySelector(`[data-pose-measured="${id}"]`);
+    if (out) out.textContent = String(val);
+    const slider = root.querySelector(`[data-joint-move-slider="${id}"]`);
+    if (slider) slider.value = String(val);
+  } catch (error) { failure(error); }
+}
+function stepJointTestServo(id, delta) {
+  if (!active() || state.busy || !state.jointTest?.jogMode || !Number.isFinite(delta)) return;
+  const cur = Number.isFinite(state.positions?.[id - 1])
+    ? state.positions[id - 1]
+    : state.servoStatus?.byId?.[id]?.state === 'ok' ? state.servoStatus.byId[id].position : null;
+  if (!Number.isFinite(cur)) return;
+  return moveJointTestServo(id, cur + delta);
+}
+async function previewJointCalPulse(target) {
+  const jc = state.jointCalibration || freshJointCalibration();
+  if (!active() || state.busy || !jc.active) return;
+  const id = Number(jc.selectedId) || 1;
+  const name = jointNameFor(jc, id);
+  const pulse = Math.max(0, Math.min(1000, Math.round(Number(target) ?? 500)));
+  state.jointCalibration = { ...jc, pulse };
+  const r = $('#jc-pulse-range'), n = $('#jc-pulse-input');
+  if (r) r.value = String(pulse);
+  if (n) n.value = String(pulse);
+  try {
+    await command('PreviewJointPulse', [name, pulse]);
+    if (Array.isArray(state.positions)) { state.positions[id - 1] = pulse; state.positionsAt = Date.now(); }
+  } catch (error) { failure(error); }
+}
 async function servoWorkspaceWrite(op) {
   const label = SERVO_WORKSPACE_LABELS[op];
   if (state.demo) { toast('The Servo Workspace is not available in demo mode.'); return; }
@@ -716,7 +762,8 @@ function render() {
   syncCalibrationTimer();
   servoPoller.sync();      // Status → Positions polling starts/stops with the page
   syncJoystickTimer();     // Gamepad tab: saved vs applied durations
-  syncVisionLoops();       // Vision Studio: mask/split canvas + dry-run detection loops
+  syncVisionLoops();       // Vision Studio: dry-run detection loop
+  paintVisionCaptures();   // Vision Studio: paint captured thumbnails onto canvases (CSP-safe)
   loadPageData();          // board connection / servo count / joystick timing, once per connection
   // Try once per connection when Control is opened. A failed camera can be retried
   // with Start camera; it must never block the rest of the controls indefinitely.
@@ -739,7 +786,12 @@ function navigate(id, push = true, tab = null) {
   }
   state.page = id;
   if (id === 'settings') state.settingsTab = settingsTabs.some(t => t.id === tab) ? tab : 'general';
-  if (id === 'status') state.statusTab = statusTabs.some(t => t.id === tab) ? tab : 'positions';
+  if (id === 'status') {
+    state.statusTab = statusTabs.some(t => t.id === tab) ? tab : 'positions';
+    if (['positions', 'joint-test'].includes(state.statusTab) && active() && !state.servoStatus.readAt) {
+      servoPoller.refresh();
+    }
+  }
   if (id === 'actions') state.actionsTab = actionsTabs.some(t => t.id === tab) ? tab : 'library';
   const path = pathFor(id, currentTab(id));
   if (push && location.pathname !== path) history.pushState({}, '', path);
@@ -765,7 +817,10 @@ function updateSensorDom() {
   });
   if ($('#actual-position')) $('#actual-position').innerHTML = `${format(state.positions[state.selectedServo - 1], 0)}<small>ticks</small>`;
   const pd = state.poseDesigner;
-  const jogAllowed = !!pd?.jogMode && !state.busy && !pd?.activity && !pd?.running && !state.demo && active() && hasCommand(state.catalog, 'SetBusServoPulse', state.hardware);
+  const isJointTest = state.page === 'status' && state.statusTab === 'joint-test';
+  const jogAllowed = isJointTest
+    ? !!state.jointTest?.jogMode && !state.busy && active() && (state.demo || hasCommand(state.catalog, 'SetBusServoPulse', state.hardware))
+    : !!pd?.jogMode && !state.busy && !pd?.activity && !pd?.running && !state.demo && active() && hasCommand(state.catalog, 'SetBusServoPulse', state.hardware);
   $$('[data-pose-measured]').forEach(el => {
     const id = Number(el.dataset.poseMeasured);
     const live = state.positions[id - 1];
@@ -795,6 +850,8 @@ function updateSensorDom() {
     const inc = root.querySelector(`[data-pose-step-inc="${id}"]`);
     if (dec) { const off = !jogAllowed || out || rounded <= min; dec.dataset.initialDisabled = String(off); dec.disabled = off; }
     if (inc) { const off = !jogAllowed || out || rounded >= max; inc.dataset.initialDisabled = String(off); inc.disabled = off; }
+    const slider = root.querySelector(`[data-joint-move-slider="${id}"]`);
+    if (slider && document.activeElement !== slider) slider.value = String(Math.max(min, Math.min(max, rounded)));
   });
   $$('[data-pose-dot-id]').forEach(dot => {
     const id = Number(dot.dataset.poseDotId);
@@ -810,7 +867,7 @@ function updateSensorDom() {
 }
 function $$(selector) { return [...document.querySelectorAll(selector)]; }
 
-async function telemetry({ rerender = false } = {}) {
+async function telemetry({ rerender = false, includeServos = false } = {}) {
   // While the body moves (held key, button action or Gamepad control), joint reads would
   // share the servo bus with the gait; the fall-recovery status has its own poll (recoveryTick).
   if (!active() || state.polling || busQuiet()) return;
@@ -818,9 +875,9 @@ async function telemetry({ rerender = false } = {}) {
   const methods = ['GetBusServosPulse', 'GetIMUData', 'GetAutoStandUpStatus'];
   const work = (async () => {
   try {
-    // On Status the bus is read by the Status poller; on Pose Designer pause background reads
-    // only while a write/capture is active so live joint values still update while posing by hand.
-    const skip = m => m === 'GetBusServosPulse' && (state.page === 'status' || (poseDesignerOpen() && (state.busy || !!state.poseDesigner?.activity)));
+    // Never poll servo positions on the background timer — only read them when explicitly
+    // requested (on connect, on manual refresh, or right after the robot stops).
+    const skip = m => m === 'GetBusServosPulse' && (!includeServos || (poseDesignerOpen() && (state.busy || !!state.poseDesigner?.activity)));
     const results = await Promise.allSettled(methods.map(m => skip(m) ? Promise.resolve(null) : hasCommand(state.catalog, m, state.hardware)
       ? (m === 'GetAutoStandUpStatus' ? recoveryCommand(m) : command(m, m === 'GetBusServosPulse' ? ['angularReadback'] : []))
       : Promise.reject(new Error('Unsupported'))));
@@ -831,12 +888,35 @@ async function telemetry({ rerender = false } = {}) {
     else state.positions = [];
     if (results[1].status === 'fulfilled') {
       state.imu = results[1].value;
-      imuAxes(state.imu).accel.forEach((value, i) => { if (Number.isFinite(value) && state.history[i]) { state.history[i].push(value); state.history[i] = state.history[i].slice(-36); } });
+      const axes = imuAxes(state.imu);
+      axes.accel.forEach((value, i) => { if (Number.isFinite(value) && state.history[i]) { state.history[i].push(value); state.history[i] = state.history[i].slice(-36); } });
+      const [ax, ay, az] = axes.accel;
+      const gz = axes.gyro[2];
+      if ([ax, ay, az].every(Number.isFinite)) {
+        const roll = Math.atan2(ay, az) * 180 / Math.PI;
+        const pitch = Math.atan2(-ax, Math.hypot(ay, az)) * 180 / Math.PI;
+        const nowMs = Date.now();
+        if (Number.isFinite(gz)) {
+          if (state.imuYawAt !== null) {
+            const dt = Math.min(5, Math.max(0, (nowMs - state.imuYawAt) / 1000));
+            if (Math.abs(gz) > 0.05) state.imuYaw = ((state.imuYaw + gz * dt + 180) % 360 + 360) % 360 - 180;
+          }
+          state.imuYawAt = nowMs;
+        }
+        const yaw = Number.isFinite(gz) ? state.imuYaw : 0;
+        state.imuAngles = { roll, pitch, yaw };
+        state.imuAnglesHistory = {
+          roll: [...state.imuAnglesHistory.roll, roll].slice(-30),
+          pitch: [...state.imuAnglesHistory.pitch, pitch].slice(-30),
+          yaw: [...state.imuAnglesHistory.yaw, yaw].slice(-30)
+        };
+      }
       state.syncedAt = Date.now();
-    } else state.imu = null;
+    } else { state.imu = null; state.imuAngles = null; }
     state.recovery = results[2].status === 'fulfilled' ? results[2].value : null;
     if (recoveryMonitor.apply(state.recovery)) rerender = true;
     state.latency = results.some(r => r.status === 'fulfilled') ? state.demo ? 18 : Math.round(performance.now() - started) : null;
+    if (Number.isFinite(state.latency)) state.latencyHistory = [...state.latencyHistory, state.latency].slice(-30);
     const poseLiveOnly = poseDesignerOpen();
     if (rerender || (!poseLiveOnly && (hadPositions !== (state.positions.length > 0) || hadImu !== !!state.imu)) || (state.page === 'overview' && !root.contains(document.activeElement))) render();
     else { updateChrome(); updateSensorDom(); }
@@ -874,7 +954,7 @@ const apiSession = createSessionController({
     state.apiSession = view;
     // Status → Positions shows the same session panel while the Servo Workspace needs
     // API V2; render() there re-reads v2.status() so signing in enables its writes.
-    if ((state.page === 'settings' && state.settingsTab === 'general') || (state.page === 'status' && state.statusTab === 'positions')) render();
+    if ((state.page === 'settings' && state.settingsTab === 'general') || (state.page === 'status' && ['positions', 'joint-test'].includes(state.statusTab))) render();
     if (view.phase === 'signed_in' && was !== 'signed_in') registry().catch(() => {}); // robot list over V2
   }
 });
@@ -931,6 +1011,7 @@ async function stopAction() {
     stop: true,
     message: () => stopped?.route === 'v2' ? 'Stop accepted by API V2 (hold). Its confirmation is shown in the sidebar.' : 'Stop requests accepted. The latest servo target may still be finishing.'
   });
+  telemetry({ rerender: true, includeServos: true }).catch(() => {});
 }
 // The unchanged V1 global Stop (default, and whenever V2 is not used for this press).
 async function v1StopAction(manualToken) {
@@ -1213,10 +1294,8 @@ function closeCameraPreview() {
   }, { message: 'Close camera preview request accepted.' });
 }
 
-// ---- Vision Studio: LAB calibration, eyedropper, split mask, snapshot, recording, head & camera config ----
-let visionMaskTimer = null, visionMaskBusy = false, visionDetectTimer = null, visionDetectBusy = false;
-let visionRecorder = null, visionRecChunks = [], visionRecTimer = null, visionRecCanvas = null;
-let visionLastFrameAt = 0;
+// ---- Vision Studio: LAB calibration, eyedropper, countdown snapshot, preview, head & camera config ----
+let visionDetectTimer = null, visionDetectBusy = false;
 
 function drawDemoVisionCanvas(canvas) {
   const ctx = canvas.getContext('2d');
@@ -1261,53 +1340,6 @@ async function loadVisionLab() {
   } finally { v.labLoading = false; }
 }
 
-function renderVisionMaskFrame(frame) {
-  const v = state.visionStudio;
-  const canvas = $('#vision-mask-canvas');
-  if (canvas && v.maskMode !== 'single') {
-    const w = 320, h = Math.max(180, Math.round((frame.height / Math.max(1, frame.width)) * 320));
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(frame.source, 0, 0, w, h);
-    const imgData = ctx.getImageData(0, 0, w, h);
-    const { min, max } = currentLabRange(state);
-    const maskBytes = computeLabMask(imgData.data, w, h, min, max);
-    const maskImg = new ImageData(maskBytes, w, h);
-    if (v.maskMode === 'mask') {
-      ctx.putImageData(maskImg, 0, 0);
-    } else {
-      const splitX = Math.round((Math.max(0, Math.min(100, v.splitPos)) / 100) * w);
-      const tmp = document.createElement('canvas'); tmp.width = w; tmp.height = h;
-      tmp.getContext('2d').putImageData(maskImg, 0, 0);
-      ctx.drawImage(tmp, splitX, 0, w - splitX, h, splitX, 0, w - splitX, h);
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillRect(Math.max(0, splitX - 1), 0, 2, h);
-    }
-  }
-  if (v.recording && visionRecCanvas) {
-    const rctx = visionRecCanvas.getContext('2d');
-    rctx.drawImage(frame.source, 0, 0, visionRecCanvas.width, visionRecCanvas.height);
-  }
-  const t = performance.now();
-  if (visionLastFrameAt) {
-    const fps = 1000 / Math.max(1, t - visionLastFrameAt);
-    v.fps = v.fps ? v.fps * 0.7 + fps * 0.3 : fps;
-    const stat = $('#vision-fps-stat'); if (stat) stat.textContent = `${v.fps.toFixed(0)} FPS`;
-  }
-  visionLastFrameAt = t;
-}
-
-async function visionMaskStep() {
-  if (visionMaskBusy || document.hidden || state.page !== 'vision' || !state.preview) return;
-  visionMaskBusy = true;
-  let frame = null;
-  try {
-    frame = await fetchVisionFrame();
-    renderVisionMaskFrame(frame);
-  } catch { /* transient snapshot error; next tick retries */ }
-  finally { frame?.close?.(); visionMaskBusy = false; }
-}
-
 async function visionDetectStep() {
   const v = state.visionStudio;
   if (visionDetectBusy || document.hidden || state.page !== 'vision' || !state.preview || !v.detectOverlay) return;
@@ -1340,91 +1372,164 @@ async function visionDetectStep() {
 }
 
 function stopVisionLoops() {
-  if (visionMaskTimer) { clearInterval(visionMaskTimer); visionMaskTimer = null; }
   if (visionDetectTimer) { clearInterval(visionDetectTimer); visionDetectTimer = null; }
-  if (visionRecorder && visionRecorder.state !== 'inactive') { try { visionRecorder.stop(); } catch {} }
-  if (visionRecTimer) { clearInterval(visionRecTimer); visionRecTimer = null; }
-  visionLastFrameAt = 0;
+  if (visionLabTimer) { clearTimeout(visionLabTimer); visionLabTimer = null; }
+  visionLabPending = false;
+  state.visionStudio.countdown = null;
 }
 
-function syncVisionLoops() {
-  const v = state.visionStudio;
-  const onVision = state.page === 'vision' && active() && state.preview;
-  const needFrames = onVision && (v.maskMode !== 'single' || v.recording);
-  if (needFrames && !visionMaskTimer) {
-    visionMaskStep();
-    visionMaskTimer = setInterval(visionMaskStep, 180);
-  } else if (!needFrames && visionMaskTimer) {
-    clearInterval(visionMaskTimer); visionMaskTimer = null; visionLastFrameAt = 0;
-  }
-  const needDetect = onVision && v.detectOverlay;
-  if (needDetect && !visionDetectTimer) {
-    visionDetectStep();
-    visionDetectTimer = setInterval(visionDetectStep, 700);
-  } else if (!needDetect && visionDetectTimer) {
-    clearInterval(visionDetectTimer); visionDetectTimer = null;
-  }
-}
+function syncVisionLoops() {}
 
 async function captureVisionSnapshot() {
-  if (!active() || !state.preview) return;
-  let frame = null;
+  const v = state.visionStudio;
+  if (!active() || !state.preview || Number.isInteger(v.countdown)) return;
+  const epoch = state.epoch;
   try {
-    frame = await fetchVisionFrame();
-    const url = URL.createObjectURL(frame.blob);
-    const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    const name = `snapshot-${Date.now()}.jpg`;
-    state.visionStudio.captures = [
-      { id: crypto.randomUUID(), kind: 'image', url, name, at: stamp, width: frame.width, height: frame.height },
-      ...state.visionStudio.captures
-    ].slice(0, 12);
-    toast('Snapshot saved to Captures.');
+    for (const n of [1, 2, 3]) {
+      if (state.page !== 'vision' || !state.preview || epoch !== state.epoch) { v.countdown = null; return; }
+      v.countdown = n;
+      render();
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
+    v.countdown = null;
+    if (state.page !== 'vision' || !state.preview || epoch !== state.epoch) { render(); return; }
+    let frame = null;
+    try {
+      frame = await fetchVisionFrame();
+      const snapCanvas = document.createElement('canvas');
+      snapCanvas.width = frame.width; snapCanvas.height = frame.height;
+      snapCanvas.getContext('2d').drawImage(frame.source, 0, 0, frame.width, frame.height);
+      const url = URL.createObjectURL(frame.blob);
+      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const name = `snapshot-${Date.now()}.jpg`;
+      v.captures = [
+        { id: crypto.randomUUID(), kind: 'image', url, name, at: stamp, width: frame.width, height: frame.height, canvas: snapCanvas },
+        ...v.captures
+      ].slice(0, 12);
+      v.tab = 'captures';
+      toast('Snapshot saved to Captures.');
+      render();
+    } finally { frame?.close?.(); }
+  } catch (error) {
+    v.countdown = null;
+    failure(error);
     render();
-  } catch (error) { failure(error); }
-  finally { frame?.close?.(); }
+  }
 }
 
-async function toggleVisionRecording() {
-  const v = state.visionStudio;
-  if (v.recording) {
-    v.recording = false;
-    if (visionRecTimer) { clearInterval(visionRecTimer); visionRecTimer = null; }
-    if (visionRecorder && visionRecorder.state !== 'inactive') visionRecorder.stop();
-    render();
+function paintVisionCaptures() {
+  if (state.page !== 'vision') return;
+  for (const item of state.visionStudio?.captures || []) {
+    if (!item.canvas) continue;
+    const target = root.querySelector(`[data-capture-canvas="${CSS.escape(item.id)}"]`);
+    if (!target) continue;
+    target.width = item.width || item.canvas.width || 320;
+    target.height = item.height || item.canvas.height || 240;
+    target.getContext('2d')?.drawImage(item.canvas, 0, 0, target.width, target.height);
+  }
+}
+
+function previewVisionCapture(id) {
+  const item = state.visionStudio.captures.find(c => c.id === id);
+  if (!item) return;
+  const w = item.width || 640, h = item.height || 480;
+  openEditor('Snapshot preview',
+    `<div class="vs-preview-wrap">
+      <canvas class="vs-preview-img" id="vs-preview-canvas" width="${w}" height="${h}" aria-label="${esc(item.name)}"></canvas>
+      <div class="vs-preview-info mono">${esc(item.name)} · ${w} × ${h} · ${esc(item.at)}</div>
+      <div class="dialog-footer">
+        <button class="button" type="button" data-close-dialog>Close</button>
+        <a class="button primary" href="${esc(item.url)}" download="${esc(item.name)}">${icon('download')} Download</a>
+      </div>
+    </div>`,
+    () => { $('#editor-dialog').close(); });
+  const canvas = $('#vs-preview-canvas');
+  if (canvas && item.canvas) canvas.getContext('2d')?.drawImage(item.canvas, 0, 0, w, h);
+}
+
+let visionLabTimer = null, visionLabInFlight = false, visionLabPending = false;
+
+function scheduleVisionLabSync() {
+  if (!active() || state.page !== 'vision') return;
+  if (!(state.visionStudio?.labMask && state.robotMode === 9 && state.controlRunning)) return;
+  if (visionLabTimer) clearTimeout(visionLabTimer);
+  visionLabTimer = setTimeout(() => {
+    visionLabTimer = null;
+    flushVisionLabSync();
+  }, 220);
+}
+
+async function flushVisionLabSync() {
+  if (!active() || state.busy || state.page !== 'vision' || !(state.visionStudio?.labMask && state.robotMode === 9 && state.controlRunning)) return;
+  if (visionLabInFlight) { visionLabPending = true; return; }
+  visionLabInFlight = true;
+  visionLabPending = false;
+  const epoch = state.epoch;
+  const { color, min, max } = currentLabRange(state);
+  try {
+    await command('SetLABValue', [{ color, min, max }]);
+  } catch { /* silent during slider scrub; explicit Apply/Save reports errors */ }
+  finally {
+    visionLabInFlight = false;
+    if (visionLabPending && epoch === state.epoch) {
+      visionLabPending = false;
+      flushVisionLabSync();
+    }
+  }
+}
+
+async function ensureVisionLabMode(guard) {
+  if (state.robotMode === 9 && state.controlRunning) return;
+  if (state.demo) {
+    state.robotMode = 9;
+    state.behaviorMode = 9;
+    state.controlRunning = true;
     return;
   }
-  if (typeof MediaRecorder === 'undefined') { toast('Video recording is not supported in this browser.', 'error'); return; }
-  visionRecCanvas = document.createElement('canvas'); visionRecCanvas.width = 640; visionRecCanvas.height = 480;
-  visionRecChunks = [];
-  const stream = visionRecCanvas.captureStream(10);
-  const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm';
-  visionRecorder = new MediaRecorder(stream, { mimeType });
-  visionRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) visionRecChunks.push(e.data); };
-  visionRecorder.onstop = () => {
-    const blob = new Blob(visionRecChunks, { type: 'video/webm' });
-    if (blob.size > 0) {
-      const url = URL.createObjectURL(blob);
-      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      state.visionStudio.captures = [
-        { id: crypto.randomUUID(), kind: 'video', url, name: `clip-${Date.now()}.webm`, at: stamp, width: 640, height: 480 },
-        ...state.visionStudio.captures
-      ].slice(0, 12);
-      state.visionStudio.tab = 'captures';
-      toast('Clip saved to Captures.');
-    }
-    visionRecChunks = []; visionRecorder = null; visionRecCanvas = null;
-    v.recording = false; v.recordSec = 0;
-    render();
-  };
-  v.recording = true; v.recordSec = 0;
-  visionRecorder.start();
-  visionRecTimer = setInterval(() => {
-    v.recordSec++;
-    const btn = root.querySelector('[data-op="vision-record"]');
-    if (btn) btn.textContent = `■ Stop (${v.recordSec}s)`;
-    if (v.recordSec >= 30) toggleVisionRecording();
-  }, 1000);
-  render();
+  await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/control`, {
+    method: 'POST', timeout: 15000, body: JSON.stringify({ action: 'start', mode: 9 })
+  });
+  guard?.();
+  state.robotMode = 9;
+  state.behaviorMode = 9;
+  state.controlRunning = true;
+  state.modeOwned = true;
+  startHeartbeat();
+  if (!state.streamUrl) {
+    const links = await command('GetCameraStreamUrl').catch(() => null);
+    guard?.();
+    const url = safeCameraUrl(links?.stream_url, state.robot.ip);
+    if (url) { state.streamUrl = url; state.preview = true; state.cameraError = false; }
+  }
+}
+
+async function stopVisionLabModeAndReopen(guard) {
+  if (visionLabTimer) { clearTimeout(visionLabTimer); visionLabTimer = null; }
+  visionLabPending = false;
+  stopHeartbeat();
+  if (!state.demo) {
+    await requestApi(`/api/robots/${encodeURIComponent(state.robot.id)}/control`, {
+      method: 'POST', timeout: 15000, body: JSON.stringify({ action: 'stop' })
+    });
+    guard?.();
+  }
+  state.controlRunning = false;
+  state.modeOwned = false;
+  state.visionStudio.labMask = false;
+  const result = await command('StartCameraPreview'); guard?.();
+  if (!state.demo) {
+    const links = result?.stream_url ? result : await command('GetCameraStreamUrl'); guard?.();
+    const url = safeCameraUrl(links?.stream_url, state.robot.ip);
+    if (url) state.streamUrl = url;
+  }
+  state.cameraError = false;
+  state.preview = true;
+}
+
+function exitVisionLabMask() {
+  return runWrite('Exit LAB Mask', async guard => {
+    await stopVisionLabModeAndReopen(guard);
+  }, { stop: true, message: 'Returned to normal color camera view.' });
 }
 
 async function sampleVisionEyedropper(event) {
@@ -1434,8 +1539,11 @@ async function sampleVisionEyedropper(event) {
   const media = stage.querySelector('#vision-mask-canvas:not(.vs-hidden), #camera-feed:not(.vs-hidden)') || stage;
   const naturalW = media.naturalWidth || media.width || 640;
   const naturalH = media.naturalHeight || media.height || 480;
-  const pt = clickToPoint(stage.getBoundingClientRect(), naturalW, naturalH, event.clientX, event.clientY);
+  const rect = stage.getBoundingClientRect();
+  const pt = clickToPoint(rect, naturalW, naturalH, event.clientX, event.clientY);
   if (!pt) return;
+  const viewX = rect.width ? Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) : pt.x;
+  const viewY = rect.height ? Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) : pt.y;
   const nx = v.flipH ? 1 - pt.x : pt.x;
   const ny = v.flipV ? 1 - pt.y : pt.y;
   let frame = null;
@@ -1446,13 +1554,19 @@ async function sampleVisionEyedropper(event) {
     ctx.drawImage(frame.source, 0, 0);
     const px = Math.max(0, Math.min(frame.width - 1, Math.round(nx * (frame.width - 1))));
     const py = Math.max(0, Math.min(frame.height - 1, Math.round(ny * (frame.height - 1))));
-    const d = ctx.getImageData(px, py, 1, 1).data;
-    const rgb = [d[0], d[1], d[2]];
-    const lab = rgbToOpenCvLab(d[0], d[1], d[2]);
+    // Average a 3x3 neighborhood around the clicked pixel to avoid single-pixel JPEG noise.
+    const x0 = Math.max(0, px - 1), y0 = Math.max(0, py - 1);
+    const sw = Math.min(frame.width - x0, px + 2 - x0), sh = Math.min(frame.height - y0, py + 2 - y0);
+    const data = ctx.getImageData(x0, y0, sw, sh).data;
+    let rSum = 0, gSum = 0, bSum = 0;
+    const count = Math.max(1, sw * sh);
+    for (let i = 0; i < data.length; i += 4) { rSum += data[i]; gSum += data[i + 1]; bSum += data[i + 2]; }
+    const rgb = [Math.round(rSum / count), Math.round(gSum / count), Math.round(bSum / count)];
+    const lab = rgbToOpenCvLab(rgb[0], rgb[1], rgb[2]);
     const range = labRangeFromSample(lab);
     const color = state.labColor || 'red';
     state.labValues = { ...state.labValues, [color]: range };
-    v.sampled = { rgb, lab, x: nx, y: ny };
+    v.sampled = { rgb, lab, x: nx, y: ny, viewX, viewY };
     v.eyedropper = false;
     v.tab = 'lab';
     toast(`Sampled RGB(${rgb.join(', ')}) → LAB(${lab.join(', ')}) for ${color}.`);
@@ -1493,10 +1607,40 @@ async function applyVisionCameraSettings() {
 async function moveVisionHead(axis, target) {
   if (!active() || state.busy) return;
   const val = Math.max(500, Math.min(2500, Math.round(Number(target) || 1500)));
+  const slider = $(`#vision-head-${axis}`);
+  const out = $(`#vision-head-${axis}-val`);
+  if (slider) slider.value = String(val);
+  if (out) out.textContent = String(val);
   try {
     await command('set_pwm_servo', [150, 1, axis === 'pan' ? 2 : 1, val]);
     state[axis === 'pan' ? 'headPan' : 'headTilt'] = val;
+    updateHeadTarget();
   } catch (error) { failure(error); }
+}
+
+function stepVisionHead(axis, delta) {
+  if ((axis !== 'pan' && axis !== 'tilt') || !Number.isFinite(delta)) return;
+  const fallback = state.hardware?.head_centers?.[axis === 'pan' ? 'servo2' : 'servo1'] ?? 1500;
+  const current = Number.isInteger(state[axis === 'pan' ? 'headPan' : 'headTilt']) ? state[axis === 'pan' ? 'headPan' : 'headTilt'] : fallback;
+  return moveVisionHead(axis, current + delta);
+}
+
+function setVisionHeadCenter() {
+  const clamp = v => Math.max(500, Math.min(2500, Math.round(v)));
+  const tilt = clamp(Number.isInteger(state.headTilt) ? state.headTilt : (state.hardware?.head_centers?.servo1 ?? 1500));
+  const pan = clamp(Number.isInteger(state.headPan) ? state.headPan : (state.hardware?.head_centers?.servo2 ?? 1500));
+  let savedTilt = tilt, savedPan = pan;
+  return runWrite('Set head center', async () => {
+    const result = await command('SetHeadCalibration', [tilt, pan]);
+    savedTilt = Number.isInteger(result?.centers?.servo1) ? result.centers.servo1 : tilt;
+    savedPan = Number.isInteger(result?.centers?.servo2) ? result.centers.servo2 : pan;
+    if (state.hardware) {
+      state.hardware = { ...state.hardware, head_centers: { ...(state.hardware.head_centers || {}), servo1: savedTilt, servo2: savedPan } };
+    }
+    state.headTilt = savedTilt;
+    state.headPan = savedPan;
+    updateHeadTarget();
+  }, { message: () => `Head center saved (Pan ${savedPan}, Tilt ${savedTilt} µs).` });
 }
 // Mode 1 (Manual PC and Gamepad) now uses the Walking speed popover instead of the
 // legacy inline duration table, so no background joystick duration polling is needed.
@@ -1529,8 +1673,8 @@ function loadPageData() {
     && state.poseDesigner.actionsEpoch !== state.epoch && !state.poseDesigner.actionsLoading) {
     queueMicrotask(() => poseDesigner.refreshList().catch(() => {}));
   }
-  if (state.page === 'status' && state.statusTab === 'servo-count' && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
-    loadServoCount().catch(() => {}).finally(() => { if (state.page === 'status' && !state.busy) render(); });
+  if (boardOpen && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
+    loadServoCount().catch(() => {}).finally(() => { if (state.page === 'settings' && state.settingsTab === 'board' && !state.busy) render(); });
   }
   // The walking speed panel reads this getter.
   if (speedPanelOpen() && !bodyMoving() && state.joystickTiming.epoch !== state.epoch && !state.joystickTiming.loading
@@ -1601,7 +1745,7 @@ async function selectRobot(id) {
   const robot = state.robots.find(r => r.id === id && r.status === 'online'); if (!robot) return;
   resetRobotPages();
   recoveryMonitor.reset(); // a new robot starts with no recovery or approval state
-  stopHeartbeat(); state.epoch++; state.cameraAttempted = false; state.cameraError = false; state.robot = robot; state.demo = false; state.hardware = null; state.positions = []; state.imu = null; state.recovery = null; state.preview = false; state.streamUrl = null; state.modeOwned = false; state.servoDraft = null; resetCalibration(); state.latency = null; state.syncedAt = null;
+  stopHeartbeat(); state.epoch++; state.cameraAttempted = false; state.cameraError = false; state.robot = robot; state.demo = false; state.hardware = null; state.positions = []; state.imu = null; state.imuAngles = null; state.imuAnglesHistory = { roll: [], pitch: [], yaw: [] }; state.imuYaw = 0; state.imuYawAt = null; state.recovery = null; state.preview = false; state.streamUrl = null; state.modeOwned = false; state.servoDraft = null; resetCalibration(); state.latency = null; state.latencyHistory = []; state.syncedAt = null;
   const epoch = state.epoch; $('#connection-dialog').close(); v2.selectRobot(robot.id); render();
   try {
     const hardware = await command('GetHardwareConfig');
@@ -1616,7 +1760,7 @@ async function selectRobot(id) {
       } catch { /* A robot without an active calibration can still be connected. */ }
     }
     if (epoch !== state.epoch) return;
-    state.selectedServo = 1; log('Robot connected', robot.ip); render(); await telemetry({ rerender: true });
+    state.selectedServo = 1; log('Robot connected', robot.ip); render(); await telemetry({ rerender: true, includeServos: true });
     modeController.status().catch(() => {});
     if (epoch === state.epoch) syncModeSession(); // the robot may already run a mode (page reload)
   } catch (error) { failure(error); render(); }
@@ -1628,18 +1772,19 @@ async function toggleDemo() {
   if (state.busy || state.modeOwned) { toast('Finish the active request or stop the behavior first.'); return; }
   recoveryMonitor.reset(); // demo on/off starts with no recovery or approval state
   resetRobotPages();
-  state.epoch++; stopHeartbeat(); state.demo = !state.demo; state.preview = false; state.streamUrl = null; state.positions = []; state.imu = null; state.recovery = null; state.servoDraft = null; state.syncedAt = null; state.latency = null; resetCalibration(); state.lastAction = null;
+  state.epoch++; stopHeartbeat(); state.demo = !state.demo; state.preview = false; state.streamUrl = null; state.positions = []; state.imu = null; state.imuAngles = null; state.imuAnglesHistory = { roll: [], pitch: [], yaw: [] }; state.imuYaw = 0; state.imuYawAt = null; state.recovery = null; state.servoDraft = null; state.syncedAt = null; state.latency = null; state.latencyHistory = []; resetCalibration(); state.lastAction = null;
   if (state.demo) { state.demoClient = createDemo(); state.hardware = structuredClone(state.demoClient.hardware); state.robot = state.demoClient.robot; }
   else { state.robot = null; state.hardware = null; }
   v2.selectRobot(null); // demo, or no robot: nothing for V2 to poll
   state.controlRunning = false; state.modeInputUnknown = false; state.programStatus = null;
   state.headPan = state.hardware?.head_centers?.servo2 ?? null; state.headTilt = state.hardware?.head_centers?.servo1 ?? null;
   state.keyTiming = null;
-  render(); if (state.demo) { await telemetry({ rerender: true }); await modeController.status(); }
+  render(); if (state.demo) { await telemetry({ rerender: true, includeServos: true }); await modeController.status(); }
 }
 // A different robot (or demo on/off): forget everything read from the previous one.
 function resetRobotPages() {
-  servoPoller.reset(); servoSetup.reset(); servoWorkspace.reset();
+  servoPoller.reset(); servoPoller.setLive(false); servoSetup.reset(); servoWorkspace.reset();
+  state.jointCalibration = freshJointCalibration();
   state.servoCount = null; state.servoCountEpoch = null;
   state.board = { data: null, source: null, etag: null, robotId: null, error: '', draft: null, epoch: null };
   state.joystickTiming = { data: null, error: '', drafts: {}, epoch: null, open: state.joystickTiming.open };
@@ -1867,10 +2012,10 @@ async function perform(op, button) {
     case 'api-session-disable': await apiSession.disable(); return;
     case 'api-session-check': await apiSession.check(); return;
     case 'api-session-logout': await apiSession.logout(); return;
-    case 'refresh': await telemetry({ rerender: true }); return;
+    case 'refresh': await telemetry({ rerender: true, includeServos: true }); return;
     case 'model-front': state.modelView = 'front'; render(); return;
     case 'model-angle': state.modelView = 'angle'; render(); return;
-    case 'servo-focus': state.selectedServo = Number(button.dataset.id); state.servoDraft = null; navigate('control'); return;
+    case 'servo-focus': state.selectedServo = Number(button.dataset.id); state.servoDraft = null; navigate('status', true, 'positions'); return;
     case 'stop': return stopAction();
     case 'movement-stop': return stopMovement();
     case 'walk': if (useContinuousIK() || state.demo) return; return stepAction(button.dataset.direction);
@@ -1900,7 +2045,7 @@ async function perform(op, button) {
       toast('Walking speeds saved.');
       return;
     }
-    case 'stand': return runWrite('Standing pose', async () => { await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]); state.lastAction = 'Standing pose'; });
+    case 'stand': return runWrite('Standing pose', async () => { await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]); state.lastAction = 'Standing pose'; }).then(() => telemetry({ rerender: true, includeServos: true }).catch(() => {}));
     case 'head-center': return centerHeadNow();
     case 'apply-servo': {
       const target = Number($('#servo-target').value), duration = Number($('#servo-duration').value), id = state.selectedServo;
@@ -1944,21 +2089,13 @@ async function perform(op, button) {
     case 'vision-tab': state.visionStudio.tab = button.dataset.tab || 'lab'; render(); return;
     case 'vision-toggle': {
       const key = button.dataset.key;
-      if (!['grid', 'crosshair', 'flipH', 'flipV', 'eyedropper', 'detectOverlay'].includes(key)) return;
+      if (!['grid', 'crosshair', 'flipH', 'flipV', 'eyedropper'].includes(key)) return;
       state.visionStudio[key] = !state.visionStudio[key];
-      if (key === 'detectOverlay' && !state.visionStudio.detectOverlay) state.visionStudio.detection = null;
-      render();
-      return;
-    }
-    case 'vision-mask-cycle': {
-      const order = ['single', 'split', 'mask'];
-      const idx = order.indexOf(state.visionStudio.maskMode);
-      state.visionStudio.maskMode = order[(idx + 1) % order.length];
       render();
       return;
     }
     case 'vision-snapshot': return captureVisionSnapshot();
-    case 'vision-record': return toggleVisionRecording();
+    case 'vision-capture-preview': return previewVisionCapture(button.dataset.id);
     case 'vision-capture-delete': {
       const id = button.dataset.id;
       const item = state.visionStudio.captures.find(c => c.id === id);
@@ -1974,17 +2111,31 @@ async function perform(op, button) {
       return;
     }
     case 'vision-lab-load': return runWrite('Load LAB profiles', loadVisionLab, { message: 'LAB profiles loaded from robot.' });
-    case 'vision-lab-color': state.labColor = button.dataset.color || 'red'; render(); return;
+    case 'vision-lab-color': state.labColor = button.dataset.color || 'red'; render(); scheduleVisionLabSync(); return;
+    case 'vision-lab-exit': return exitVisionLabMask();
     case 'vision-lab-apply': {
       const { color, min, max } = currentLabRange(state);
-      return runWrite(`Apply LAB (${color})`, async () => {
+      return runWrite(`Apply LAB (${color})`, async guard => {
+        await ensureVisionLabMode(guard); guard();
         await command('SetLABValue', [{ color, min, max }]);
         state.labValues[color] = { min, max };
+        state.visionStudio.labMask = true;
       }, { message: `LAB threshold applied for ${color}.` });
     }
-    case 'vision-lab-save': return runWrite('Save LAB profiles', () => command('SaveLABValue', ['']), { message: 'LAB profiles saved to robot.' });
+    case 'vision-lab-save': {
+      const { color, min, max } = currentLabRange(state);
+      return runWrite('Save LAB profiles', async guard => {
+        await ensureVisionLabMode(guard); guard();
+        await command('SetLABValue', [{ color, min, max }]); guard();
+        state.labValues[color] = { min, max };
+        await command('SaveLABValue', ['']); guard();
+        await stopVisionLabModeAndReopen(guard);
+      }, { message: 'LAB profiles saved to robot (returned to normal color view).' });
+    }
     case 'vision-cam-apply': return applyVisionCameraSettings();
     case 'vision-head-center': return runWrite('Center head', async () => { await centerHead(); }, { message: 'Head centered.' });
+    case 'vision-head-set-center': return setVisionHeadCenter();
+    case 'vision-head-step': return stepVisionHead(button.dataset.axis, Number(button.dataset.delta));
     case 'start-preview': state.cameraAttempted = true; cameraChanged(); return runWrite('Camera preview', async guard => {
       const result = await command('StartCameraPreview'); guard();
       if (!state.demo) { const links = result?.stream_url ? result : await command('GetCameraStreamUrl'); guard(); state.streamUrl = safeCameraUrl(links?.stream_url, state.robot.ip); if (!state.streamUrl) throw new Error('The robot did not return a camera URL for its own address.'); }
@@ -2142,8 +2293,93 @@ async function perform(op, button) {
       const id = Number(button.dataset.id);
       return poseDesigner.toggleServo(id, !state.poseDesigner.selected.includes(id));
     }
+    case 'pose-joint-tab': return poseDesigner.setJointTab(button.dataset.jointTab);
+    case 'jc-start': {
+      const jc = state.jointCalibration || freshJointCalibration();
+      if (jc.active) {
+        return runWrite('Reset joint calibration', async guard => {
+          try { await command('FinishJointCalibration', [false, 1000]); } catch { /* already idle or unsupported cancel */ }
+          guard();
+          await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
+          state.jointCalibration = freshJointCalibration();
+        }, { message: 'Calibration cancelled — robot returned to starting pose.' });
+      }
+      return runWrite('Start joint calibration', async () => {
+        const reply = await command('StartJointCalibration', []);
+        const parsed = parseJointCalibrationStart(reply);
+        const id = Number(jc.selectedId) || 1;
+        const pulse = Number.isInteger(parsed.savedRef[id]) ? parsed.savedRef[id] : jc.pulse;
+        state.jointCalibration = {
+          ...jc,
+          active: true,
+          finished: false,
+          pulse,
+          jointNames: { ...jc.jointNames, ...parsed.jointNames },
+          savedRef: { ...jc.savedRef, ...parsed.savedRef },
+          savedSign: { ...jc.savedSign, ...parsed.savedSign },
+          lastNote: 'Calibration session started. Select a joint on TonyPi.'
+        };
+      }, { message: 'Joint calibration started.' });
+    }
+    case 'jc-select-joint': {
+      const id = Number(button.dataset.id);
+      if (!LEG_JOINT_IDS.includes(id)) return;
+      const jc = state.jointCalibration || freshJointCalibration();
+      const saved = jc.savedRef?.[id];
+      const live = state.positions?.[id - 1];
+      const nextPulse = Number.isInteger(saved) ? saved : Number.isFinite(live) ? Math.max(0, Math.min(1000, Math.round(live))) : 500;
+      state.jointCalibration = { ...jc, selectedId: id, pulse: nextPulse };
+      render();
+      return;
+    }
+    case 'jc-pulse-nudge': {
+      const jc = state.jointCalibration || freshJointCalibration();
+      const delta = Number(button.dataset.delta) || 0;
+      return previewJointCalPulse((jc.pulse ?? 500) + delta);
+    }
+    case 'jc-pulse-preset': {
+      return previewJointCalPulse(Number(button.dataset.pulse) || 500);
+    }
+    case 'jc-save-ref': {
+      const jc = state.jointCalibration || freshJointCalibration();
+      const id = Number(jc.selectedId) || 1;
+      const name = jointNameFor(jc, id);
+      const pulse = Math.max(0, Math.min(1000, Math.round(Number(jc.pulse ?? 500))));
+      return runWrite(`Save reference ${name}`, async () => {
+        await command('SaveJointReference', [name, pulse]);
+        state.jointCalibration = { ...jc, pulse, savedRef: { ...jc.savedRef, [id]: pulse }, lastNote: `Saved reference pulse ${pulse} for ${name} (ID ${String(id).padStart(2, '0')}).` };
+      }, { message: `Reference saved for ${name} (${pulse}).` });
+    }
+    case 'jc-test-dir': {
+      const jc = state.jointCalibration || freshJointCalibration();
+      const id = Number(jc.selectedId) || 1;
+      const name = jointNameFor(jc, id);
+      return runWrite(`Test direction ${name}`, async () => {
+        await command('TestJointDirection', [name, 10]);
+        state.jointCalibration = { ...jc, lastNote: `Tested ${name} (ID ${String(id).padStart(2, '0')}) with +10. Choose +1 or −1 below.` };
+      }, { message: `Tested ${name} (+10).` });
+    }
+    case 'jc-save-dir': {
+      const jc = state.jointCalibration || freshJointCalibration();
+      const id = Number(jc.selectedId) || 1;
+      const name = jointNameFor(jc, id);
+      const sign = Number(button.dataset.sign) === -1 ? -1 : 1;
+      return runWrite(`Save direction ${name}`, async () => {
+        await command('SaveJointDirection', [name, sign]);
+        state.jointCalibration = { ...jc, savedSign: { ...jc.savedSign, [id]: sign }, lastNote: `Saved direction ${sign === 1 ? '+1' : '−1'} for ${name} (ID ${String(id).padStart(2, '0')}).` };
+      }, { message: `Direction ${sign === 1 ? '+1' : '−1'} saved for ${name}.` });
+    }
+    case 'jc-finish': {
+      const jc = state.jointCalibration || freshJointCalibration();
+      return runWrite('Finish joint calibration', async () => {
+        await command('FinishJointCalibration', [true, 3000]);
+        state.jointCalibration = { ...jc, active: false, finished: true, lastNote: 'Joint calibration finished and applied (3000 ms).' };
+      }, { message: 'Joint calibration finished and applied.' });
+    }
     case 'pose-clear-selection': return poseDesigner.clearSelection();
     case 'pose-view-filter': return poseDesigner.setViewFilter(button.dataset.viewFilter);
+    case 'joint-test-filter': state.jointTest = { ...state.jointTest, viewFilter: button.dataset.viewFilter || 'all' }; render(); return;
+    case 'joint-test-step': return stepJointTestServo(Number(button.dataset.id), Number(button.dataset.delta));
     case 'pose-release': return poseDesigner.release();
     case 'pose-nudge': return poseDesigner.nudgeServo(Number(button.dataset.id), Number(button.dataset.delta), { liveOnly: true });
     case 'pose-capture': return poseDesigner.capture();
@@ -2409,7 +2645,6 @@ document.addEventListener('input', event => {
   }
   if (target.id === 'vision-x') $('#target-x-output').textContent = Number(target.value).toFixed(2);
   if (target.id === 'vision-y') $('#target-y-output').textContent = Number(target.value).toFixed(2);
-  if (target.id === 'vision-split-slider') { state.visionStudio.splitPos = Number(target.value); visionMaskStep(); }
   if (target.dataset?.visionLabMin !== undefined || target.dataset?.visionLabMax !== undefined) {
     const isMin = target.dataset.visionLabMin !== undefined;
     const ch = Number(isMin ? target.dataset.visionLabMin : target.dataset.visionLabMax);
@@ -2424,11 +2659,14 @@ document.addEventListener('input', event => {
     const pairMax = root.querySelector(`[data-vision-lab-max="${ch}"]`);
     if (pairMin) pairMin.value = min[ch];
     if (pairMax) pairMax.value = max[ch];
+    scheduleVisionLabSync();
   }
   if (target.dataset?.visionHead) {
     const axis = target.dataset.visionHead;
+    const val = Math.max(500, Math.min(2500, Math.round(Number(target.value) || 1500)));
+    state[axis === 'pan' ? 'headPan' : 'headTilt'] = val;
     const out = $(`#vision-head-${axis}-val`);
-    if (out) out.textContent = target.value;
+    if (out) out.textContent = String(val);
   }
   if (target.id === 'calibration-samples') state.calibrationSamples = Number(target.value);
   // Servo Workspace drafts are kept across re-renders (validated when sent).
@@ -2455,6 +2693,17 @@ document.addEventListener('input', event => {
   if (target.dataset?.actionDuration) { const range = document.querySelector(`[data-action-duration-range="${CSS.escape(target.dataset.actionDuration)}"]`); if (range && target.value !== '') range.value = target.value; }
   if (target.dataset?.actionDuration) { state.joystickTiming.drafts = { ...state.joystickTiming.drafts, [target.dataset.actionDuration]: target.value === '' ? NaN : Number(target.value) }; }
   // Pose Designer: editor values stay in state; the paired number/slider follows without a re-render.
+  if (target.dataset?.jcPulseRange !== undefined || target.dataset?.jcPulse !== undefined) {
+    const pulse = Math.max(0, Math.min(1000, Math.round(Number(target.value) || 0)));
+    state.jointCalibration = { ...(state.jointCalibration || freshJointCalibration()), pulse };
+    const pair = target.dataset.jcPulseRange !== undefined ? $('#jc-pulse-input') : $('#jc-pulse-range');
+    if (pair && target.value !== '') pair.value = String(pulse);
+  }
+  if (target.dataset?.jointMoveSlider) {
+    const id = Number(target.dataset.jointMoveSlider);
+    const out = root.querySelector(`[data-pose-measured="${id}"]`);
+    if (out) out.textContent = String(Math.round(Number(target.value)));
+  }
   if (target.dataset?.poseName !== undefined) poseDesigner.setName(target.value);
   if (target.dataset?.poseNextLabel !== undefined) poseDesigner.setNextFrameLabel(target.value);
   if (target.dataset?.poseFrameLabel !== undefined) poseDesigner.setFrameLabel(Number(target.dataset.poseFrameLabel), target.value);
@@ -2482,6 +2731,23 @@ document.addEventListener('change', event => {
   if (event.target.dataset?.ikSpeedRange) { event.target.blur(); return; }
   if (event.target.dataset?.visionDetectColor !== undefined) { state.visionStudio.detectColor = event.target.value; state.visionStudio.detection = null; return; }
   if (event.target.dataset?.visionHead) { moveVisionHead(event.target.dataset.visionHead, event.target.value); return; }
+  if (event.target.dataset?.jcPulseRange !== undefined || event.target.dataset?.jcPulse !== undefined) {
+    previewJointCalPulse(event.target.value);
+    return;
+  }
+  if (event.target.dataset?.jointTestJog !== undefined) {
+    state.jointTest = { ...state.jointTest, jogMode: event.target.checked };
+    render();
+    return;
+  }
+  if (event.target.dataset?.jointMoveSlider) {
+    const id = Number(event.target.dataset.jointMoveSlider);
+    const ctx = event.target.dataset.jointMoveContext;
+    const val = Number(event.target.value);
+    if (ctx === 'pose-designer') poseDesigner.setServoPulse(id, val, { liveOnly: true });
+    else moveJointTestServo(id, val);
+    return;
+  }
   // Pose Designer: committed values re-render (validation marks, timeline checks, unsaved tag).
   if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
   if (event.target.dataset?.poseReleaseMode !== undefined) { poseDesigner.setReleaseMode(event.target.checked); return; }

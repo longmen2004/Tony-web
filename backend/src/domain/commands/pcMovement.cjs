@@ -66,7 +66,7 @@ module.exports = {
     category: "head",
     parameters: ["tilt", "pan"],
     resultFormat: "vendor-array",
-    notes: "Saves new head centers (integer 500-2500 µs). Does not move the head. Not used by the website yet."
+    notes: "Saves new head centers (integer 500-2500 µs). Does not move the head."
   },
   CenterHead: {
     category: "head",

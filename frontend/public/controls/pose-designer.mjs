@@ -51,7 +51,7 @@ export function freshDesigner() {
   return {
     phase: 'idle', configEpoch: null, config: null, error: '',
     project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: 0,
-    selectedFrame: -1, group: null, selected: [], releaseMode: false, jogMode: false, activeJogId: null, diagramAction: null, viewFilter: 'all', autoApply: true,
+    selectedFrame: -1, group: null, selected: [], jointTab: 'release', releaseMode: false, jogMode: false, activeJogId: null, diagramAction: null, viewFilter: 'all', autoApply: true,
     nextFrameLabel: '', draft: {},
     measured: {}, measuredAt: null, torque: {},
     activity: null, running: null, failedIds: [], failures: [], notice: null,
@@ -470,11 +470,15 @@ export function createPoseDesigner(ctx) {
     }
     changed();
   }
+  function setJointTab(tab) {
+    const next = tab === 'move' ? 'move' : 'release';
+    set({ jointTab: next }); changed();
+  }
   function setReleaseMode(on) {
-    set(on ? { releaseMode: true, jogMode: false, activeJogId: null, diagramAction: null } : { releaseMode: false, diagramAction: null }); changed();
+    set(on ? { jointTab: 'release', releaseMode: true, jogMode: false, activeJogId: null, diagramAction: null } : { releaseMode: false, diagramAction: null }); changed();
   }
   function setJogMode(on) {
-    set(on ? { jogMode: true, releaseMode: false, activeJogId: null, diagramAction: null } : { jogMode: false, activeJogId: null }); changed();
+    set(on ? { jointTab: 'move', jogMode: true, releaseMode: false, activeJogId: null, diagramAction: null } : { jogMode: false, activeJogId: null }); changed();
   }
   function effectiveLimits(servo) {
     const hw = state.hardware?.servos?.[servo.id];
@@ -550,6 +554,53 @@ export function createPoseDesigner(ctx) {
       });
     }, { activity: 'preview', message: `${servo.name} (ID ${id}) → ${next}` });
     return ok;
+  }
+  async function setServoPulse(id, target, { liveOnly = false } = {}) {
+    if (!usable()) return false;
+    const d = view();
+    if (!d.jogMode) { notice('error', 'Turn Move joints ON first to move servos.'); return false; }
+    if (d.running) { notice('error', 'Wait for playback to finish before moving servos.'); return false; }
+    const servo = servoById(d.config, id);
+    if (!servo) return false;
+    const { min, max } = effectiveLimits(servo);
+    const val = Math.round(Number(target));
+    if (!Number.isFinite(val)) return false;
+    const next = Math.max(min, Math.min(max, val));
+    try { need('SetBusServoPulse'); } catch (error) { notice('error', describeError(error, 'SetBusServoPulse')); return false; }
+    if (liveOnly) {
+      if (state.busy || jogBusy) return false;
+      jogBusy = true;
+      const epoch = state.epoch;
+      try {
+        if (typeof beforeCommand === 'function') await beforeCommand();
+        if (epoch !== state.epoch || !view().jogMode || view().running) return false;
+        await command('SetBusServoPulse', [200, 1, id, next]);
+        if (epoch !== state.epoch) return false;
+        const ts = now();
+        if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
+        setTorque([id], 'held');
+        set({ measured: { ...view().measured, [id]: next }, measuredAt: ts, activeJogId: id });
+        if (typeof onLiveNudge === 'function') onLiveNudge(id, next);
+        return true;
+      } catch (error) {
+        if (epoch === state.epoch) notice('error', describeError(error, 'SetBusServoPulse'));
+        return false;
+      } finally { jogBusy = false; }
+    }
+    return write(`Move ID ${id} to ${next}`, 'SetBusServoPulse', async guard => {
+      if (typeof beforeCommand === 'function') await beforeCommand();
+      await command('SetBusServoPulse', [200, 1, id, next]);
+      guard();
+      const ts = now();
+      if (Array.isArray(state.positions)) { state.positions[id - 1] = next; state.positionsAt = ts; }
+      setTorque([id], 'held');
+      set({
+        measured: { ...view().measured, [id]: next },
+        measuredAt: ts,
+        activeJogId: id,
+        notice: { tone: 'ok', text: `${servo.name} (ID ${id}) moved to ${next} (${min}–${max}).` }
+      });
+    }, { activity: 'preview', message: `${servo.name} (ID ${id}) → ${next}` });
   }
   function clearSelection() {
     set({ group: null, selected: [], diagramAction: null }); changed();
@@ -1021,6 +1072,6 @@ export function createPoseDesigner(ctx) {
       selectedFrame: d.project.frames.length ? Math.max(0, d.selectedFrame) : -1, draft: d.draft };
   }
 
-  return { loadConfig, selectGroup, toggleGroup, setReleaseMode, setJogMode, nudgeServo, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, setNextFrameLabel, setFrameLabel, selectFrame, addFrame, addZeroPointFrame, applyToFrame, frameOp, clearFrames, moveFrameTo,
+  return { loadConfig, selectGroup, toggleGroup, setJointTab, setReleaseMode, setJogMode, nudgeServo, setServoPulse, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, setNextFrameLabel, setFrameLabel, selectFrame, addFrame, addZeroPointFrame, applyToFrame, frameOp, clearFrames, moveFrameTo,
     release, hold, capture, preview, previewFrame, play, stop, refreshList, toggleLibrary, newProject, open, save, rename, remove, reset };
 }

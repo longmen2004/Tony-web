@@ -52,9 +52,12 @@ function createRoutes({ config, repository, robotService, commandService, manual
     "/vision": ["index.html", "text/html; charset=utf-8"],
     "/settings": ["index.html", "text/html; charset=utf-8"],
     "/settings/imu-calibration": ["index.html", "text/html; charset=utf-8"],
+    "/settings/joint-calibration": ["index.html", "text/html; charset=utf-8"],
+    "/settings/servo-setup": ["index.html", "text/html; charset=utf-8"],
     "/settings/board-connection": ["index.html", "text/html; charset=utf-8"],
     "/settings/camera": ["index.html", "text/html; charset=utf-8"],
     "/status": ["index.html", "text/html; charset=utf-8"],
+    "/status/joint-test": ["index.html", "text/html; charset=utf-8"],
     "/status/set-id": ["index.html", "text/html; charset=utf-8"],
     "/status/servo-count": ["index.html", "text/html; charset=utf-8"],
     "/Style.css": ["Style.css", "text/css; charset=utf-8"],
@@ -92,7 +95,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'components/control-camera.mjs', 'controls/held-movement.mjs',
     'controls/modes.mjs', 'controls/head-control.mjs', 'controls/mode-controller.mjs',
     'components/mode-settings.mjs', 'controls/movement-timing.mjs',
-    'components/imu-calibration.mjs', 'components/imu-validation.mjs',
+    'components/imu-calibration.mjs', 'components/joint-calibration.mjs', 'components/imu-validation.mjs',
     'controls/recovery-monitor.mjs', 'components/recovery-status.mjs', 'components/recovery-panel.mjs', 'components/feedback-panel.mjs',
     // Status page, servo setup, board connection and per-action durations.
     'pages/status.mjs', 'components/servo-diagram.mjs', 'components/servo-setup.mjs', 'components/board-communication.mjs',
@@ -116,7 +119,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     // Control → Mode 8 Autonomous Transport panel.
     'components/transport.mjs',
     // Actions & dance → Pose Designer (shared joint names come from the Status mapping).
-    'shared/servo-joints.mjs', 'controls/pose-designer.mjs', 'components/pose-designer.mjs',
+    'shared/servo-joints.mjs', 'controls/pose-designer.mjs', 'components/joint-move-table.mjs', 'components/pose-designer.mjs',
     // API V2 browser client (robot list, Stop (hold)), browser session Settings
     // controls and the sidebar status line.
     'v2/bridge.mjs', 'v2/host.mjs', 'v2/http-client.mjs', 'v2/event-transport.mjs', 'v2/robot-store.mjs',
@@ -130,7 +133,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
-    response.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' http: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
+    response.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' http: https: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
     function json(status, value) {
       response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
       response.end(request.method === "HEAD" ? undefined : JSON.stringify(value));

@@ -3,15 +3,13 @@
 //     Flip H/V, Mask/Split, Dry-run Detect), Snapshot & Record clip.
 //   - Main Stage (70%): Large camera viewport supporting Single / Split Original vs Mask /
 //     Mask view, Eyedropper click sampling, live (x, y) coordinates, and detection overlay.
-//   - Inspector Panel (30%) with 3 tabs:
+//   - Inspector Panel (30%) with 2 tabs:
 //       1. Color / LAB (GetLABValue / SetLABValue / SaveLABValue + Eyedropper)
-//       2. Camera (Source / Resolution / FPS auto-apply + Head Pan-Tilt / Center Head)
-//       3. Captures (Snapshot & recorded clip mini-gallery with Download)
+//       2. Captures (Snapshot mini-gallery with Download)
 import { connectionNotice } from '../shared/connection-notice.mjs';
 import { icon, esc, hasCommand } from '../ui-core.mjs';
 import { disabled, ready } from '../shared/view-helpers.mjs';
-import { formValues, SOURCES } from '../controls/camera-settings.mjs';
-import { freshVisionStudio, currentLabRange, RESOLUTION_PRESETS, FPS_PRESETS } from '../controls/vision-studio.mjs';
+import { freshVisionStudio, currentLabRange } from '../controls/vision-studio.mjs';
 
 const LAB_CHANNELS = [
   { index: 0, key: 'L', label: 'L (Lightness)' },
@@ -36,16 +34,13 @@ function overlaySvg(v) {
       '<circle class="vs-cross-ring" cx="500" cy="500" r="24"/>'
     );
   }
-  if (v.detectOverlay && v.detection?.found && v.detection.bounds) {
-    const b = v.detection.bounds;
-    const c = v.detection.center || { x: b.x + b.w / 2, y: b.y + b.h / 2 };
-    const x = (b.x * 1000).toFixed(1), y = (b.y * 1000).toFixed(1);
-    const w = (b.w * 1000).toFixed(1), h = (b.h * 1000).toFixed(1);
-    const cx = (c.x * 1000).toFixed(1), cy = (c.y * 1000).toFixed(1);
+  if (v.sampled && Number.isFinite(v.sampled.x) && Number.isFinite(v.sampled.y)) {
+    const sx = ((Number.isFinite(v.sampled.viewX) ? v.sampled.viewX : (v.flipH ? 1 - v.sampled.x : v.sampled.x)) * 1000).toFixed(1);
+    const sy = ((Number.isFinite(v.sampled.viewY) ? v.sampled.viewY : (v.flipV ? 1 - v.sampled.y : v.sampled.y)) * 1000).toFixed(1);
+    const fill = `rgb(${v.sampled.rgb.join(',')})`;
     parts.push(
-      `<rect class="vs-detect-box" x="${x}" y="${y}" width="${w}" height="${h}" rx="8"/>`,
-      `<circle class="vs-detect-dot" cx="${cx}" cy="${cy}" r="10"/>`,
-      `<text class="vs-detect-label" x="${x}" y="${Math.max(28, Number(y) - 10).toFixed(1)}">${esc(v.detection.color)} (${c.x.toFixed(2)}, ${c.y.toFixed(2)})</text>`
+      `<circle class="vs-sample-ring-outer" cx="${sx}" cy="${sy}" r="18"/>`,
+      `<circle class="vs-sample-pin" cx="${sx}" cy="${sy}" r="11" fill="${fill}"/>`
     );
   }
   if (!parts.length) return '';
@@ -57,9 +52,9 @@ function labTab(state, v) {
   const canLab = state.demo || (hasCommand(state.catalog, 'GetLABValue', state.hardware) && hasCommand(state.catalog, 'SetLABValue', state.hardware));
   const canSave = state.demo || hasCommand(state.catalog, 'SaveLABValue', state.hardware);
   const { color, min, max } = currentLabRange(state);
-  const loadedKeys = Object.keys(state.labValues || {});
-  const colors = loadedKeys.length ? loadedKeys : ['red', 'green', 'blue'];
+  const colors = [...new Set(['red', 'green', 'blue', ...Object.keys(state.labValues || {})])];
   const off = !connected || !canLab || state.busy ? 'disabled' : '';
+  const labMaskActive = !!v.labMask && state.robotMode === 9 && state.controlRunning;
   return `<div class="vs-tab-body">
     <div class="vs-section-head">
       <strong>Color profile</strong>
@@ -68,6 +63,10 @@ function labTab(state, v) {
     <div class="vs-color-pills" role="group" aria-label="Target color">
       ${colors.map(name => `<button type="button" class="vs-color-pill${name === color ? ' selected' : ''}" data-op="vision-lab-color" data-color="${esc(name)}">${esc(name)}</button>`).join('')}
     </div>
+    ${v.sampled ? `<div class="vs-sample-banner mono" id="vision-sampled-color">
+      <svg class="vs-swatch-svg vs-swatch-lg" viewBox="0 0 20 20" aria-hidden="true"><rect x="1" y="1" width="18" height="18" rx="4" fill="rgb(${v.sampled.rgb.join(',')})" stroke="rgba(255,255,255,0.75)" stroke-width="1.5"/></svg>
+      <span>Picked: RGB(${v.sampled.rgb.join(', ')}) · LAB(${v.sampled.lab.join(', ')})</span>
+    </div>` : ''}
     <div class="vs-lab-sliders">
       ${LAB_CHANNELS.map(ch => `<div class="vs-lab-group">
         <div class="vs-lab-head"><span>${ch.label}</span><strong class="mono" data-vision-lab-read="${ch.index}">${min[ch.index]} – ${max[ch.index]}</strong></div>
@@ -81,69 +80,10 @@ function labTab(state, v) {
       <button class="button small" type="button" data-op="vision-lab-apply" ${off}>Apply to robot</button>
       <button class="button small primary" type="button" data-op="vision-lab-save" ${!connected || !canSave || state.busy ? 'disabled' : ''}>${icon('save')} Save LAB</button>
     </div>
-    <div class="vs-divider"></div>
-    <div class="vs-section-head">
-      <strong>Dry-run Detection</strong>
-      <button class="button small${v.detectOverlay ? ' primary' : ''}" type="button" data-op="vision-toggle" data-key="detectOverlay" ${!connected || !state.preview ? 'disabled' : ''}>${v.detectOverlay ? 'Stop' : 'Run'}</button>
-    </div>
-    <div class="vs-detect-meta">
-      <label class="vs-inline-field"><span>Color</span>
-        <select id="vision-detect-color" data-vision-detect-color>
-          ${['red', 'green', 'blue'].map(c => `<option value="${c}" ${v.detectColor === c ? 'selected' : ''}>${c}</option>`).join('')}
-        </select>
-      </label>
-      <span class="mono vs-detect-read" id="vision-detect-read">${v.detection ? (v.detection.found ? `(${v.detection.center.x.toFixed(2)}, ${v.detection.center.y.toFixed(2)})` : 'No match') : 'Idle · legs stay still'}</span>
-    </div>
-  </div>`;
-}
-
-function cameraTab(state) {
-  const connected = ready(state);
-  const values = formValues(state);
-  const currentRes = `${values.width}x${values.height}`;
-  const resOptions = RESOLUTION_PRESETS.some(r => r.id === currentRes)
-    ? RESOLUTION_PRESETS
-    : [...RESOLUTION_PRESETS, { id: currentRes, label: `${values.width} × ${values.height}`, width: values.width, height: values.height }];
-  const fpsOptions = FPS_PRESETS.includes(values.fps) ? FPS_PRESETS : [...FPS_PRESETS, values.fps].sort((a, b) => a - b);
-  const canConfig = state.demo || hasCommand(state.catalog, 'SetCameraConfig', state.hardware);
-  const off = !connected || !canConfig || state.busy ? 'disabled' : '';
-  const headOff = !connected || state.busy || (!state.demo && (!hasCommand(state.catalog, 'set_pwm_servo', state.hardware) || !state.hardware?.head_centers)) ? 'disabled' : '';
-  const centerOff = !connected || state.busy || (!state.demo && !hasCommand(state.catalog, 'CenterHead', state.hardware)) ? 'disabled' : '';
-  const pan = Number.isInteger(state.headPan) ? state.headPan : (state.hardware?.head_centers?.servo2 ?? 1500);
-  const tilt = Number.isInteger(state.headTilt) ? state.headTilt : (state.hardware?.head_centers?.servo1 ?? 1500);
-
-  return `<div class="vs-tab-body">
-    <div class="vs-section-head">
-      <strong>Camera settings</strong>
-      <button class="button small ${state.preview ? '' : 'primary'}" type="button" data-op="${state.preview ? 'stop-preview' : 'start-preview'}" ${disabled(state, state.preview ? 'StopCameraPreview' : 'StartCameraPreview')}>${state.preview ? 'Stop preview' : 'Start preview'}</button>
-    </div>
-    <div class="vs-cam-form">
-      <label class="vs-field"><span>Source</span>
-        <select id="vision-cam-source" data-vision-cam="backend" ${off}>
-          ${SOURCES.map(s => `<option value="${s.id}" ${values.backend === s.id ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}
-        </select>
-      </label>
-      <label class="vs-field"><span>Resolution</span>
-        <select id="vision-cam-res" data-vision-cam="resolution" ${off}>
-          ${resOptions.map(r => `<option value="${r.id}" ${currentRes === r.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}
-        </select>
-      </label>
-      <label class="vs-field"><span>FPS</span>
-        <select id="vision-cam-fps" data-vision-cam="fps" ${off}>
-          ${fpsOptions.map(f => `<option value="${f}" ${values.fps === f ? 'selected' : ''}>${f} fps</option>`).join('')}
-        </select>
-      </label>
-      <button class="button small primary" type="button" data-op="vision-cam-apply" ${off}>Save &amp; reopen preview</button>
-    </div>
-    <div class="vs-divider"></div>
-    <div class="vs-section-head">
-      <strong>Head Pan-Tilt</strong>
-      <button class="button small" type="button" data-op="vision-head-center" ${centerOff}>Center Head</button>
-    </div>
-    <div class="vs-head-sliders">
-      <label class="vs-slider-row"><span>Pan</span><input id="vision-head-pan" type="range" min="500" max="2500" step="10" value="${pan}" data-vision-head="pan" ${headOff}><strong class="mono" id="vision-head-pan-val">${pan}</strong></label>
-      <label class="vs-slider-row"><span>Tilt</span><input id="vision-head-tilt" type="range" min="500" max="2500" step="10" value="${tilt}" data-vision-head="tilt" ${headOff}><strong class="mono" id="vision-head-tilt-val">${tilt}</strong></label>
-    </div>
+    ${labMaskActive ? `<div class="vs-lab-mask-bar">
+      <span class="vs-mask-live-note">LAB Mask active · sliders auto-apply</span>
+      <button class="button small" type="button" data-op="vision-lab-exit" ${state.busy ? 'disabled' : ''}>Exit LAB Mask</button>
+    </div>` : ''}
   </div>`;
 }
 
@@ -156,20 +96,19 @@ function capturesTab(v) {
     </div>
     ${items.length ? `<div class="vs-gallery">
       ${items.map(item => `<article class="vs-capture-card">
-        <div class="vs-capture-thumb">
-          ${item.kind === 'video'
-            ? `<video src="${esc(item.url)}" controls muted playsinline></video>`
-            : `<img src="${esc(item.url)}" alt="${esc(item.name)}">`}
-        </div>
+        <button class="vs-capture-thumb-btn" type="button" data-op="vision-capture-preview" data-id="${esc(item.id)}" aria-label="Preview ${esc(item.name)}" title="Click to preview">
+          <canvas class="vs-capture-canvas" data-capture-canvas="${esc(item.id)}" width="320" height="240"></canvas>
+        </button>
         <div class="vs-capture-meta">
           <span class="mono">${esc(item.at)}</span>
           <div class="vs-capture-actions">
-            <a class="button small" href="${esc(item.url)}" download="${esc(item.name)}">${icon('download')}</a>
-            <button class="button small" type="button" data-op="vision-capture-delete" data-id="${esc(item.id)}" aria-label="Delete capture">×</button>
+            <button class="button small" type="button" data-op="vision-capture-preview" data-id="${esc(item.id)}" aria-label="Preview image" title="Preview">${icon('eye')}</button>
+            <a class="button small" href="${esc(item.url)}" download="${esc(item.name)}" aria-label="Download image" title="Download">${icon('download')}</a>
+            <button class="button small" type="button" data-op="vision-capture-delete" data-id="${esc(item.id)}" aria-label="Delete capture" title="Delete">×</button>
           </div>
         </div>
       </article>`).join('')}
-    </div>` : '<p class="vs-empty">No snapshots or clips yet. Use Snapshot or Record above the camera.</p>'}
+    </div>` : '<p class="vs-empty">No snapshots yet. Click Snapshot above the camera.</p>'}
   </div>`;
 }
 
@@ -178,13 +117,12 @@ export function vision(state) {
   const cam = state.hardware?.hardware?.camera || {};
   const connected = ready(state);
   const isLive = !!state.preview && !state.demo && !state.cameraError;
-  const showMaskCanvas = state.preview && v.maskMode !== 'single';
   const flipClass = `${v.flipH ? ' flip-h' : ''}${v.flipV ? ' flip-v' : ''}`;
-  const maskLabel = v.maskMode === 'single' ? 'Mask' : v.maskMode === 'split' ? 'Split' : 'Mask Only';
   const sampled = v.sampled;
   const cursorText = v.cursor ? `(${v.cursor.x.toFixed(2)}, ${v.cursor.y.toFixed(2)})` : '—';
-  const fpsText = Number.isFinite(v.fps) ? `${v.fps.toFixed(0)} FPS` : (cam.fps ? `${cam.fps} fps` : '—');
+  const fpsText = cam.fps ? `${cam.fps} fps` : '—';
   const latencyText = Number.isFinite(state.latency) ? `${state.latency} ms` : '—';
+  const counting = Number.isInteger(v.countdown);
 
   return `${connectionNotice(state)}<div class="vision-studio">
     <div class="vs-toolbar">
@@ -199,11 +137,9 @@ export function vision(state) {
         <button class="button small${v.crosshair ? ' primary' : ''}" type="button" data-op="vision-toggle" data-key="crosshair">Crosshair</button>
         <button class="button small${v.flipH ? ' primary' : ''}" type="button" data-op="vision-toggle" data-key="flipH" title="Mirror horizontally">Flip H</button>
         <button class="button small${v.flipV ? ' primary' : ''}" type="button" data-op="vision-toggle" data-key="flipV" title="Flip vertically">Flip V</button>
-        <button class="button small${v.maskMode !== 'single' ? ' primary' : ''}" type="button" data-op="vision-mask-cycle">${maskLabel}</button>
       </div>
       <div class="vs-toolbar-group">
-        <button class="button small" type="button" data-op="vision-snapshot" ${!connected || !state.preview ? 'disabled' : ''}>${icon('camera')} Snapshot</button>
-        <button class="button small${v.recording ? ' danger' : ''}" type="button" data-op="vision-record" ${!connected || !state.preview ? 'disabled' : ''}>${v.recording ? `■ Stop (${v.recordSec}s)` : '● Record'}</button>
+        <button class="button small primary" type="button" data-op="vision-snapshot" ${!connected || !state.preview || counting ? 'disabled' : ''}>${icon('camera')} ${counting ? `Capturing (${v.countdown})…` : 'Snapshot'}</button>
       </div>
     </div>
 
@@ -211,20 +147,19 @@ export function vision(state) {
       <section class="vs-stage-col">
         <div class="vs-viewport${v.eyedropper ? ' eyedropper' : ''}${state.preview ? ' active' : ''}" id="vision-stage" data-vision-stage>
           ${isLive && state.streamUrl
-            ? `<img id="camera-feed" class="vs-feed${flipClass}${showMaskCanvas ? ' vs-hidden' : ''}" src="${esc(state.streamUrl)}" alt="Live robot camera stream">`
-            : `<div class="camera-placeholder ${state.preview && state.demo ? 'demo-camera' : ''}${showMaskCanvas ? ' vs-hidden' : ''}">
+            ? `<img id="camera-feed" class="vs-feed${flipClass}" src="${esc(state.streamUrl)}" alt="Live robot camera stream">`
+            : `<div class="camera-placeholder ${state.preview && state.demo ? 'demo-camera' : ''}">
                 <div class="focus-frame"><span></span><span></span><span></span><span></span>${icon('camera')}</div>
                 <h2>${state.preview && state.demo ? 'Demo Vision Studio' : 'Camera is on standby'}</h2>
-                <p>${state.preview && state.demo ? 'Click Eyedropper, Split Mask, Snapshot, or Record to test.' : 'Press Start preview to open the robot camera.'}</p>
+                <p>${state.preview && state.demo ? 'Click Eyedropper or Snapshot to test.' : 'Press Start preview to open the robot camera.'}</p>
               </div>`}
-          <canvas id="vision-mask-canvas" class="vs-mask-canvas${flipClass}${showMaskCanvas ? '' : ' vs-hidden'}" width="640" height="480" aria-label="LAB mask preview"></canvas>
           ${overlaySvg(v)}
-          ${v.maskMode === 'split' && state.preview ? `<div class="vs-split-bar"><span class="vs-split-tag">Original</span><input id="vision-split-slider" type="range" min="0" max="100" step="1" value="${v.splitPos}" aria-label="Original vs Mask split"><span class="vs-split-tag">Mask</span></div>` : ''}
+          ${counting ? `<div class="vs-countdown" id="vision-countdown" aria-live="assertive"><span>${v.countdown}</span></div>` : ''}
         </div>
         <div class="vs-stage-foot">
           <div class="vs-foot-left">
             <button class="button small${v.eyedropper ? ' primary' : ''}" type="button" data-op="vision-toggle" data-key="eyedropper" ${!connected || !state.preview ? 'disabled' : ''}>${icon('target')} ${v.eyedropper ? 'Click image to sample…' : 'Eyedropper'}</button>
-            ${sampled ? `<span class="vs-sample-chip mono"><svg class="vs-swatch-svg" viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="3" fill="rgb(${sampled.rgb.join(',')})"/></svg>RGB(${sampled.rgb.join(',')}) · LAB(${sampled.lab.join(',')})</span>` : '<span class="vs-foot-muted">Click Eyedropper to pick LAB color from frame</span>'}
+            ${sampled ? `<span class="vs-sample-chip mono"><svg class="vs-swatch-svg" viewBox="0 0 18 18" aria-hidden="true"><rect x="1" y="1" width="16" height="16" rx="3" fill="rgb(${sampled.rgb.join(',')})" stroke="rgba(255,255,255,0.75)" stroke-width="1.5"/></svg>RGB(${sampled.rgb.join(',')}) · LAB(${sampled.lab.join(',')})</span>` : '<span class="vs-foot-muted">Click Eyedropper to pick LAB color from frame</span>'}
           </div>
           <div class="vs-foot-right">
             <span class="mono vs-coord" id="vision-cursor-coord">${cursorText}</span>
@@ -235,11 +170,10 @@ export function vision(state) {
 
       <aside class="vs-inspector panel" aria-label="Vision Inspector">
         <div class="vs-tabs" role="tablist">
-          <button type="button" role="tab" aria-selected="${v.tab === 'lab'}" class="${v.tab === 'lab' ? 'selected' : ''}" data-op="vision-tab" data-tab="lab">Color / LAB</button>
-          <button type="button" role="tab" aria-selected="${v.tab === 'camera'}" class="${v.tab === 'camera' ? 'selected' : ''}" data-op="vision-tab" data-tab="camera">Camera</button>
+          <button type="button" role="tab" aria-selected="${v.tab !== 'captures'}" class="${v.tab !== 'captures' ? 'selected' : ''}" data-op="vision-tab" data-tab="lab">Color / LAB</button>
           <button type="button" role="tab" aria-selected="${v.tab === 'captures'}" class="${v.tab === 'captures' ? 'selected' : ''}" data-op="vision-tab" data-tab="captures">Captures${v.captures?.length ? ` (${v.captures.length})` : ''}</button>
         </div>
-        ${v.tab === 'camera' ? cameraTab(state) : v.tab === 'captures' ? capturesTab(v) : labTab(state, v)}
+        ${v.tab === 'captures' ? capturesTab(v) : labTab(state, v)}
       </aside>
     </div>
   </div>`;

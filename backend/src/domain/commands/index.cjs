@@ -13,7 +13,8 @@ const commands = {
   ...require("./actionTiming.cjs"),
   ...require("./ai.cjs"),
   ...require("./system.cjs"),
-  ...require("./actionDesigner.cjs")
+  ...require("./actionDesigner.cjs"),
+  ...require("./jointCalibration.cjs")
 };
 
 for (const [method, definition] of Object.entries(commands)) {

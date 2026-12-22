@@ -113,3 +113,99 @@ export function servoList(state) {
     return `<li class="state-${esc(item.state)}"><span class="servo-list-id">ID ${pad(id)}</span><strong>${esc(valueText(item))}</strong>${positionBar(item)}<small>${esc(ID_STATES[item.state] || item.state)}${item.error && item.state !== 'ok' ? `: ${esc(item.error)}` : ''}</small></li>`;
   }).join('')}</ol>`;
 }
+
+const LIMB_OF_ID = id => (
+  id >= 1 && id <= 5 ? 'Left leg'
+    : id >= 6 && id <= 8 ? 'Left arm'
+      : id >= 9 && id <= 13 ? 'Right leg'
+        : id >= 14 && id <= 16 ? 'Right arm'
+          : 'Extra'
+);
+
+// Compact ID-only reference map (photo + numbered 1..16 dots + limb labels, no tick values).
+export function servoIdReferenceMap() {
+  const dots = Object.entries(JOINTS).map(([id, [x, y]]) =>
+    `<g class="diag-ref-dot"><circle cx="${x}" cy="${y}" r="26"/><text x="${x}" y="${y + 10}" text-anchor="middle">${id}</text></g>`
+  ).join('');
+  return `<div class="diag-ref-card" aria-label="TonyPi joint ID reference map">
+    <svg class="diag-ref-svg" viewBox="0 0 ${PHOTO.width} ${PHOTO.height}" role="img" aria-label="TonyPi front view showing servo IDs 1 to 16">
+      <defs><clipPath id="diag-ref-clip"><rect x="0" y="0" width="${PHOTO.width}" height="${PHOTO.height}" rx="28"/></clipPath></defs>
+      <image href="/imag/robot_front.jpg" x="0" y="0" width="${PHOTO.width}" height="${PHOTO.height}" preserveAspectRatio="xMidYMid meet" clip-path="url(#diag-ref-clip)"/>
+      <text class="diag-ref-limb" x="148" y="275" text-anchor="middle">Right arm</text>
+      <text class="diag-ref-limb" x="684" y="275" text-anchor="middle">Left arm</text>
+      <text class="diag-ref-limb" x="330" y="1195" text-anchor="middle">Right leg</text>
+      <text class="diag-ref-limb" x="515" y="1195" text-anchor="middle">Left leg</text>
+      ${dots}
+    </svg>
+  </div>`;
+}
+
+// Detailed read-only diagnostic table for Diagnostics -> Positions.
+// Columns: ID | Joint | Current Tick | Min–Max | Deviation / Offset | Status
+export function servoDiagnosticsTable(state) {
+  const view = state.servoStatus;
+  const count = view.ids.length || state.hardware?.servo_count || 16;
+  const ids = view.ids.length ? view.ids : Array.from({ length: count }, (_, i) => i + 1);
+  if (!ids.length) return '<p class="mode-hint">No configured servo IDs yet.</p>';
+  const noDevBackend = state.hardware?.hardware?.bus?.backend === 'bus_servo_controller';
+
+  const rows = ids.map(id => {
+    const item = idView(view, id, true);
+    const hw = state.hardware?.servos?.[id];
+    const min = Number.isFinite(hw?.limit_min) ? hw.limit_min : 0;
+    const max = Number.isFinite(hw?.limit_max) ? hw.limit_max : 1000;
+    const ok = item.state === 'ok' && Number.isFinite(item.position);
+    const outOfRange = ok && (item.position < min || item.position > max);
+    const pct = ok ? Math.max(0, Math.min(1, (item.position - min) / Math.max(1, max - min))) : 0;
+    const nearLimit = ok && !outOfRange && (pct <= 0.08 || pct >= 0.92);
+    const rawDev = Number.isFinite(item.deviation) ? item.deviation
+      : Number.isFinite(hw?.deviation) ? hw.deviation
+        : Number.isFinite(hw?.offset) ? hw.offset
+          : null;
+    const devText = rawDev !== null ? `${rawDev > 0 ? '+' : ''}${rawDev}` : '—';
+    const devSub = rawDev === null && noDevBackend ? 'N/A on board' : '';
+    const stateLabel = ID_STATES[item.state] || item.state;
+    const stateDetail = item.error && item.state !== 'ok' ? item.error : '';
+    const jointName = servoNames[id - 1] || `Bus servo ${id}`;
+    const tickCls = outOfRange ? 'tone-slow' : nearLimit ? 'tone-warn' : ok ? '' : 'ov-muted';
+
+    return `<tr class="diag-row state-${esc(item.state)}${outOfRange ? ' out-of-range' : ''}">
+      <td class="ov-num diag-col-id"><strong>ID ${pad(id)}</strong></td>
+      <td class="diag-col-joint">
+        <span class="diag-joint-name">${esc(jointName)}</span>
+        <span class="diag-limb-tag">${esc(LIMB_OF_ID(id))}</span>
+      </td>
+      <td class="diag-col-tick">
+        <div class="diag-tick-cell">
+          <strong class="ov-num ${tickCls}">${esc(valueText(item))}</strong>
+          ${positionBar(item)}
+        </div>
+      </td>
+      <td class="ov-num diag-col-range">${min}–${max}</td>
+      <td class="ov-num diag-col-dev">
+        <span>${esc(devText)}</span>
+        ${devSub ? `<small class="ov-muted">${esc(devSub)}</small>` : ''}
+      </td>
+      <td class="diag-col-status">
+        <span class="diag-status-pill state-${esc(item.state)}">${esc(stateLabel)}</span>
+        ${stateDetail ? `<small class="diag-status-err">${esc(stateDetail)}</small>` : ''}
+      </td>
+    </tr>`;
+  }).join('');
+
+  return `<div class="diag-table-wrap">
+    <table class="diag-table" aria-label="Detailed servo diagnostic positions">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Joint</th>
+          <th>Current Tick</th>
+          <th>Min–Max</th>
+          <th>Deviation / Offset</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+}

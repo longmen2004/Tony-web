@@ -393,6 +393,25 @@ function validateCommand(method, input = [], hardware) {
       number(second, "threshold", 0, 1);
       break;
     case "GetRGBValue": oneOf(first, [2, 4, 5], "mode"); break;
+    case "StartJointCalibration": break;
+    case "PreviewJointPulse":
+    case "SaveJointReference":
+      string(first, "joint_name", 64);
+      integer(second, "pulse", 0, 1000);
+      break;
+    case "TestJointDirection":
+      string(first, "joint_name", 64);
+      integer(second, "delta", -100, 100);
+      if (second === 0) throw new AppError("INVALID_PARAMS", "delta must be non-zero");
+      break;
+    case "SaveJointDirection":
+      string(first, "joint_name", 64);
+      oneOf(second, [1, -1], "sign");
+      break;
+    case "FinishJointCalibration":
+      check(typeof first === "boolean", "apply must be a boolean");
+      integer(second, "durationMs", 100, 10000);
+      break;
     case "SetAPIKey":
     case "SetLLMKey":
     case "SetVLLMKey": string(first, "apiKey", 8192); break;

@@ -26,7 +26,7 @@ const validParams = {
   SetBusServoDeviation: [1, 0], GetBusServosDeviation: ["readDeviation"],
   SaveBusServosDeviation: ["downloadDeviation"],
   LoadFunc: [5], UnloadFunc: [], StartFunc: [], StopFunc: [], FinishFunc: [],
-  Heartbeat: [], GetRunningFunc: [], GetModeSession: [],
+  Heartbeat: [], GetRunningFunc: [], GetModeSession: [], StartJoystickMode: [],
   GetCameraStreamUrl: [], GetCameraConfig: [], SetCameraConfig: [{ backend: "usb", usb_device: "auto" }],
   GetCameraStatus: [], StartCameraPreview: [], StopCameraPreview: [],
   GetIMUCalibrationSettings: [], GetIMUCalibration: [], GetIMUData: [], StartIMUCalibration: ["gyro", 200],
@@ -52,7 +52,10 @@ const validParams = {
   SaveUserAction: ["my_first_action", [{ duration_ms: 500, servos: { 1: 500, 2: 388 } }], false],
   ListUserActions: [], GetUserAction: ["my_first_action"], RenameUserAction: ["my_first_action", "wave_v2"],
   DeleteUserAction: ["my_first_action"], PlayUserAction: ["my_first_action", 1],
-  StopUserAction: [], StopUserActionAndStand: []
+  StopUserAction: [], StopUserActionAndStand: [],
+  // Joint Calibration wizard (Settings -> Joint Calibration).
+  StartJointCalibration: [], PreviewJointPulse: ["left_ankle_roll", 500], SaveJointReference: ["left_ankle_roll", 500],
+  TestJointDirection: ["left_ankle_roll", 10], SaveJointDirection: ["left_ankle_roll", 1], FinishJointCalibration: [true, 3000]
 };
 
 module.exports = { robot, hardware, validParams };

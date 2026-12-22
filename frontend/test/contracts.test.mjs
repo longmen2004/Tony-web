@@ -82,3 +82,30 @@ test('demo state remains local and does not make any network request', async () 
     assert.equal((await demo.command('RunActionFrom', ['ActionGroups', 'wave', 1])).demo, true);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test('Overview renders slim Status Bar, TonyPi 16-joint schematic, live sparklines, compact Hardware list, and no inline styles', () => {
+  const demo = createDemo();
+  const s = {
+    demo: false,
+    robot: { id: 'R1', model: 'TonyPi', ip: '192.168.0.205', status: 'online' },
+    hardware: demo.hardware,
+    positions: Array.from({ length: 16 }, (_, i) => 480 + i),
+    imu: { corrected_robot_accel_g: [0.01, -0.02, 1.0], corrected_robot_gyro_dps: [0.1, 0.2, 0.3] },
+    imuAngles: { roll: -1.1, pitch: -0.6, yaw: 2.4 },
+    imuAnglesHistory: { roll: [0, -0.5, -1.1], pitch: [0, -0.3, -0.6], yaw: [0, 1.2, 2.4] },
+    latency: 358,
+    latencyHistory: [120, 210, 358],
+    catalog,
+    records: [],
+    logs: [],
+    history: [[], [], []]
+  };
+  const html = renderers.overview(s);
+  assert.ok(!/ style="/.test(html), 'strict CSP: no inline style attributes');
+  assert.ok(html.includes('ov-status-bar') && html.includes('192.168.0.205') && html.includes('358 ms') && html.includes('tone-slow'), 'status bar shows IP and slow ping warning');
+  assert.ok(html.includes('tp-schematic') && html.includes('ID 01') && html.includes('ID 16') && html.includes('480'), 'TonyPi schematic renders all 16 live joints');
+  assert.ok(!html.includes('robot-studio.svg') && !html.includes('Servo positions'), 'cartoon image and duplicate 16-box table removed');
+  assert.ok(!html.includes('Quick start') && !html.includes('Joint health') && !html.includes('Recent activity'), 'Quick start, Joint health and Recent activity removed');
+  assert.ok(html.includes('Link latency') && html.includes('IMU orientation') && html.includes('R -1.1°') && html.includes('P -0.6°') && html.includes('Y +2.4°'), 'live sparklines rendered');
+  assert.ok(!html.includes('component-search'), 'Hardware search hidden for <= 12 items');
+});

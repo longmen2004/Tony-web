@@ -1,4 +1,5 @@
 const { execFile } = require('node:child_process');
+const fs = require('node:fs');
 const net = require('node:net');
 const { AppError } = require('../domain/errors.cjs');
 
@@ -13,11 +14,11 @@ const remoteCommands = {
   status: "python3 -c 'import json,pathlib,subprocess; active=lambda name: subprocess.run([\"systemctl\",\"is-active\",name],capture_output=True,text=True).stdout.strip(); p=pathlib.Path(\"/sys/class/input/js0/device/name\"); print(json.dumps({\"program\":active(\"tonypi.service\"),\"gamepadService\":active(\"joystick.service\"),\"gamepadConnected\":pathlib.Path(\"/dev/input/js0\").exists(),\"gamepadName\":p.read_text().strip() if p.exists() else None}))'"
 };
 
-function createRobotProgramService({ config, repository, execute = execFile }) {
+function createRobotProgramService({ config, repository, execute = execFile, keyExists = (execute === execFile ? fs.existsSync : () => true) }) {
   async function run(robotId, action) {
     const robot = repository.requireRobot(robotId);
     if (!Object.hasOwn(remoteCommands, action)) throw new AppError('INVALID_PARAMS', 'Unsupported program action.');
-    if (!config.sshKeyPath || !net.isIPv4(robot.ip) || robot.ip !== config.sshRobotAddress) {
+    if (!config.sshKeyPath || !keyExists(config.sshKeyPath) || !net.isIPv4(robot.ip) || robot.ip !== config.sshRobotAddress) {
       throw new AppError('PROGRAM_CONTROL_UNAVAILABLE', 'Program control is not configured for this robot.', 501);
     }
     const args = ['-i', config.sshKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',

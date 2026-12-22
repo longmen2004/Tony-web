@@ -38,14 +38,13 @@ test('start runs one mode only after stopping the previous task', async () => {
   assert.deepEqual(calls, ['ssh:pauseGamepad', 'StopFunc', 'StopActionGroup', 'manual.stopAll', 'UnloadFunc', 'LoadFunc', 'StartFunc']);
 });
 
-test('gamepad start checks the physical controller and starts joystick.service last', async () => {
+test('gamepad start stops previous tasks and calls StartJoystickMode via RPC without SSH', async () => {
   const { service, calls } = setup();
-  await service.handle('r', { action: 'start', mode: 1, method: 'gamepad' });
-  assert.equal(calls[0], 'ssh:status');
-  assert.equal(calls.at(-1), 'ssh:startGamepad');
-  const missing = setup({ program: action => action === 'status' ? { gamepadConnected: false } : undefined });
-  await assert.rejects(missing.service.handle('r', { action: 'start', mode: 1, method: 'gamepad' }), { code: 'GAMEPAD_DISCONNECTED' });
-  assert.ok(!missing.calls.includes('LoadFunc'));
+  const res = await service.handle('r', { action: 'start', mode: 1, method: 'gamepad' });
+  assert.deepEqual(res, { started: true, mode: 1, method: 'gamepad' });
+  assert.equal(calls.at(-1), 'StartJoystickMode');
+  assert.ok(!calls.includes('ssh:status') && !calls.includes('ssh:startGamepad'), 'no SSH needed to start Gamepad');
+  assert.ok(!calls.includes('LoadFunc') && !calls.includes('StartFunc'), 'runs StartJoystickMode directly');
 });
 
 test('invalid control requests never reach the robot', async () => {
@@ -184,7 +183,7 @@ test('mode switch and Gamepad wait for PC movement to report active:false before
   assert.deepEqual(await service.handle('r', { action: 'start', mode: 1, method: 'gamepad' }), { started: true, mode: 1, method: 'gamepad' });
   assert.ok(calls.indexOf('StopPCMovement') < calls.indexOf('UnloadFunc'));
   assert.ok(calls.lastIndexOf('GetPCMovementStatus') < calls.indexOf('UnloadFunc'), 'unload only after active:false');
-  assert.equal(calls.at(-1), 'ssh:startGamepad');
+  assert.equal(calls.at(-1), 'StartJoystickMode');
 });
 
 test('Gamepad control pauses joint reads (same servo bus as the gait) until it is stopped', async () => {

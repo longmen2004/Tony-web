@@ -519,7 +519,7 @@ test('only app.js and the bridge use V2; every other control, page and component
   const users = files.filter(file => /v2\/|createV2|\/api\/v2/.test(readFileSync(new URL(file, root), 'utf8')));
   // pages/status.mjs only mentions V2 because it renders the presentation-only
   // apiSessionPanel (Servo Workspace sign-in); it must never reach V2 itself.
-  assert.deepEqual(users.sort(), ['app.js', 'pages/status.mjs']);
+  assert.deepEqual(users.sort(), ['app.js']);
   const statusPage = readFileSync(new URL('pages/status.mjs', root), 'utf8');
   const statusImports = [...statusPage.matchAll(/^\s*import\b[^;]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
   assert.ok(statusImports.includes('../components/api-session.mjs'), 'Status imports the session panel component');
