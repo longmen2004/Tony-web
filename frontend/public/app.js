@@ -850,9 +850,8 @@ function updateSensorDom() {
     : !!pd?.jogMode && !state.busy && !pd?.activity && !pd?.running && !state.demo && active() && hasCommand(state.catalog, 'SetBusServoPulse', state.hardware);
   const isEditingPoseFrame = poseDesignerOpen() && pd?.editingFrame !== null && !!pd?.editingDraft;
   $$('[data-pose-measured]').forEach(el => {
-    if (isEditingPoseFrame) return;
     const id = Number(el.dataset.poseMeasured);
-    const live = state.positions[id - 1];
+    const live = isEditingPoseFrame ? pd.editingDraft[id] : state.positions[id - 1];
     if (!Number.isFinite(live)) return;
     const rowJogAllowed = jogAllowed && (isJointTest || (pd?.selected || []).includes(id));
     const rounded = Math.round(live);

@@ -512,9 +512,23 @@ export function createPoseDesigner(ctx) {
         }
         state.positionsAt = ts;
       }
+      let nextEditingDraft = d.editingDraft;
+      if (d.editingFrame !== null && d.editingDraft) {
+        let updated = false;
+        const draftCopy = { ...d.editingDraft };
+        for (const [idStr, val] of Object.entries(read.measured)) {
+          const sid = Number(idStr);
+          if (d.torque[sid] === 'released' && Number.isFinite(val)) {
+            const clamped = Math.max(PULSE.min, Math.min(PULSE.max, Math.round(val)));
+            if (draftCopy[sid] !== clamped) { draftCopy[sid] = clamped; updated = true; }
+          }
+        }
+        if (updated) nextEditingDraft = draftCopy;
+      }
       set({
         measured: read.measured,
         measuredAt: ts,
+        ...(d.editingFrame !== null && nextEditingDraft !== d.editingDraft ? { editingDraft: nextEditingDraft } : {}),
         ...(silent ? {} : { notice: { tone: 'ok', text: `Read current positions for ${Object.keys(read.measured).length} servos.` } })
       });
       if (domOnly && typeof onLiveNudge === 'function') onLiveNudge();

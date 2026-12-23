@@ -149,7 +149,7 @@ export function jointMoveTable(state, opts = {}) {
       </div>
       ${pairMode !== 'off' ? `<span class="mode-hint jm-pair-hint">${pairMode === 'mirror' ? 'Mirror (±): moving e.g. Left knee (ID 03) moves Right knee (ID 11) in opposite pulse sign for matching physical motion.' : 'Same (+/+): both Left and Right twin servos move by the exact same pulse delta.'}</span>` : ''}
     </div>
-    ${isEditingFrame ? `<div class="pose-edit-banner" role="status"><strong>Editing: ${esc(editingLabel)}</strong><span class="mode-hint">Adjust joint positions below, then press Save or Cancel.</span></div>` : ''}
+    ${isEditingFrame ? `<div class="pose-edit-banner" role="status"><strong>Editing: ${esc(editingLabel)}</strong><span class="mode-hint">Use Release mode (pose by hand) or Move joints below, then press Save or Cancel.</span></div>` : ''}
     <div class="pose-table-wrap"><table class="pose-table jm-table">
       <thead><tr>${selectable ? '<th>Pick</th>' : ''}<th>Joint</th><th>Adjust (slider · −/+ · pulse)</th></tr></thead>
       ${groups.map(g => {

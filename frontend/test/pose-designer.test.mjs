@@ -1124,4 +1124,33 @@ test('Timeline Edit loads the frame into the main Pose Designer joints table wit
   await h.designer.previewFrame(0);
   assert.equal(h.d().measured[6], 640, 'preview updates displayed servo position to frame target');
   assert.equal(h.state.positions[5], 640);
+
+  // Edit Frame 2 using BOTH Release mode (hand-posed readback) AND Move joints, then Save.
+  let handPose = [...POSE];
+  handPose[5] = 710; // ID 6 moved by hand while released
+  handPose[13] = 300; // ID 14 NOT released — must not overwrite Frame 2's ID 14
+  const h2 = await readyHarness({
+    overrides: {
+      ...withConfig(VERIFIED),
+      GetBusServosPulse: () => [...handPose]
+    }
+  });
+  await h2.designer.capture({ asNewFrame: true }); // Frame 1 gets handPose
+  handPose[5] = 575; handPose[13] = 425;
+  await h2.designer.capture({ asNewFrame: true }); // Frame 2 starts with ID 6=575, ID 14=425
+  h2.designer.toggleEditFrame(1);
+  h2.designer.setReleaseMode(true);
+  h2.designer.toggleServo(6, true);
+  await h2.designer.release();
+  handPose[5] = 720; handPose[13] = 310;
+  await h2.designer.refreshPositions({ silent: true, domOnly: true });
+  assert.equal(h2.d().editingDraft[6], 720, 'released joint updates editingDraft live from hand posing');
+  assert.equal(h2.d().editingDraft[14], 425, 'unreleased joint keeps Frame 2 value untouched');
+  // Now also fine-tune ID 14 using Move joints and Save both changes together.
+  h2.designer.setJogMode(true);
+  h2.designer.toggleServo(14, true);
+  await h2.designer.setServoPulse(14, 390);
+  assert.equal(h2.designer.saveEditFrame(), true);
+  assert.equal(h2.d().project.frames[1].servos[6], 720, 'Release-mode hand edit saved to Frame 2');
+  assert.equal(h2.d().project.frames[1].servos[14], 390, 'Move-joints edit saved to Frame 2');
 });

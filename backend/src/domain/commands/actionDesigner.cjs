@@ -41,6 +41,7 @@ module.exports = {
     category: "action-designer",
     parameters: ["name", "frames", "overwrite"],
     resultFormat: "vendor-array",
+    timeoutMs: 25000,
     failureDetails: ["code"],
     notes: "Saves frames under an action name. overwrite=false must refuse an existing name (expected code action_exists). The Pi chooses the file path."
   },
@@ -48,12 +49,14 @@ module.exports = {
     category: "action-designer",
     parameters: [],
     resultFormat: "vendor-array",
+    timeoutMs: 15000,
     notes: "Saved user actions: {actions:[{name, frames?, modified?}]} or a list of names."
   },
   GetUserAction: {
     category: "action-designer",
     parameters: ["name"],
     resultFormat: "vendor-array",
+    timeoutMs: 15000,
     failureDetails: ["code"],
     notes: "One saved action in the canonical shape {schema_version, name, frames}."
   },
@@ -61,12 +64,14 @@ module.exports = {
     category: "action-designer",
     parameters: ["old_name", "new_name"],
     resultFormat: "vendor-array",
+    timeoutMs: 15000,
     failureDetails: ["code"]
   },
   DeleteUserAction: {
     category: "action-designer",
     parameters: ["name"],
     resultFormat: "vendor-array",
+    timeoutMs: 15000,
     failureDetails: ["code"]
   },
   PlayUserAction: {
