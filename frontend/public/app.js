@@ -489,9 +489,8 @@ const SERVO_WORKSPACE_TASKS = { 'servo-ws-apply': 'applyPulses', 'servo-ws-relea
 // but a cancelled confirmation is logged as nothing sent.
 async function moveJointTestServo(id, target) {
   if (!active() || state.busy || !state.jointTest?.jogMode) return;
-  const hw = state.hardware?.servos?.[id];
-  const min = Number.isFinite(hw?.limit_min) ? hw.limit_min : 0;
-  const max = Number.isFinite(hw?.limit_max) ? hw.limit_max : 1000;
+  const min = 0;
+  const max = 1000;
   const val = Math.max(min, Math.min(max, Math.round(Number(target))));
   if (!Number.isFinite(val)) return;
   const readPos = sid => Number.isFinite(state.positions?.[sid - 1])
@@ -504,9 +503,8 @@ async function moveJointTestServo(id, target) {
     const partnerId = pairPartnerOf(id);
     const pBase = partnerId ? readPos(partnerId) : null;
     if (partnerId && Number.isFinite(pBase)) {
-      const pHw = state.hardware?.servos?.[partnerId];
-      const pMin = Number.isFinite(pHw?.limit_min) ? pHw.limit_min : 0;
-      const pMax = Number.isFinite(pHw?.limit_max) ? pHw.limit_max : 1000;
+      const pMin = 0;
+      const pMax = 1000;
       const delta = val - Math.round(base);
       if (delta !== 0) {
         const pNext = Math.max(pMin, Math.min(pMax, Math.round(pBase) + (pairMode === 'mirror' ? -delta : delta)));
@@ -850,7 +848,9 @@ function updateSensorDom() {
   const jogAllowed = isJointTest
     ? !!state.jointTest?.jogMode && !state.busy && active() && (state.demo || hasCommand(state.catalog, 'SetBusServoPulse', state.hardware))
     : !!pd?.jogMode && !state.busy && !pd?.activity && !pd?.running && !state.demo && active() && hasCommand(state.catalog, 'SetBusServoPulse', state.hardware);
+  const isEditingPoseFrame = poseDesignerOpen() && pd?.editingFrame !== null && !!pd?.editingDraft;
   $$('[data-pose-measured]').forEach(el => {
+    if (isEditingPoseFrame) return;
     const id = Number(el.dataset.poseMeasured);
     const live = state.positions[id - 1];
     if (!Number.isFinite(live)) return;
@@ -2368,14 +2368,26 @@ async function perform(op, button) {
           guard();
           await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
           state.jointCalibration = freshJointCalibration();
-  state.standPitch = freshStandPitchCalibration();
         }, { message: 'Calibration cancelled — robot returned to starting pose.' });
       }
       return runWrite('Start joint calibration', async () => {
         const reply = await command('StartJointCalibration', []);
         const parsed = parseJointCalibrationStart(reply);
+        if (hasCommand(state.catalog, 'GetBusServosPulse', state.hardware) || state.demo) {
+          try {
+            const raw = await command('GetBusServosPulse', ['angularReadback']);
+            const values = readArray(raw).map(Number);
+            if (values.length) {
+              state.positions = values;
+              state.positionsAt = Date.now();
+            }
+          } catch { /* keep existing positions if readback fails */ }
+        }
         const id = Number(jc.selectedId) || 1;
-        const pulse = Number.isInteger(parsed.savedRef[id]) ? parsed.savedRef[id] : jc.pulse;
+        const live = state.positions?.[id - 1];
+        const pulse = Number.isInteger(parsed.savedRef[id])
+          ? parsed.savedRef[id]
+          : Number.isFinite(live) ? Math.max(0, Math.min(1000, Math.round(live))) : jc.pulse;
         state.jointCalibration = {
           ...jc,
           active: true,
@@ -2499,6 +2511,9 @@ async function perform(op, button) {
     case 'pose-frame-delete': return poseDesigner.frameOp('delete');
     case 'pose-frame-zero': return poseDesigner.addZeroPointFrame();
     case 'pose-stand-legs': return poseDesigner.standLegsOnly(2000);
+    case 'pose-frame-edit': return poseDesigner.toggleEditFrame(Number(button.dataset.index));
+    case 'pose-frame-edit-save': return poseDesigner.saveEditFrame();
+    case 'pose-frame-edit-cancel': return poseDesigner.cancelEditFrame();
     case 'pose-frames-clear': return poseDesigner.clearFrames();
     case 'pose-frame-up': return poseDesigner.frameOp('up');
     case 'pose-frame-down': return poseDesigner.frameOp('down');

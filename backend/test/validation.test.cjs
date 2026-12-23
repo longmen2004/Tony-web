@@ -92,7 +92,7 @@ const invalidCases = [
   ["SetAutoStandUp", [1]], ["RunAction", ["../escape", 1]], ["RunAction", ["stand", -1]],
   ["RunActionFrom", ["../bad", "stand", 1]], ["SingAndDance", [5]],
   ["StopActionGroup", ["stopAction"]], ["LoadFunc", [19]],
-  ["SetBusServoPulse", [500, 2, 1, 500]], ["SetBusServoPulse", [500, 1, 1, 100]],
+  ["SetBusServoPulse", [500, 2, 1, 500]], ["SetBusServoPulse", [500, 1, 1, 1001]],
   ["SetBusServoPulse", [500, 1, 17, 500]], ["SetBusServoPulse", [500, 2, 1, 500, 1, 600]],
   ["SetPWMServo", [500, 1, 3, 1500]], ["set_pwm_servo", [500, 1, 1, 3000]],
   ["HoldBusServoIDs", []], ["HoldBusServoIDs", [0]], ["HoldBusServoIDs", [17]],

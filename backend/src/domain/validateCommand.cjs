@@ -164,7 +164,7 @@ function validateServoIds(ids, hardware) {
   check(new Set(ids).size === ids.length, "Servo IDs must be unique");
 }
 
-function validateServoMove(params, hardware, pwm) {
+function validateServoMove(params, hardware, pwm, enforceLimits = false) {
   const [duration, count, ...pairs] = params;
   integer(duration, "durationMs", 0, 30000);
   integer(count, "count", 1, pwm ? 2 : 253);
@@ -178,7 +178,7 @@ function validateServoMove(params, hardware, pwm) {
     const id = pairs[index];
     const pulse = pairs[index + 1];
     integer(pulse, "pulse", pwm ? 500 : 0, pwm ? 2500 : 1000);
-    if (!pwm && hardware?.servos?.[id]) {
+    if (!pwm && enforceLimits && hardware?.servos?.[id]) {
       const limits = hardware.servos[id];
       const min = limits.limit_min ?? 0;
       const max = limits.limit_max ?? 1000;
@@ -199,8 +199,8 @@ function workspaceChanges(changes, hardware) {
     check(Object.keys(change).sort().join(",") === "id,pulse", "changes[" + index + "] must contain exactly id and pulse");
   });
   const { pulse } = SERVO_WORKSPACE_RULES;
-  // Same checks as SetBusServoPulse: unique IDs within servo_count, pulse 0..1000 and configured limits.
-  validateServoMove([0, changes.length, ...changes.flatMap(change => [change.id, change.pulse])], hardware, false);
+  // Same checks as SetBusServoPulse plus configured per-servo workspace limits.
+  validateServoMove([0, changes.length, ...changes.flatMap(change => [change.id, change.pulse])], hardware, false, true);
   changes.forEach(change => integer(change.pulse, "pulse", pulse.min, pulse.max));
 }
 function workspaceDuration(value, range) {

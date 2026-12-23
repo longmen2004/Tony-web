@@ -79,15 +79,15 @@ test('name, duration and pulse validation', () => {
   assert.equal(durationError(100), ''); assert.equal(durationError(30000), '');
   for (const bad of [99, 30001, 250.5, NaN, '500']) assert.notEqual(durationError(bad), '', String(bad));
   const servo = config().servos[5];
-  assert.equal(pulseError(servo, 150), ''); assert.equal(pulseError(servo, 850), '');
-  for (const bad of [149, 851, 500.5, NaN]) assert.notEqual(pulseError(servo, bad), '');
+  assert.equal(pulseError(servo, 0), ''); assert.equal(pulseError(servo, 1000), '');
+  for (const bad of [-1, 1001, 500.5, NaN]) assert.notEqual(pulseError(servo, bad), '');
   assert.equal(parseWhole('500'), 500); assert.ok(Number.isNaN(parseWhole('5.5'))); assert.ok(Number.isNaN(parseWhole('')));
 });
 
 test('a frame needs a valid pulse for every configured servo; failed IDs are named', () => {
   const c = config();
   assert.deepEqual(frameProblems(makeFrame(fullPulses(), 500), c).errors, []);
-  const pulses = fullPulses(); delete pulses[3]; pulses[6] = 900; pulses[20] = 500;
+  const pulses = fullPulses(); delete pulses[3]; pulses[6] = 1001; pulses[20] = 500;
   const problem = frameProblems({ duration_ms: 50, servos: pulses }, c);
   assert.deepEqual(problem.failedIds, [3, 6, 20]);
   assert.match(problem.errors.join(' '), /Duration must be/);
@@ -101,10 +101,10 @@ test('capture readback is all-or-nothing and lists failed IDs', () => {
   const ok = pulsesFromReadback(POSE, c);
   assert.deepEqual(ok.failedIds, []);
   assert.deepEqual(ok.pulses, fullPulses());
-  const values = [...POSE]; values[3] = null; values[14] = 900; // ID 4 missing, ID 15 outside 150–850
+  const values = [...POSE]; values[3] = null; values[14] = 1001; // ID 4 missing, ID 15 outside 0–1000
   const bad = pulsesFromReadback(values, c);
   assert.deepEqual(bad.failedIds, [4, 15]);
-  assert.equal(bad.measured[15], 900, 'the reading is still shown');
+  assert.equal(bad.measured[15], 1001, 'the reading is still shown');
   assert.deepEqual(pulsesFromReadback(POSE.slice(0, 10), c).failedIds, [11, 12, 13, 14, 15, 16]);
   assert.deepEqual(pulsesFromReadback([POSE], c).failedIds, [], 'nested vendor array is flattened like Overview');
 });
@@ -355,9 +355,9 @@ test('capture → frames → edit → timeline operations', async () => {
   h.designer.addFrame();
   assert.deepEqual(h.d().project.frames, [{ duration_ms: 500, servos: fullPulses(), label: 'Frame 1' }]);
   assert.equal(h.d().dirty, true);
-  h.designer.setDraft(1, '650'); h.designer.setDraft(6, '900');
+  h.designer.setDraft(1, '650'); h.designer.setDraft(6, '1001');
   h.designer.applyToFrame();
-  assert.deepEqual(h.d().failedIds, [6], '900 is outside 150–850');
+  assert.deepEqual(h.d().failedIds, [6], '1001 is outside 0–1000');
   assert.equal(h.d().project.frames[0].servos[1], 500, 'nothing applied');
   h.designer.setDraft(6, '800'); h.designer.applyToFrame();
   assert.equal(h.d().project.frames[0].servos[1], 650);
@@ -539,7 +539,7 @@ test('ready page: unified Release + Move joints view, pulse inputs, pair control
   assert.ok(html.indexOf('class="pose-view-filter"') < html.indexOf('<table class="pose-table jm-table">'), 'SHOW bar sits directly above the unified joints table');
   assert.match(html, /href="\/imag\/robot_front\.jpg"/, 'robot diagram rendered');
   for (const group of ['all', 'left_leg', 'right_leg', 'left_arm', 'right_arm']) assert.match(html, new RegExp(`data-view-filter="${group}"`), group);
-  assert.match(html, /value="575"[^>]*data-joint-move-input="6"[^>]*data-pose-measured="6" data-min="150" data-max="850"/, 'editable pulse input shows current reading');
+  assert.match(html, /value="575"[^>]*data-joint-move-input="6"[^>]*data-pose-measured="6" data-min="0" data-max="1000"/, 'editable pulse input shows full 0–1000 range');
   assert.match(html, /data-pose-step-dec="6"[^>]*disabled/, 'jog off by default: minus disabled');
   assert.match(html, /data-pose-step-inc="6"[^>]*disabled/, 'jog off by default: plus disabled');
   assert.doesNotMatch(html, /<th>Frame<\/th><\/tr><\/thead><tbody/, 'Frame column removed from Joints table');
@@ -708,7 +708,7 @@ test('Pose Designer usability: view filter, clear selection, auto-apply slider e
   h.designer.setDraft(6, '700');
   assert.equal(h.designer.commitDraft(6), true);
   assert.equal(h.d().project.frames[0].servos[6], 700);
-  h.designer.setDraft(6, '950'); // outside 150-850
+  h.designer.setDraft(6, '1001'); // outside 0-1000
   assert.equal(h.designer.commitDraft(6), false);
   assert.equal(h.d().project.frames[0].servos[6], 700);
 
@@ -916,32 +916,36 @@ test('Move joints (±10) switch unlocks live − / + click/hold and blocks out-o
   assert.equal(await h.designer.nudgeServo(6, -10, { liveOnly: true }), true);
   assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 575]]);
 
-  // Near min boundary (154): −10 clamps cleanly to exact min 150, then another −10 is blocked.
-  h.state.positions[5] = 154; h.state.positionsAt = Date.now() + 5;
-  assert.equal(await h.designer.nudgeServo(6, -10, { liveOnly: true }), true);
-  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 150]]);
+  // Full 0–1000 range: arm servo ID 6 can move past 150/850 (e.g. to 950 or 50) for object pickup.
+  assert.equal(await h.designer.setServoPulse(6, 950, { liveOnly: true }), true);
+  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [200, 1, 6, 950]]);
 
-  // Boundary check: ID 6 has limits 150–850. At min (150), − is blocked; at max (850), + is blocked.
+  // Near min boundary (4): −10 clamps cleanly to exact min 0, then another −10 is blocked.
+  h.state.positions[5] = 4; h.state.positionsAt = Date.now() + 5;
+  assert.equal(await h.designer.nudgeServo(6, -10, { liveOnly: true }), true);
+  assert.deepEqual(h.calls.at(-1), ['SetBusServoPulse', [110, 1, 6, 0]]);
+
+  // Boundary check: full 0–1000 limits. At min (0), − is blocked; at max (1000), + is blocked.
   const callsBeforeBounds = h.calls.length;
   const minHtml = poseDesignerPanel(h.state);
   assert.match(minHtml, /data-pose-step-dec="6"[^>]*disabled/, 'at min: minus button disabled');
   assert.doesNotMatch(minHtml, /data-pose-step-inc="6"[^>]*disabled/, 'at min: plus button enabled');
   assert.equal(await h.designer.nudgeServo(6, -10), false);
-  assert.match(h.d().notice.text, /reached its limit \(150–850\)/);
+  assert.match(h.d().notice.text, /reached its limit \(0–1000\)/);
   assert.equal(h.calls.length, callsBeforeBounds, 'nothing sent past min');
 
-  h.state.positions[5] = 850; h.state.positionsAt = Date.now() + 20;
+  h.state.positions[5] = 1000; h.state.positionsAt = Date.now() + 20;
   const maxHtml = poseDesignerPanel(h.state);
   assert.match(maxHtml, /data-pose-step-inc="6"[^>]*disabled/, 'at max: plus button disabled');
   assert.equal(await h.designer.nudgeServo(6, 10), false);
   assert.equal(h.calls.length, callsBeforeBounds, 'nothing sent past max');
 
-  // Out-of-range measured reading (e.g. 146 < 150): both buttons locked and neither direction moves.
-  h.state.positions[5] = 146; h.state.positionsAt = Date.now() + 30;
+  // Out-of-range measured reading (e.g. -5 < 0): both buttons locked and neither direction moves.
+  h.state.positions[5] = -5; h.state.positionsAt = Date.now() + 30;
   const outHtml = poseDesignerPanel(h.state);
   assert.match(outHtml, /data-pose-step-dec="6"[^>]*disabled/);
   assert.match(outHtml, /data-pose-step-inc="6"[^>]*disabled/);
-  assert.match(outHtml, /Out of limit \(150–850\)/);
+  assert.match(outHtml, /Out of limit \(0–1000\)/);
   assert.equal(await h.designer.nudgeServo(6, 10), false);
   assert.equal(await h.designer.nudgeServo(6, -10), false);
   assert.equal(h.calls.length, callsBeforeBounds, 'nothing sent when out of range');
@@ -1067,4 +1071,57 @@ test('Stand object button sits next to Set zero point and calls StandLegsOnly(20
   assert.deepEqual(h.d().selected, [6, 7, 8, 14, 15, 16]);
   h.designer.setGroupSelected('left_arm', false);
   assert.deepEqual(h.d().selected, [14, 15, 16]);
+});
+
+test('Timeline Edit loads the frame into the main Pose Designer joints table with frame header and Save/Cancel', async () => {
+  const h = await readyHarness({ overrides: withConfig(VERIFIED) });
+  await h.designer.capture({ asNewFrame: true });
+  await h.designer.capture({ asNewFrame: true });
+
+  const tableHtml = poseDesignerPanel(h.state);
+  assert.doesNotMatch(tableHtml, /<th>Check<\/th>/, 'Check column header removed');
+  assert.doesNotMatch(tableHtml, />Ready<\/span>/, 'Ready status badge removed from Timeline rows');
+  assert.match(tableHtml, /data-op="pose-frame-edit" data-index="0"[^>]*>Edit<\/button>/);
+  assert.doesNotMatch(tableHtml, /class="pose-edit-banner"/, 'no edit banner before Edit is clicked');
+
+  // Click Edit on Frame 1 -> shows frame title banner above the main Joints table and Save/Cancel below it.
+  h.designer.toggleEditFrame(0);
+  const editHtml = poseDesignerPanel(h.state);
+  assert.doesNotMatch(editHtml, /class="pose-frame-editor"/, 'no separate duplicate editor under Timeline');
+  assert.match(editHtml, /class="pose-edit-banner"[^>]*><strong>Editing: Frame 1<\/strong>/);
+  assert.match(editHtml, /data-op="pose-frame-edit-save"[^>]*>Save<\/button>/);
+  assert.match(editHtml, /data-op="pose-frame-edit-cancel"[^>]*>Cancel<\/button>/);
+  assert.doesNotMatch(editHtml, /style="/, 'strict CSP: no inline styles');
+
+  // Controls stay locked while Move joints is OFF or Pick is not ticked.
+  assert.match(editHtml, /data-pose-step-inc="6"[^>]*disabled/, 'locked while Move joints is OFF');
+  assert.equal(await h.designer.setServoPulse(6, 620), false, 'refused while Move joints is OFF');
+  h.designer.setJogMode(true);
+  assert.equal(await h.designer.setServoPulse(6, 620), false, 'refused until Pick is ticked on ID 6');
+  h.designer.toggleServo(6, true);
+
+  // Adjust ID 6 pulse in edit draft; original Frame 1 is unchanged until Save is pressed.
+  assert.equal(await h.designer.setServoPulse(6, 620), true);
+  assert.equal(h.d().editingDraft[6], 620);
+  assert.equal(h.d().project.frames[0].servos[6], 575, 'not committed before Save');
+  assert.equal(await h.designer.nudgeServo(6, 10), true);
+  assert.equal(h.d().editingDraft[6], 630);
+
+  // Cancel discards edits cleanly.
+  h.designer.cancelEditFrame();
+  assert.equal(h.d().project.frames[0].servos[6], 575, 'Cancel discards draft changes');
+  assert.equal(h.d().editingFrame, null);
+
+  // Edit again and press Save -> commits to Frame 1 only (Frame 2 stays untouched).
+  h.designer.toggleEditFrame(0);
+  await h.designer.setServoPulse(6, 640);
+  assert.equal(h.designer.saveEditFrame(), true);
+  assert.equal(h.d().project.frames[0].servos[6], 640);
+  assert.equal(h.d().project.frames[1].servos[6], 575, 'other frames stay unchanged');
+  assert.equal(h.d().editingFrame, null);
+
+  // Pressing ▶ on Frame 1 updates displayed servo positions in state.positions and measured.
+  await h.designer.previewFrame(0);
+  assert.equal(h.d().measured[6], 640, 'preview updates displayed servo position to frame target');
+  assert.equal(h.state.positions[5], 640);
 });

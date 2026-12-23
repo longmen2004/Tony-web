@@ -93,7 +93,7 @@ test("validation, stale identities and unsupported hardware prevent command forw
   await assert.rejects(service.sendCommand(robot.id, "SetBusServosDeviation"), { code: "UNKNOWN_COMMAND" });
   await assert.rejects(service.sendCommand(robot.id, "SetBusServoDeviation", [1, 0]), { code: "UNSUPPORTED_HARDWARE" });
   assert.deepEqual(calls, ["GetHardwareConfig"]);
-  await assert.rejects(service.sendCommand(robot.id, "SetBusServoPulse", [500, 1, 1, 100]), { code: "INVALID_PARAMS" });
+  await assert.rejects(service.sendCommand(robot.id, "SetBusServoPulse", [500, 1, 1, 1001]), { code: "INVALID_PARAMS" });
   assert.ok(!calls.includes("SetBusServoPulse"));
   time = 1001;
   await assert.rejects(service.sendCommand(robot.id, "echo", ["hi"]), { code: "ROBOT_STALE" });

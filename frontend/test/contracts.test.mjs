@@ -28,7 +28,8 @@ test('saved joint positions produce the real gateway payload and preserve IDs', 
   assert.deepEqual(params, [1000, 3, 1, 500, 2, 388, 3, 500]);
   assert.doesNotThrow(() => validateCommand('SetBusServoPulse', params, demo.hardware));
   for (const action of actionPresets) assert.doesNotThrow(() => validateCommand('RunActionFrom', [action.library, action.action, 3]));
-  assert.throws(() => validateCommand('SetBusServoPulse', [1000, 1, 6, 10], demo.hardware), /limits/);
+  assert.doesNotThrow(() => validateCommand('SetBusServoPulse', [1000, 1, 6, 10], demo.hardware));
+  assert.throws(() => validateCommand('SetBusServoPulse', [1000, 1, 6, 1001], demo.hardware), /from 0 to 1000/);
 });
 
 test('controller-specific unsupported methods stay disabled', () => {

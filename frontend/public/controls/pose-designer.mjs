@@ -51,7 +51,7 @@ export function freshDesigner() {
   return {
     phase: 'idle', configEpoch: null, config: null, error: '',
     project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: 0,
-    selectedFrame: -1, group: null, selected: [], jointTab: 'release', releaseMode: false, jogMode: false, pairMode: 'off', activeJogId: null, activeJogPairId: null, diagramAction: null, viewFilter: 'all', autoApply: true,
+    selectedFrame: -1, editingFrame: null, editingDraft: null, group: null, selected: [], jointTab: 'release', releaseMode: false, jogMode: false, pairMode: 'off', activeJogId: null, activeJogPairId: null, diagramAction: null, viewFilter: 'all', autoApply: true,
     nextFrameLabel: '', draft: {},
     measured: {}, measuredAt: null, torque: {}, heldByButton: {},
     activity: null, running: null, failedIds: [], failures: [], notice: null,
@@ -166,7 +166,7 @@ export function durationError(value, config) {
 }
 export function pulseError(servo, value) {
   if (!servo) return 'This servo is not in the robot configuration.';
-  return int(value) && value >= servo.min && value <= servo.max ? '' : `pulse must be a whole number from ${servo.min} to ${servo.max}`;
+  return int(value) && value >= PULSE.min && value <= PULSE.max ? '' : `pulse must be a whole number from ${PULSE.min} to ${PULSE.max}`;
 }
 // "123" -> 123; anything else (empty, 1.5, text) -> NaN so validation reports it.
 export function parseWhole(text) {
@@ -223,9 +223,9 @@ export function pulsesFromReadback(result, config) {
   const pulses = {}, measured = {}, failures = [];
   for (const servo of config?.servos || []) {
     const value = values[servo.id - 1];
-    if (!int(value) || value < PULSE.min || value > PULSE.max) { failures.push({ id: servo.id, reason: 'no valid reading' }); continue; }
+    if (!int(value)) { failures.push({ id: servo.id, reason: 'no valid reading' }); continue; }
     measured[servo.id] = value;
-    if (value < servo.min || value > servo.max) failures.push({ id: servo.id, reason: `reading ${value} is outside ${servo.min}–${servo.max}` });
+    if (value < PULSE.min || value > PULSE.max) failures.push({ id: servo.id, reason: `reading ${value} is outside ${PULSE.min}–${PULSE.max}` });
     else pulses[servo.id] = value;
   }
   return { pulses, measured, failures, failedIds: failures.map(f => f.id) };
@@ -525,11 +525,8 @@ export function createPoseDesigner(ctx) {
       return false;
     }
   }
-  function effectiveLimits(servo) {
-    const hw = state.hardware?.servos?.[servo.id];
-    const min = Number.isFinite(hw?.limit_min) ? Math.max(servo.min, hw.limit_min) : servo.min;
-    const max = Number.isFinite(hw?.limit_max) ? Math.min(servo.max, hw.limit_max) : servo.max;
-    return { min, max };
+  function effectiveLimits() {
+    return { min: PULSE.min, max: PULSE.max };
   }
   function currentMeasured(id) {
     const d = view();
@@ -539,7 +536,7 @@ export function createPoseDesigner(ctx) {
     if (Number.isFinite(captured)) return captured;
     return Number.isFinite(live) ? live : null;
   }
-  function buildPairMoves(id, base, next) {
+  function buildPairMoves(id, base, next, readFn = currentMeasured) {
     const d = view();
     const moves = [{ id, pulse: next }];
     if (d.pairMode !== 'mirror' && d.pairMode !== 'same') return moves;
@@ -547,7 +544,7 @@ export function createPoseDesigner(ctx) {
     if (!partnerId) return moves;
     const partner = servoById(d.config, partnerId);
     if (!partner) return moves;
-    const pCur = currentMeasured(partnerId);
+    const pCur = readFn(partnerId);
     if (!Number.isFinite(pCur) || !Number.isFinite(base)) return moves;
     const { min: pMin, max: pMax } = effectiveLimits(partner);
     const pBase = Math.round(pCur);
@@ -593,6 +590,22 @@ export function createPoseDesigner(ctx) {
     const servo = servoById(d.config, id);
     if (!servo) return false;
     const { min, max } = effectiveLimits(servo);
+    if (d.editingFrame !== null && d.editingDraft) {
+      const base = Math.round(Number.isFinite(d.editingDraft[id]) ? d.editingDraft[id] : Math.round((min + max) / 2));
+      const next = Math.max(min, Math.min(max, base + delta));
+      if (next === base) return false;
+      const moves = buildPairMoves(id, base, next, sid => d.editingDraft[sid]);
+      const nextDraft = { ...d.editingDraft };
+      for (const m of moves) nextDraft[m.id] = m.pulse;
+      set({ editingDraft: nextDraft });
+      if (has('SetBusServoPulse') && !state.busy && !jogBusy) {
+        jogBusy = true;
+        try { await command('SetBusServoPulse', buildPulseArgs(110, moves)); } catch { /* keep draft edit */ }
+        finally { jogBusy = false; }
+      }
+      changed();
+      return true;
+    }
     const current = currentMeasured(id);
     if (!Number.isFinite(current)) {
       notice('error', `No current reading for ${servo.name} (ID ${id}) yet. Press Read positions first.`);
@@ -654,6 +667,20 @@ export function createPoseDesigner(ctx) {
     const val = Math.round(Number(target));
     if (!Number.isFinite(val)) return false;
     const next = Math.max(min, Math.min(max, val));
+    if (d.editingFrame !== null && d.editingDraft) {
+      const base = d.editingDraft[id];
+      const moves = buildPairMoves(id, base, next, sid => d.editingDraft[sid]);
+      const nextDraft = { ...d.editingDraft };
+      for (const m of moves) nextDraft[m.id] = m.pulse;
+      set({ editingDraft: nextDraft });
+      if (has('SetBusServoPulse') && !state.busy && !jogBusy) {
+        jogBusy = true;
+        try { await command('SetBusServoPulse', buildPulseArgs(200, moves)); } catch { /* keep draft edit */ }
+        finally { jogBusy = false; }
+      }
+      changed();
+      return true;
+    }
     try { need('SetBusServoPulse'); } catch (error) { notice('error', describeError(error, 'SetBusServoPulse')); return false; }
     const base = currentMeasured(id);
     const moves = buildPairMoves(id, base, next);
@@ -863,12 +890,41 @@ export function createPoseDesigner(ctx) {
       : moveFrame(d.project, index, kind === 'up' ? -1 : 1);
     if (result.project === d.project) return;
     const frame = result.project.frames[result.index];
-    mutate(result.project, { selectedFrame: result.index, draft: frame ? { ...frame.servos } : d.draft, notice: null }); changed();
+    const editingFrame = d.editingFrame === null ? null : result.project.frames[result.index] ? result.index : null;
+    mutate(result.project, { selectedFrame: result.index, editingFrame, draft: frame ? { ...frame.servos } : d.draft, notice: null }); changed();
   }
   function clearFrames() {
     const d = view();
     if (!d.project.frames.length) return;
-    mutate({ ...d.project, frames: [] }, { selectedFrame: -1, failedIds: [], failures: [], notice: { tone: 'info', text: 'Cleared all frames.' } });
+    mutate({ ...d.project, frames: [] }, { selectedFrame: -1, editingFrame: null, editingDraft: null, failedIds: [], failures: [], notice: { tone: 'info', text: 'Cleared all frames.' } });
+    changed();
+  }
+  function toggleEditFrame(index) {
+    const d = view(), frame = d.project.frames[index];
+    if (!frame) return;
+    if (d.editingFrame === index) { set({ editingFrame: null, editingDraft: null }); changed(); return; }
+    set({ selectedFrame: index, editingFrame: index, editingDraft: { ...frame.servos }, draft: { ...frame.servos }, notice: null });
+    changed();
+  }
+  function saveEditFrame() {
+    const d = view();
+    if (d.editingFrame === null || !d.editingDraft) return false;
+    const frame = d.project.frames[d.editingFrame];
+    if (!frame) { set({ editingFrame: null, editingDraft: null }); changed(); return false; }
+    const frameTitle = frame.label || `Frame ${d.editingFrame + 1}`;
+    const patch = frame.zeroPoint ? { servos: { ...d.editingDraft }, zeroPoint: false } : { servos: { ...d.editingDraft } };
+    mutate(updateFrame(d.project, d.editingFrame, patch), {
+      editingFrame: null,
+      editingDraft: null,
+      draft: { ...d.editingDraft },
+      notice: { tone: 'ok', text: `Saved edits to ${frameTitle}.` }
+    });
+    changed();
+    return true;
+  }
+  function cancelEditFrame() {
+    if (view().editingFrame === null) return;
+    set({ editingFrame: null, editingDraft: null, notice: { tone: 'info', text: 'Cancelled frame edit.' } });
     changed();
   }
   function moveFrameTo(from, to) {
@@ -960,6 +1016,9 @@ export function createPoseDesigner(ctx) {
         guard(); markRunning('preview', frame.duration_ms);
         if (ids.length) setTorque(ids, 'held');
         set({ notice: { tone: 'ok', text: `Preview of frame ${index + 1} (stand_slow) requested.` } });
+        schedule(() => {
+          if (view().editingFrame === null && !state.busy) refreshPositions({ silent: true, domOnly: true }).catch(() => {});
+        }, Math.max(1200, frame.duration_ms + 200));
       }, { activity: 'preview', message: 'Stand slow (Zero point) requested.' });
       return;
     }
@@ -969,8 +1028,23 @@ export function createPoseDesigner(ctx) {
     await write(`Preview frame ${index + 1}`, 'PreviewPose', async guard => {
       if (typeof beforeCommand === 'function') await beforeCommand();
       await command('PreviewPose', [canonicalFrame(frame)]);
-      guard(); markRunning('preview', frame.duration_ms); setTorque(Object.keys(frame.servos).map(Number), 'held');
-      set({ notice: { tone: 'ok', text: `Preview of frame ${index + 1} requested (${frame.duration_ms} ms).` } });
+      guard(); markRunning('preview', frame.duration_ms);
+      const ids = Object.keys(frame.servos).map(Number);
+      setTorque(ids, 'held');
+      const ts = now();
+      const nextMeasured = { ...view().measured };
+      for (const id of ids) {
+        const val = frame.servos[id];
+        if (Number.isFinite(val)) {
+          nextMeasured[id] = val;
+          if (Array.isArray(state.positions)) state.positions[id - 1] = val;
+        }
+      }
+      if (Array.isArray(state.positions)) state.positionsAt = ts;
+      set({ measured: nextMeasured, measuredAt: ts, notice: { tone: 'ok', text: `Preview of frame ${index + 1} requested (${frame.duration_ms} ms).` } });
+      schedule(() => {
+        if (view().editingFrame === null && !state.busy) refreshPositions({ silent: true, domOnly: true }).catch(() => {});
+      }, frame.duration_ms + 250);
     }, { activity: 'preview', message: 'Preview requested.' });
   }
   async function previewFrame(index) {
@@ -1068,7 +1142,7 @@ export function createPoseDesigner(ctx) {
     const wasRunning = !!view().running;
     clearPoseStandTimer();
     if (runningTimer) { unschedule(runningTimer); runningTimer = null; }
-    set({ project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: view().rev + 1, selectedFrame: -1, draft: {},
+    set({ project: emptyProject(), savedName: null, dirty: false, framesDirty: false, rev: view().rev + 1, selectedFrame: -1, editingFrame: null, editingDraft: null, draft: {},
       group: null, selected: [], releaseMode: false, jogMode: false, activeJogId: null, activeJogPairId: null, heldByButton: {}, diagramAction: null, running: null, failedIds: [], failures: [],
       notice: { tone: 'info', text: 'New action. Capture a pose to add the first frame.' } });
     changed();
@@ -1106,7 +1180,7 @@ export function createPoseDesigner(ctx) {
       const project = { ...result.project, frames: result.project.frames.map((f, i) => f.label ? f : { ...f, label: `Frame ${i + 1}` }) };
       const first = project.frames[0];
       const problems = projectProblems(project, view().config);
-      set({ project, savedName: name, dirty: false, framesDirty: false, rev: view().rev + 1, selectedFrame: first ? 0 : -1, draft: first ? { ...first.servos } : {},
+      set({ project, savedName: name, dirty: false, framesDirty: false, rev: view().rev + 1, selectedFrame: first ? 0 : -1, editingFrame: null, editingDraft: null, draft: first ? { ...first.servos } : {},
         failedIds: problems.failedIds, failures: [], libraryOpen: false,
         notice: problems.errors.length ? { tone: 'error', text: `Loaded ${name}, but it needs fixing before it can be saved: ${problems.errors.slice(0, 3).join(' ')}` }
           : { tone: 'ok', text: `Loaded ${name} (${project.frames.length} frame${project.frames.length === 1 ? '' : 's'}).` } });
@@ -1232,6 +1306,6 @@ export function createPoseDesigner(ctx) {
       selectedFrame: d.project.frames.length ? Math.max(0, d.selectedFrame) : -1, draft: d.draft };
   }
 
-  return { loadConfig, selectGroup, toggleGroup, setGroupSelected, setJointTab, setReleaseMode, setJogMode, setPairMode, refreshPositions, nudgeServo, setServoPulse, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, setNextFrameLabel, setFrameLabel, selectFrame, addFrame, addZeroPointFrame, standLegsOnly, applyToFrame, frameOp, clearFrames, moveFrameTo,
+  return { loadConfig, selectGroup, toggleGroup, setGroupSelected, setJointTab, setReleaseMode, setJogMode, setPairMode, refreshPositions, nudgeServo, setServoPulse, clearSelection, setViewFilter, setAutoApply, toggleServo, setDraft, commitDraft, restore, setName, setDuration, setNextFrameLabel, setFrameLabel, selectFrame, addFrame, addZeroPointFrame, standLegsOnly, applyToFrame, frameOp, clearFrames, moveFrameTo, toggleEditFrame, saveEditFrame, cancelEditFrame, closeEditFrame: cancelEditFrame,
     release, hold, capture, preview, previewFrame, play, stop, refreshList, toggleLibrary, newProject, open, save, rename, remove, reset };
 }

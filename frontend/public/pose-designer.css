@@ -133,7 +133,12 @@
 .pose-cell-flex { display:flex; align-items:center; gap:6px; }
 .pose-cell-between { justify-content:space-between; }
 .pose-frame-diff { color:var(--primary-text); font-weight:700; }
+.pose-row-edit { height:26px; padding:0 9px; font-size:11.5px; }
 .pose-row-preview { font-size:12px; padding:2px 6px; }
+.pose-edit-banner { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:9px 12px; border:1px solid var(--primary-border); border-radius:var(--r-md, 8px); background:var(--primary-soft); color:var(--primary-text); }
+.pose-edit-banner strong { font-size:13.5px; }
+.pose-edit-banner .mode-hint { margin:0; color:var(--text-2, var(--muted)); }
+.pose-edit-footer { display:flex; align-items:center; justify-content:flex-end; gap:8px; padding-top:10px; border-top:1px solid var(--border, var(--line)); }
 .pose-drag-grip { cursor:grab; color:var(--text-3, var(--muted)); font-size:13px; letter-spacing:-1px; padding:2px 3px; user-select:none; }
 .pose-drag-grip:active { cursor:grabbing; }
 .pose-frame-num { display:inline-flex; align-items:center; justify-content:center; min-width:22px; height:22px; padding:0 5px; border-radius:6px; background:var(--surface-2); color:var(--text-3, var(--muted)); font-size:11.5px; font-weight:600; }

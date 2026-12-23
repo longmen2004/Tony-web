@@ -139,6 +139,9 @@ function joints(state, d, off) {
     ? `<div class="pose-selected-chips" aria-label="Selected servo IDs">${d.selected.map(id => `<span class="pose-id-chip mono">ID ${pad(id)}</span>`).join('')}</div>`
     : '';
 
+  const editingFrameObj = Number.isInteger(d.editingFrame) ? d.project.frames[d.editingFrame] : null;
+  const editingFrameLabel = editingFrameObj ? (editingFrameObj.label || `Frame ${d.editingFrame + 1}`) : '';
+
   return `<section class="panel pose-joints${isPlaying ? ' playing' : ''}">
       ${panelHead('Joints', '')}
       ${mapping}
@@ -182,6 +185,8 @@ function joints(state, d, off) {
         measuredAt: d.measuredAt,
         torque: d.torque,
         heldByButton: d.heldByButton,
+        editingFrameLabel,
+        editingValues: editingFrameObj ? d.editingDraft : null,
         failedIds: d.failedIds,
         failures: d.failures
       })}
@@ -189,16 +194,17 @@ function joints(state, d, off) {
 }
 
 function timeline(state, d, off) {
-  const { min, max } = d.config.duration, frames = d.project.frames, selected = frames[d.selectedFrame];
+  const { min, max } = d.config.duration, frames = d.project.frames;
   const none = d.selectedFrame < 0 ? 'disabled' : '';
   const isRunning = !!d.running;
   const previewOff = off || isRunning || !hasCommand(state.catalog, 'PreviewPose', state.hardware) ? 'disabled' : '';
   const playOff = off || isRunning || !d.savedName || d.dirty ? 'disabled' : '';
-  const selectedLabel = selected ? (selected.label || `Frame ${d.selectedFrame + 1}`) : '';
+  const editingIndex = Number.isInteger(d.editingFrame) && frames[d.editingFrame] ? d.editingFrame : null;
   const rows = frames.map((frame, index) => {
     const problem = frameProblems(frame, d.config);
     const frameTitle = frame.label || `Frame ${index + 1}`;
     const isSelected = index === d.selectedFrame;
+    const isEditing = index === editingIndex;
     return `<tr class="pose-frame-row${isSelected ? ' selected' : ''}${problem.errors.length ? ' invalid' : ''}" draggable="true" data-pose-frame-row="${index}" aria-selected="${isSelected}">
         <td class="pose-frame-order">
           <div class="pose-cell-flex">
@@ -210,9 +216,10 @@ function timeline(state, d, off) {
           <input class="pose-frame-label" type="text" maxlength="40" data-pose-frame-label="${index}" value="${esc(frame.label || '')}" placeholder="Frame ${index + 1}" aria-label="Name for frame ${index + 1}" ${off}>
         </td>
         <td><input class="pose-duration" type="number" data-pose-duration="${index}" min="${min}" max="${max}" step="10" value="${esc(show(frame.duration_ms))}" aria-label="Transition time into frame ${index + 1} (ms)" aria-invalid="${problem.errors.some(e => e.startsWith('Duration'))}" ${off}></td>
-        <td class="pose-frame-check">
+        <td class="pose-frame-actions">
           <div class="pose-cell-flex pose-cell-between">
-            ${problem.errors.length ? `<small class="pose-error">${esc(problem.errors.join(' '))}</small>` : tag('Ready', 'green')}
+            ${problem.errors.length ? `<small class="pose-error">${esc(problem.errors.join(' '))}</small>` : ''}
+            <button class="button small pose-row-edit${isEditing ? ' primary' : ''}" type="button" data-op="pose-frame-edit" data-index="${index}" ${off} aria-expanded="${isEditing}" title="Edit servo positions for ${esc(frameTitle)}">${isEditing ? 'Editing' : 'Edit'}</button>
             <button class="text-button pose-row-preview" type="button" data-op="pose-frame-preview" data-index="${index}" ${previewOff} title="Preview ${esc(frameTitle)}" aria-label="Preview ${esc(frameTitle)}">▶</button>
           </div>
         </td>
@@ -233,7 +240,7 @@ function timeline(state, d, off) {
         </div>
         <button class="button small" type="button" data-op="pose-frames-clear" ${off || !frames.length ? 'disabled' : ''}>Clear</button>
       </div>
-      ${frames.length ? `<div class="pose-table-wrap"><table class="pose-table pose-frames"><thead><tr><th>#</th><th>Frame</th><th>duration_ms</th><th>Check</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ${frames.length ? `<div class="pose-table-wrap"><table class="pose-table pose-frames"><thead><tr><th>#</th><th>Frame</th><th>duration_ms</th><th>Edit</th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<div class="empty-state"><h3>No frames yet.</h3><p>Pose the robot by hand, optionally enter a frame name, then press <strong>+ Capture</strong>.</p></div>'}
       <div class="pose-frame-buttons pose-timeline-footer">
         <button class="button small pose-footer-btn" type="button" data-op="pose-save" aria-label="Save to robot" title="Save to robot" ${off}>${icon('save')} Save</button>

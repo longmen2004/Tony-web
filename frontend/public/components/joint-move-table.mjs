@@ -25,10 +25,7 @@ export function defaultServosFor(state) {
   const count = Number.isInteger(state.hardware?.servo_count) && state.hardware.servo_count > 0 ? state.hardware.servo_count : 16;
   return Array.from({ length: count }, (_, i) => {
     const id = i + 1;
-    const hw = state.hardware?.servos?.[id];
-    const min = Number.isFinite(hw?.limit_min) ? hw.limit_min : 0;
-    const max = Number.isFinite(hw?.limit_max) ? hw.limit_max : 1000;
-    return { id, name: servoNames[i] || `Servo ${id}`, group: DEFAULT_GROUP_BY_ID(id), min, max };
+    return { id, name: servoNames[i] || `Servo ${id}`, group: DEFAULT_GROUP_BY_ID(id), min: 0, max: 1000 };
   });
 }
 
@@ -62,6 +59,9 @@ export function jointMoveTable(state, opts = {}) {
   const selectedSet = new Set(opts.selectedIds || []);
   const off = opts.disabled ? 'disabled' : '';
   const isPlaying = !!opts.isPlaying;
+  const editingLabel = opts.editingFrameLabel || '';
+  const editingValues = opts.editingValues || null;
+  const isEditingFrame = !!editingLabel && !!editingValues;
   const canSetPulse = state.demo || hasCommand(state.catalog || [], 'SetBusServoPulse', state.hardware);
   const canReadPulse = state.demo || hasCommand(state.catalog || [], 'GetBusServosPulse', state.hardware);
 
@@ -79,10 +79,9 @@ export function jointMoveTable(state, opts = {}) {
   const groups = viewFilter === 'all' ? allGroups : allGroups.filter(g => g.id === viewFilter);
 
   const rowsFor = servo => {
-    const measured = readMeasured(state, servo.id, opts.measured, opts.measuredAt);
-    const hw = state.hardware?.servos?.[servo.id];
-    const min = Number.isFinite(hw?.limit_min) ? Math.max(servo.min ?? 0, hw.limit_min) : (servo.min ?? 0);
-    const max = Number.isFinite(hw?.limit_max) ? Math.min(servo.max ?? 1000, hw.limit_max) : (servo.max ?? 1000);
+    const measured = isEditingFrame ? editingValues[servo.id] : readMeasured(state, servo.id, opts.measured, opts.measuredAt);
+    const min = 0;
+    const max = 1000;
     const hasReading = Number.isFinite(measured);
     const rounded = hasReading ? Math.round(measured) : NaN;
     const measuredOut = hasReading && (measured < min || measured > max);
@@ -90,8 +89,8 @@ export function jointMoveTable(state, opts = {}) {
     const nearLimit = hasReading && !measuredOut && (pct <= 0.1 || pct >= 0.9);
     const isChosen = selectable && selectedSet.has(servo.id);
     const pickedOk = !selectable || isChosen;
-    const canMove = !off && !isPlaying && jogMode && pickedOk && hasReading && !measuredOut && canSetPulse;
-    const canType = !off && !isPlaying && jogMode && pickedOk && canSetPulse;
+    const canMove = !off && !isPlaying && jogMode && pickedOk && hasReading && !measuredOut && (isEditingFrame || canSetPulse);
+    const canType = !off && !isPlaying && jogMode && pickedOk && (isEditingFrame || canSetPulse);
     const minusOff = !canMove || rounded <= min;
     const plusOff = !canMove || rounded >= max;
     const sliderVal = hasReading ? Math.max(min, Math.min(max, rounded)) : Math.round((min + max) / 2);
@@ -150,6 +149,7 @@ export function jointMoveTable(state, opts = {}) {
       </div>
       ${pairMode !== 'off' ? `<span class="mode-hint jm-pair-hint">${pairMode === 'mirror' ? 'Mirror (±): moving e.g. Left knee (ID 03) moves Right knee (ID 11) in opposite pulse sign for matching physical motion.' : 'Same (+/+): both Left and Right twin servos move by the exact same pulse delta.'}</span>` : ''}
     </div>
+    ${isEditingFrame ? `<div class="pose-edit-banner" role="status"><strong>Editing: ${esc(editingLabel)}</strong><span class="mode-hint">Adjust joint positions below, then press Save or Cancel.</span></div>` : ''}
     <div class="pose-table-wrap"><table class="pose-table jm-table">
       <thead><tr>${selectable ? '<th>Pick</th>' : ''}<th>Joint</th><th>Adjust (slider · −/+ · pulse)</th></tr></thead>
       ${groups.map(g => {
@@ -160,5 +160,6 @@ export function jointMoveTable(state, opts = {}) {
         return `<tbody><tr class="pose-group-row"><th colspan="${colSpan}">${header}</th></tr>${g.servos.map(rowsFor).join('')}</tbody>`;
       }).join('')}
     </table></div>
+    ${isEditingFrame ? `<div class="pose-edit-footer"><button class="button primary" type="button" data-op="pose-frame-edit-save" ${off}>Save</button><button class="button" type="button" data-op="pose-frame-edit-cancel" ${off}>Cancel</button></div>` : ''}
   </div>`;
 }
