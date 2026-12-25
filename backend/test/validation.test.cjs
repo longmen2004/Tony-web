@@ -5,15 +5,15 @@ const { validateCommand } = require("../src/domain/validateCommand.cjs");
 const { normalizeRobotResult } = require("../src/domain/robotResult.cjs");
 const { hardware, validParams } = require("./fixtures.cjs");
 
-test("catalog covers the 125 robot API contract examples exactly", () => {
-  assert.equal(Object.keys(commands).length, 125);
+test("catalog covers the 128 robot API contract examples exactly", () => {
+  assert.equal(Object.keys(commands).length, 128);
   assert.deepEqual(Object.keys(commands).sort(), Object.keys(validParams).sort());
   const counts = {};
   for (const definition of Object.values(commands)) {
     counts[definition.category] = (counts[definition.category] || 0) + 1;
     assert.equal(typeof definition.readOnly, "boolean");
   }
-  assert.deepEqual(counts, { motion: 34, head: 3, servos: 12, "servo-status": 3, "servo-workspace": 5, modes: 10, camera: 6, imu: 9, vision: 7, config: 8, ai: 4, system: 3, "action-designer": 10, "joint-calibration": 6, "stand-pitch-calibration": 5 });
+  assert.deepEqual(counts, { motion: 34, head: 3, servos: 12, "servo-status": 3, "servo-workspace": 5, modes: 13, camera: 6, imu: 9, vision: 7, config: 8, ai: 4, system: 3, "action-designer": 10, "joint-calibration": 6, "stand-pitch-calibration": 5 });
 });
 
 for (const [method, params] of Object.entries(validParams)) {

@@ -1185,3 +1185,38 @@ input[readonly], input:disabled, select:disabled { background: var(--surface-3);
 
 .pd-frame-placeholder { padding: 16px; border-radius: var(--r-md); border: 1.5px dashed var(--border-strong); text-align: center; font-size: 13px; color: var(--text-3); }
 .pd-timeline-footer { justify-content: flex-start; }
+
+
+/* ---- Control → Gamepad Controls (DualShock Diagram + SELECT + Button Custom Actions) ---- */
+.gp-panel { display: flex; flex-direction: column; gap: 12px; }
+.gp-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gp-status-pills { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.gp-auto-toggle { display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); font-size: 12px; font-weight: 600; color: var(--text-2); cursor: pointer; white-space: nowrap; }
+.gp-auto-toggle .switch { transform: scale(0.86); transform-origin: right center; }
+.gp-pill { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.gp-pill.on { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary); }
+.gp-pill.gp-conn.off { color: var(--text-3); }
+.gp-refresh-btn { height: 28px; padding: 0 10px; gap: 5px; font-size: 12px; border-radius: 8px; }
+.gp-refresh-btn .icon { width: 13px; height: 13px; }
+
+.gp-diagram-wrap { display: flex; align-items: center; justify-content: center; padding: 6px 8px; }
+.gp-ds-svg { width: 100%; max-width: 920px; max-height: 220px; height: auto; display: block; user-select: none; }
+.gp-line { fill: none; stroke: var(--border-strong); stroke-width: 1.5; }
+.gp-lbl-r { text-anchor: end; fill: var(--text-2); font-size: 13.5px; font-weight: 500; }
+.gp-lbl-l { text-anchor: start; fill: var(--text-2); font-size: 13.5px; font-weight: 500; }
+.gp-key { fill: var(--text); font-weight: 700; }
+.gp-body { fill: var(--surface-2); stroke: var(--border-strong); stroke-width: 2; }
+.gp-trigger { fill: var(--primary); opacity: .75; }
+.gp-bumper { fill: var(--surface-3); stroke: var(--primary-border); stroke-width: 1.5; }
+.gp-touchpad { fill: var(--surface-3); stroke: var(--border); stroke-width: 1.5; }
+.gp-small-btn { fill: var(--border-strong); }
+.gp-dpad { fill: var(--primary); }
+.gp-face { fill: var(--surface-3); stroke: var(--border-strong); stroke-width: 1.5; }
+.gp-face-txt { fill: var(--text); font-size: 11px; font-weight: 700; }
+.gp-stick-ring { fill: var(--surface-3); stroke: var(--primary); stroke-width: 2; }
+.gp-stick-cap { fill: var(--primary); opacity: .55; }
+.gp-home { fill: var(--surface-3); stroke: var(--border-strong); stroke-width: 1.5; }
+
+.gp-custom-group { padding-top: 10px; border-top: 1px solid var(--border); }
+.gp-bind-add { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.gp-bind-add:hover:not(:disabled) { opacity: .92; }

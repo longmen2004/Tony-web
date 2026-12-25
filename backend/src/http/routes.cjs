@@ -108,7 +108,7 @@ function createRoutes({ config, repository, robotService, commandService, manual
     // Actions → Sequence (redesign 2026-11) & Custom Actions Explorer folders.
     'controls/sequence.mjs', 'components/sequence-panel.mjs', 'controls/custom-folders.mjs',
     // Control → Mode 1 custom keyboard action bindings & Mode 2 ball selection.
-    'controls/control-keybinds.mjs', 'controls/ball-selection.mjs',
+    'controls/control-keybinds.mjs', 'controls/gamepad-binds.mjs', 'controls/ball-selection.mjs',
     // Control → Mode 3 Gesture control guide.
     'components/gesture-control.mjs',
     // Control → Mode 4 Line following panel and line selection.

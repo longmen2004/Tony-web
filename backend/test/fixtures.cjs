@@ -27,6 +27,8 @@ const validParams = {
   SaveBusServosDeviation: ["downloadDeviation"],
   LoadFunc: [5], UnloadFunc: [], StartFunc: [], StopFunc: [], FinishFunc: [],
   Heartbeat: [], GetRunningFunc: [], GetModeSession: [], StartJoystickMode: [], StopJoystickMode: [],
+  GetJoystickCustomActions: [], SetJoystickCustomAction: ["SELECT+CROSS", "chest"],
+  SetJoystickCustomActions: [{ "SELECT+CROSS": "chest", "SELECT+CIRCLE": "" }],
   GetCameraStreamUrl: [], GetCameraConfig: [], SetCameraConfig: [{ backend: "usb", usb_device: "auto" }],
   GetCameraStatus: [], StartCameraPreview: [], StopCameraPreview: [],
   GetIMUCalibrationSettings: [], GetIMUCalibration: [], GetIMUData: [], StartIMUCalibration: ["gyro", 200],

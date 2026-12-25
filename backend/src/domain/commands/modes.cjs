@@ -62,5 +62,27 @@ module.exports = {
     resultFormat: "vendor-array",
     timeoutMs: 15000,
     notes: "Stops physical joystick/gamepad mode on the robot directly via RPC."
+  },
+  GetJoystickCustomActions: {
+    category: "modes",
+    readOnly: true,
+    parameters: [],
+    resultFormat: "vendor-array",
+    timeoutMs: 15000,
+    notes: "Reads the 8 SELECT+button custom action bindings persisted on the robot (joystick_custom_actions.json)."
+  },
+  SetJoystickCustomAction: {
+    category: "modes",
+    parameters: ["slot", "action_name"],
+    resultFormat: "vendor-array",
+    timeoutMs: 15000,
+    notes: "Binds one SELECT+button slot to a custom action name (or empty string to clear). Applied live by joystick.service."
+  },
+  SetJoystickCustomActions: {
+    category: "modes",
+    parameters: ["bindings"],
+    resultFormat: "vendor-array",
+    timeoutMs: 15000,
+    notes: "Batch-updates multiple SELECT+button bindings from a {slot: action_name} object."
   }
 };

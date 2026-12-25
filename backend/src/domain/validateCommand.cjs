@@ -343,6 +343,36 @@ function validateCommand(method, input = [], hardware) {
       joystickAction(first);
       actionSeconds(first, second);
       break;
+    case "GetJoystickCustomActions": break;
+    case "SetJoystickCustomAction": {
+      const VALID_SLOTS = new Set([
+        "SELECT+CROSS", "SELECT+CIRCLE", "SELECT+SQUARE", "SELECT+TRIANGLE",
+        "SELECT+L1", "SELECT+L2", "SELECT+R1", "SELECT+R2",
+        "CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "L1", "L2", "R1", "R2",
+        "PSB_CROSS", "PSB_CIRCLE", "PSB_SQUARE", "PSB_TRIANGLE", "PSB_L1", "PSB_L2", "PSB_R1", "PSB_R2"
+      ]);
+      check(typeof first === "string" && VALID_SLOTS.has(first.trim().toUpperCase()), "slot must be a valid SELECT+button slot");
+      check(typeof second === "string", "action_name must be a string");
+      if (second !== "") check(ACTION_DESIGNER_RULES.name.test(second), "action_name must be 1..64 safe characters or empty string");
+      break;
+    }
+    case "SetJoystickCustomActions": {
+      const VALID_SLOTS = new Set([
+        "SELECT+CROSS", "SELECT+CIRCLE", "SELECT+SQUARE", "SELECT+TRIANGLE",
+        "SELECT+L1", "SELECT+L2", "SELECT+R1", "SELECT+R2",
+        "CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "L1", "L2", "R1", "R2",
+        "PSB_CROSS", "PSB_CIRCLE", "PSB_SQUARE", "PSB_TRIANGLE", "PSB_L1", "PSB_L2", "PSB_R1", "PSB_R2"
+      ]);
+      object(first, "bindings");
+      const entries = Object.entries(first);
+      check(entries.length > 0 && entries.length <= 8, "bindings must contain 1..8 slot entries");
+      for (const [slot, name] of entries) {
+        check(VALID_SLOTS.has(slot.trim().toUpperCase()), "Unknown joystick custom action slot: " + slot);
+        check(typeof name === "string", "action_name for " + slot + " must be a string");
+        if (name !== "") check(ACTION_DESIGNER_RULES.name.test(name), "action_name for " + slot + " must be 1..64 safe characters or empty string");
+      }
+      break;
+    }
     case "SetCameraConfig": validateCamera(first); break;
     case "PreviewPose": poseFrame(first, "frame"); break;
     case "SaveUserAction":

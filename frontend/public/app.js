@@ -30,6 +30,7 @@ import { loadBoardChoice, boardCatalog, boardDraft, boardProfile, boardTransport
 import { SEQUENCE_KEY, MAX_STEPS, isAction, validStep, cleanSequence, addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, resolveSteps } from './controls/sequence.mjs';
 import { loadCustomFolders, saveCustomFolders, createFolder, renameFolder, deleteFolder, moveActionToFolder, renameActionFolderRef, removeActionFolderRef, folderOfAction, folderPathText } from './controls/custom-folders.mjs';
 import { loadKeybinds, saveKeybinds, addKeybind, removeKeybind, findKeybindByCode } from './controls/control-keybinds.mjs';
+import { loadGamepadBinds, saveGamepadBinds, addGamepadBind, removeGamepadBind, availableGamepadCombos, comboInfo, mergePiGamepadBindings } from './controls/gamepad-binds.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
 // Only the robot list, the selected robot's presence/capabilities (read-only, Phase 4
 // step 1), the Status → Positions servo read (read-only, Phase 4 step 2) and the
@@ -108,6 +109,7 @@ const state = {
   customFolders: loadCustomFolders(), currentFolderId: 'root', libraryView: 'grid', librarySort: 'name', openActionMenu: null,
   actionDurations: {}, actionDurationsEpoch: 0, actionDurationsLoading: false,
   controlKeybinds: loadKeybinds(),
+  gamepadBinds: loadGamepadBinds(), gamepadBindsEpoch: 0, gamepadBindsLoading: false,
   sequence: savedSequence(), records: savedRecords(), actionSearch: '', actionFilter: 'All', repeats: 1, catalogSearch: '',
   logs: [], lastAction: null, preview: false, streamUrl: null, behaviorMode: 5,
   modeOwned: false, robotMode:1, controlMethod:'pc', controlRunning:false,
@@ -992,7 +994,7 @@ function updateSensorDom() {
   if (modeCarry) { modeCarry.setAttribute('aria-checked', String(carryOn)); modeCarry.disabled = !active() || state.busy || !carrySupported; }
   if ($('#mode-carry-state')) $('#mode-carry-state').textContent = !carrySupported ? 'Unavailable' : carryOn ? 'On' : 'Off';
   const carryPill = $('#m1-carry-pill');
-  if (carryPill) { carryPill.textContent = carryOn ? 'Carry ON · legs-only' : 'Carry OFF'; carryPill.classList.toggle('on', carryOn); }
+  if (carryPill) { carryPill.textContent = carryOn ? 'Carry ON' : 'Carry OFF'; carryPill.classList.toggle('on', carryOn); }
   // Overview circular Balance & Orientation gauge live update
   const angles = state.imuAngles;
   if (angles && $('#ov-gauge-reticle')) {
@@ -1015,16 +1017,21 @@ function $$(selector) { return [...document.querySelectorAll(selector)]; }
 async function telemetry({ rerender = false, includeServos = false } = {}) {
   // While the body moves (held key, button action or Gamepad control), joint reads would
   // share the servo bus with the gait; the fall-recovery status has its own poll (recoveryTick).
-  if (!active() || state.polling || busQuiet()) return;
+  if (!active() || state.polling) return;
+  if (busQuiet()) {
+    if (state.page === 'control' && gamepadRunning()) refreshCarryMode();
+    return;
+  }
   state.polling = true; const epoch = state.epoch; const started = performance.now();
-  const methods = ['GetBusServosPulse', 'GetIMUData', 'GetAutoStandUpStatus'];
+  const methods = ['GetBusServosPulse', 'GetIMUData', 'GetAutoStandUpStatus', 'GetCarryModeStatus'];
   const work = (async () => {
   try {
     // Never poll servo positions continuously on the background timer — only read them when
     // explicitly requested, on connect/stop, or once on Overview if no snapshot has loaded yet.
     const needOverviewServos = state.page === 'overview' && (!Array.isArray(state.positions) || state.positions.filter(Number.isFinite).length === 0);
     const shouldReadServos = includeServos || needOverviewServos;
-    const skip = m => m === 'GetBusServosPulse' && (!shouldReadServos || (poseDesignerOpen() && (state.busy || !!state.poseDesigner?.activity)));
+    const skip = m => (m === 'GetBusServosPulse' && (!shouldReadServos || (poseDesignerOpen() && (state.busy || !!state.poseDesigner?.activity))))
+      || (m === 'GetCarryModeStatus' && state.page !== 'control');
     const results = await Promise.allSettled(methods.map(m => skip(m) ? Promise.resolve(null) : hasCommand(state.catalog, m, state.hardware)
       ? (m === 'GetAutoStandUpStatus' ? recoveryCommand(m) : command(m, m === 'GetBusServosPulse' ? ['angularReadback'] : []))
       : Promise.reject(new Error('Unsupported'))));
@@ -1061,6 +1068,9 @@ async function telemetry({ rerender = false, includeServos = false } = {}) {
       state.syncedAt = Date.now();
     } else { state.imu = null; state.imuAngles = null; }
     state.recovery = results[2].status === 'fulfilled' ? results[2].value : null;
+    if (!skip('GetCarryModeStatus') && results[3]?.status === 'fulfilled' && results[3].value && typeof results[3].value.enabled === 'boolean') {
+      state.carryMode = results[3].value;
+    }
     if (recoveryMonitor.apply(state.recovery)) rerender = true;
     state.latency = results.some(r => r.status === 'fulfilled') ? state.demo ? 18 : Math.round(performance.now() - started) : null;
     if (Number.isFinite(state.latency)) state.latencyHistory = [...state.latencyHistory, state.latency].slice(-30);
@@ -1349,6 +1359,29 @@ async function loadServoCount() {
   if (!Number.isInteger(count) || count < 1 || count > 253) throw new Error('The robot returned an invalid servo count.');
   state.servoCount = count;
 }
+async function loadGamepadCustomActions({ force = false } = {}) {
+  if (!active()) return;
+  if (!state.demo && !hasCommand(state.catalog, 'GetJoystickCustomActions', state.hardware)) return;
+  if (state.gamepadBindsLoading) return;
+  const epoch = state.epoch;
+  if (!force && state.gamepadBindsEpoch === epoch) return;
+  state.gamepadBindsLoading = true;
+  state.gamepadBindsEpoch = epoch;
+  try {
+    const res = await command('GetJoystickCustomActions', []);
+    if (epoch !== state.epoch) return;
+    if (res && typeof res.bindings === 'object') {
+      state.gamepadBinds = mergePiGamepadBindings(state.gamepadBinds, res);
+      saveGamepadBinds(state.gamepadBinds);
+      if (state.page === 'control' && state.controlMethod === 'gamepad' && !state.busy) render();
+    }
+  } catch {
+    // Older robots without GetJoystickCustomActions keep local bindings silently.
+  } finally {
+    state.gamepadBindsLoading = false;
+  }
+}
+
 async function loadJoystickTiming() {
   const epoch = state.epoch, view = state.joystickTiming;
   if (view.loading) return;
@@ -1835,6 +1868,11 @@ function loadPageData() {
   if (boardOpen && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
     loadServoCount().catch(() => {}).finally(() => { if (state.page === 'settings' && state.settingsTab === 'board' && !state.busy) render(); });
   }
+  if (state.page === 'control' && state.robotMode === 1 && state.controlMethod === 'gamepad'
+    && active() && state.gamepadBindsEpoch !== state.epoch && !state.gamepadBindsLoading
+    && (state.demo || hasCommand(state.catalog, 'GetJoystickCustomActions', state.hardware))) {
+    queueMicrotask(() => loadGamepadCustomActions().catch(() => {}));
+  }
   // The walking speed panel reads this getter.
   if (speedPanelOpen() && !bodyMoving() && state.joystickTiming.epoch !== state.epoch && !state.joystickTiming.loading
     && (state.demo || hasCommand(state.catalog, 'GetJoystickMovementTiming', state.hardware))) {
@@ -2256,6 +2294,80 @@ async function perform(op, button) {
         state.carryMode = res && typeof res.enabled === 'boolean' ? res : { enabled: false, legs_only_walking: false };
         state.lastAction = 'Keep down (Carry mode OFF)';
       }, { message: 'Keep down requested · Carry mode OFF.' });
+    }
+    case 'run-gamepad-bind': {
+      const gb = (state.gamepadBinds || []).find(b => b.id === button.dataset.gpBindId);
+      if (gb) return runKeybindAction({ ...gb, label: gb.action });
+      return;
+    }
+    case 'gp-bind-remove': {
+      const id = button.dataset.gpBindId;
+      const existing = (state.gamepadBinds || []).find(b => b.id === id);
+      const piSlot = existing?.piSlot || comboInfo(existing?.combo)?.piSlot;
+      if (piSlot && active() && (state.demo || hasCommand(state.catalog, 'SetJoystickCustomAction', state.hardware))) {
+        try {
+          const piRes = await command('SetJoystickCustomAction', [piSlot, '']);
+          const next = piRes?.bindings ? mergePiGamepadBindings(removeGamepadBind(state.gamepadBinds, id), piRes) : removeGamepadBind(state.gamepadBinds, id);
+          state.gamepadBinds = next;
+          saveGamepadBinds(state.gamepadBinds);
+          render();
+          toast(`Cleared ${existing?.chipLabel || piSlot} on robot.`);
+        } catch (error) {
+          toast(error.details?.reason || error.message || 'Could not clear binding on robot.', 'error');
+        }
+        return;
+      }
+      state.gamepadBinds = removeGamepadBind(state.gamepadBinds, id);
+      saveGamepadBinds(state.gamepadBinds);
+      render();
+      toast('Gamepad binding removed.');
+      return;
+    }
+    case 'gp-bind-add': {
+      const avail = availableGamepadCombos(state.gamepadBinds);
+      if (!avail.length) { toast('All 8 SELECT + Button combos are already bound.'); return; }
+      if (active() && !state.demo && (!Array.isArray(state.poseDesigner?.actions) || !state.poseDesigner.actions.length)) {
+        await poseDesigner.refreshList().catch(() => {});
+      }
+      const names = (state.poseDesigner?.actions || []).map(a => a.name).filter(Boolean);
+      const actionField = names.length
+        ? `<label>Custom action<select id="gp-action">${names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select></label>`
+        : `<label>Custom action name<input id="gp-action" required maxlength="64" placeholder="e.g. cross_hurdle"></label>`;
+      openEditor('Bind Custom Action', `
+        <label>Gamepad combo (SELECT + Button)<select id="gp-combo">${avail.map(c => `<option value="${esc(c.id)}">${esc(c.optionLabel)}</option>`).join('')}</select></label>
+        ${actionField}
+        <label>Carry mode after action<select id="gp-carry">
+          <option value="none">Keep current</option>
+          <option value="on">Turn Carry ON (legs-only walk)</option>
+          <option value="off">Turn Carry OFF (normal walk)</option>
+        </select></label>
+        <div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Save binding</button></div>
+      `, async () => {
+        const combo = $('#gp-combo').value;
+        const action = $('#gp-action').value.trim();
+        const carry = $('#gp-carry').value;
+        const res = addGamepadBind(state.gamepadBinds, { combo, action, carry });
+        if (res.error) { toast(res.error, 'error'); return; }
+        if (active() && (state.demo || hasCommand(state.catalog, 'SetJoystickCustomAction', state.hardware))) {
+          try {
+            const piRes = await command('SetJoystickCustomAction', [res.entry.piSlot, res.entry.action]);
+            $('#editor-dialog').close();
+            state.gamepadBinds = piRes?.bindings ? mergePiGamepadBindings(res.list, piRes) : res.list;
+            saveGamepadBinds(state.gamepadBinds);
+            render();
+            toast(`Saved [${res.entry.chipLabel}] → ${res.entry.action} on robot.`);
+          } catch (error) {
+            toast(error.details?.reason || error.message || 'Robot rejected gamepad binding.', 'error');
+          }
+          return;
+        }
+        $('#editor-dialog').close();
+        state.gamepadBinds = res.list;
+        saveGamepadBinds(state.gamepadBinds);
+        render();
+        toast(`Bound [${res.entry.chipLabel}] → ${res.entry.action}`);
+      }, { eyebrow: 'GAMEPAD COMBO' });
+      return;
     }
     case 'run-keybind': {
       const kb = (state.controlKeybinds || []).find(b => b.id === button.dataset.keybindId);

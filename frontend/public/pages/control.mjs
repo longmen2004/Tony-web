@@ -18,6 +18,7 @@ import { canApprove, RECOVERY_MODES } from '../controls/recovery-monitor.mjs';
 import { walkingSpeedPanel } from '../components/action-timing.mjs';
 import { joystickRows } from '../controls/action-timing.mjs';
 import { DEFAULT_KEYBINDS } from '../controls/control-keybinds.mjs';
+import { availableGamepadCombos } from '../controls/gamepad-binds.mjs';
 
 // ---- Mode 1 (redesign 2026-11, slides 05 and M1) ----
 // Camera on top (key hints and the live movement status laid over it), then a row of
@@ -151,6 +152,18 @@ function mode1CameraActions(state) {
 
 const KEYBOARD_ICON = `<svg class="icon rc-kbd-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>`;
 
+function autoStandupSwitch(state) {
+  const autoOn = !!state.recovery?.enabled;
+  const autoDisabled = !ready(state) || state.busy || (!state.demo && !hasCommand(state.catalog, 'SetAutoStandUp', state.hardware)) ? 'disabled' : '';
+  return `<label class="gp-auto-toggle" title="Automatically stand up when a fall is detected">
+    <span>Auto stand-up</span>
+    <span class="switch">
+      <input type="checkbox" id="auto-standup" ${autoOn ? 'checked' : ''} ${autoDisabled} aria-label="Toggle Auto stand-up">
+      <span></span>
+    </span>
+  </label>`;
+}
+
 function robotControlsPanel(state) {
   const connected = ready(state);
   const activeRun = !!state.controlRunning && !state.busy && !state.recoveryLock && !state.modeInputUnknown;
@@ -164,6 +177,7 @@ function robotControlsPanel(state) {
       <div class="rc-title"><h3>Robot Controls</h3>${KEYBOARD_ICON}</div>
       <div class="rc-head-right">
         <span id="m1-carry-pill" class="m1-carry-pill${carryOn ? ' on' : ''}">${carryOn ? 'Carry ON' : 'Carry OFF'}</span>
+        ${autoStandupSwitch(state)}
         <span class="rc-sub">Keyboard Shortcuts</span>
       </div>
     </div>
@@ -189,89 +203,104 @@ function robotControlsPanel(state) {
     </div>
   </section>`;
 }
-// ---- Gamepad tab (slide M1): camera + Walking speed in the middle, a rail on the right ----
-// Gamepad button map (SVG). For reference only; the exact layout comes from the robot's
-// gamepad program (joystick.service).
-const gamepadMap = `<svg class="m1-pad-map" viewBox="0 0 226 120" role="img" aria-label="Gamepad button map: left stick walks, right side buttons for actions">
-  <path d="M50 30h126a30 30 0 0 1 29 24l8 40a16 16 0 0 1-28 12l-16-18H57l-16 18a16 16 0 0 1-28-12l8-40a30 30 0 0 1 29-24z" class="body"/>
-  <circle cx="70" cy="62" r="13" class="stick on"/><circle cx="156" cy="62" r="13" class="stick"/>
-  <text x="70" y="22" text-anchor="middle" class="label on">Left stick · walk</text><text x="156" y="22" text-anchor="middle" class="label">Buttons · actions</text>
+// ---- Gamepad tab: large 4:3 camera on top, clean DualShock diagram + Custom Actions below ----
+const dualShockDiagram = `<svg class="gp-ds-svg" viewBox="0 0 940 280" role="img" aria-label="DualShock gamepad button layout">
+  <!-- Left callout lines -->
+  <polyline class="gp-line" points="282,42 365,42 396,68"/>
+  <polyline class="gp-line" points="282,92 355,92 382,84"/>
+  <polyline class="gp-line" points="282,150 342,150 374,132"/>
+  <polyline class="gp-line" points="282,216 355,216 420,176"/>
+  <!-- Right callout lines -->
+  <polyline class="gp-line" points="658,42 575,42 544,68"/>
+  <polyline class="gp-line" points="658,92 585,92 558,84"/>
+  <polyline class="gp-line" points="658,136 560,136 520,104"/>
+  <polyline class="gp-line" points="658,180 598,180 562,134"/>
+  <polyline class="gp-line" points="658,228 575,228 520,176"/>
+
+  <!-- Left callout labels -->
+  <text class="gp-lbl-r" x="272" y="46"><tspan class="gp-key">L2</tspan> · Turn Left</text>
+  <text class="gp-lbl-r" x="272" y="96"><tspan class="gp-key">L1</tspan> · Keep Up (Carry ON)</text>
+  <text class="gp-lbl-r" x="272" y="154"><tspan class="gp-key">D-Pad / L-Stick</tspan> · Walk &amp; Slide</text>
+  <text class="gp-lbl-r" x="272" y="220"><tspan class="gp-key">L3</tspan> · Stop</text>
+
+  <!-- Right callout labels -->
+  <text class="gp-lbl-l" x="668" y="46"><tspan class="gp-key">R2</tspan> · Turn Right</text>
+  <text class="gp-lbl-l" x="668" y="96"><tspan class="gp-key">R1</tspan> · Keep Down (Carry OFF)</text>
+  <text class="gp-lbl-l" x="668" y="140"><tspan class="gp-key">START</tspan> · Stand Slow</text>
+  <text class="gp-lbl-l" x="668" y="184"><tspan class="gp-key">X</tspan> Left Shot · <tspan class="gp-key">B</tspan> Right Shot · <tspan class="gp-key">Y</tspan> Wave · <tspan class="gp-key">A</tspan> Bow</text>
+  <text class="gp-lbl-l" x="668" y="232"><tspan class="gp-key">R-Stick</tspan> · Move Head (R3 Center)</text>
+
+  <!-- DualShock shoulder bumpers (L2/L1, R2/R1) -->
+  <rect class="gp-trigger" x="378" y="64" width="44" height="12" rx="6"/>
+  <rect class="gp-trigger" x="518" y="64" width="44" height="12" rx="6"/>
+  <rect class="gp-bumper" x="372" y="74" width="54" height="14" rx="7"/>
+  <rect class="gp-bumper" x="514" y="74" width="54" height="14" rx="7"/>
+
+  <!-- DualShock body -->
+  <path class="gp-body" d="M394 82h152c26 0 46 17 52 43l14 70c6 28-11 50-35 50-16 0-28-8-38-24l-14-24h-110l-14 24c-10 16-22 24-38 24-24 0-41-22-35-50l14-70c6-26 26-43 52-43Z"/>
+
+  <!-- Touchpad & SELECT / START -->
+  <rect class="gp-touchpad" x="432" y="88" width="76" height="44" rx="6"/>
+  <rect class="gp-small-btn" x="414" y="100" width="10" height="16" rx="4"/>
+  <rect class="gp-small-btn" x="516" y="100" width="10" height="16" rx="4"/>
+
+  <!-- D-Pad (accent green) -->
+  <rect class="gp-dpad" x="378" y="108" width="14" height="42" rx="3"/>
+  <rect class="gp-dpad" x="364" y="122" width="42" height="14" rx="3"/>
+
+  <!-- Face buttons: Y B A X -->
+  <circle class="gp-face" cx="556" cy="112" r="9"/><text class="gp-face-txt" x="556" y="116" text-anchor="middle">Y</text>
+  <circle class="gp-face" cx="576" cy="130" r="9"/><text class="gp-face-txt" x="576" y="134" text-anchor="middle">B</text>
+  <circle class="gp-face" cx="556" cy="148" r="9"/><text class="gp-face-txt" x="556" y="152" text-anchor="middle">A</text>
+  <circle class="gp-face" cx="536" cy="130" r="9"/><text class="gp-face-txt" x="536" y="134" text-anchor="middle">X</text>
+
+  <!-- Left & Right Analog Sticks -->
+  <circle class="gp-stick-ring" cx="422" cy="172" r="22"/>
+  <circle class="gp-stick-cap" cx="422" cy="172" r="14"/>
+  <circle class="gp-stick-ring" cx="518" cy="172" r="22"/>
+  <circle class="gp-stick-cap" cx="518" cy="172" r="14"/>
+
+  <!-- Center home button -->
+  <circle class="gp-home" cx="470" cy="166" r="8"/>
 </svg>`;
-function serviceRow(label, value, tone) {
-  return `<div class="m1-rail-row"><span>${esc(label)}</span><strong class="${tone}">${tone === 'ok' ? '● ' : tone === 'off' ? '○ ' : ''}${esc(value)}</strong></div>`;
-}
-function objectCarryCard(state) {
-  const disabled = !state.controlRunning || state.busy || state.recoveryLock || state.modeInputUnknown ? 'disabled' : '';
+
+function gamepadControlsPanel(state) {
   const carryOn = !!state.carryMode?.enabled;
-  return `<section class="m1-card m1-object" aria-label="Object carry and kick actions">
-    <div class="m1-card-head">
-      <h3>Object &amp; Kick</h3>
-      <span id="m1-carry-pill" class="m1-carry-pill${carryOn ? ' on' : ''}">${carryOn ? 'Carry ON' : 'Carry OFF'}</span>
+  const binds = Array.isArray(state.gamepadBinds) ? state.gamepadBinds : [];
+  const remaining = availableGamepadCombos(binds).length;
+  const actionDisabled = !ready(state) || state.busy ? 'disabled' : '';
+
+  return `<section class="rc-panel gp-panel" aria-label="Gamepad Controls">
+    <div class="gp-head">
+      <div class="rc-title">${icon('gamepad')}<h3>Gamepad Controls</h3></div>
+      <div class="gp-status-pills">
+        <span id="m1-carry-pill" class="m1-carry-pill${carryOn ? ' on' : ''}">${carryOn ? 'Carry ON' : 'Carry OFF'}</span>
+        ${autoStandupSwitch(state)}
+      </div>
     </div>
-    <div class="m1-object-actions">
-      <button class="button primary" data-op="carry-keep-up" ${disabled}><span>Keep up</span><kbd>I</kbd></button>
-      <button class="button" data-op="carry-keep-down" ${disabled}><span>Keep down</span><kbd>O</kbd></button>
-      <button class="button" data-op="kick-left-shot" ${disabled}><span>Left shot</span><kbd>K</kbd></button>
-      <button class="button" data-op="kick-right-shot" ${disabled}><span>Right shot</span><kbd>L</kbd></button>
+    <div class="gp-diagram-wrap">
+      ${dualShockDiagram}
     </div>
-    <p class="mode-hint">Keep up locks arms for walking; Keep down restores normal walk.</p>
+    <div class="rc-group gp-custom-group">
+      <span class="rc-group-label">Custom Actions (SELECT + Button)</span>
+      <div class="rc-chips">
+        ${binds.map(b => `<div class="rc-bind-chip">
+          <button type="button" class="rc-bind-run" data-op="run-gamepad-bind" data-gp-bind-id="${esc(b.id)}" ${actionDisabled} title="Run ${esc(b.action)} (${esc(b.chipLabel)})"><kbd>${esc(b.chipLabel)}</kbd><span>${esc(b.action)}</span></button>
+          <button type="button" class="rc-bind-del" data-op="gp-bind-remove" data-gp-bind-id="${esc(b.id)}" aria-label="Remove ${esc(b.chipLabel)} binding" title="Remove binding">×</button>
+        </div>`).join('')}
+        <button type="button" class="rc-bind-add gp-bind-add" data-op="gp-bind-add" ${remaining === 0 ? 'disabled title="All 8 SELECT + Button combos are bound"' : ''}>+ Bind Action</button>
+      </div>
+    </div>
   </section>`;
 }
 
-function controllerRail(state) {
-  const status = state.programStatus;
-  const service = status?.gamepadService || 'unknown';
-  const carryOn = !!state.carryMode?.enabled;
-  const actionDisabled = !ready(state) || state.busy ? 'disabled' : '';
-  return `<section class="m1-rail-card gamepad-panel m1-gp-controller">
-    <div class="m1-card-head">
-      <h3>Controller</h3>
-      <button class="button small" data-op="program-status" ${state.busy ? 'disabled' : ''}>Refresh controller status</button>
-    </div>
-    <div class="m1-gp-controller-grid">
-      <div class="m1-gp-facts">
-        ${serviceRow('joystick.service', service, service === 'active' ? 'ok' : service === 'unknown' ? '' : 'off')}
-        ${serviceRow('Control link (SSH)', status ? 'available' : 'not checked', status ? 'ok' : '')}
-        ${serviceRow('Gamepad', status ? status.gamepadConnected ? (status.gamepadName || 'connected') : 'not detected' : '—', status?.gamepadConnected ? 'ok' : status ? 'off' : '')}
-        ${serviceRow('Carry mode', carryOn ? 'On (legs-only)' : 'Off', carryOn ? 'ok' : '')}
-        <div class="m1-gp-actions">
-          <button class="button small primary" data-op="carry-keep-up" ${actionDisabled}>Keep up <kbd>L1</kbd></button>
-          <button class="button small" data-op="carry-keep-down" ${actionDisabled}>Keep down <kbd>R1</kbd></button>
-          <button class="button small" data-op="kick-left-shot" ${actionDisabled}>Left shot</button>
-          <button class="button small" data-op="kick-right-shot" ${actionDisabled}>Right shot</button>
-        </div>
-      </div>
-      <div class="m1-gp-map-col">
-        <p class="m1-rail-sub">Physical gamepad</p>
-        ${gamepadMap}
-        <div class="gamepad-mapping"><span>Left stick / D-pad: movement</span><span>L2 / R2: turn</span><span>L1: keep up (Carry ON) · R1: keep down (Carry OFF)</span><span>L3: toggle Carry mode · START: stand_slow</span></div>
-      </div>
-    </div>
-  </section>`;
-}
-function recoveryRail(state) {
-  const r = state.recovery;
-  const phase = !r ? '—' : !r.enabled ? 'Off' : r.phase ? String(r.phase).replace(/_/g, ' ') : 'Monitoring';
-  return `<section class="m1-rail-card m1-gp-recovery">
-    <div class="m1-card-head"><h3>Fall recovery</h3></div>
-    <div class="m1-gp-facts">
-      ${serviceRow('AUTO stand-up', r ? r.enabled ? 'On' : 'Off' : 'unavailable', r?.enabled ? 'ok' : '')}
-      ${serviceRow('Status', phase, r?.enabled ? 'ok' : '')}
-      ${serviceRow('Approval required', canApprove(state) ? 'Yes' : 'not reported', '')}
-    </div>
-    <p class="m1-rail-note">After a fall the robot stands up and waits. Return the stick to neutral before continuing.</p>
-  </section>`;
-}
 function gamepadLayout(state) {
   return `<div class="mode-stage m1-stage">
       <div class="m1-camera-wrap">
         ${controlCamera(state, { overlay: mode1Overlay(state), headAction: mode1CameraActions(state) })}
         ${ikSpeedPopover(state)}
       </div>
-      <div class="m1-gp-bottom">
-        ${controllerRail(state)}
-        ${recoveryRail(state)}
-      </div>
+      ${gamepadControlsPanel(state)}
     </div>`;
 }
 

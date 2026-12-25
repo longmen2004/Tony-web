@@ -9,6 +9,12 @@ export function createDemo() {
   const hardware = { schema_version: 1, servo_count: 16, hardware: { bus: { backend: 'bus_servo_controller', transport: 'usb_hid', port: '/dev/hiwonder-bus', baudrate: 9600, timeout_s: 1 }, head: { backend: 'linux_pwm' }, imu: { backend: 'mpu6050_i2c', bus: 1, address: 104 }, camera: { backend: 'usb', usb_device: 'auto', width: 640, height: 480, fps: 30 }, auxiliary: { backend: 'disabled' } }, servos: Object.fromEntries(base.map((_, i) => [String(i + 1), { limit_min: [6, 7, 14, 15].includes(i + 1) ? 150 : 0, limit_max: [6, 7, 14, 15].includes(i + 1) ? 850 : 1000 }])) };
   hardware.head_centers = { servo1:933, servo2:1457 };
   let positions = [...base], enabled = false, carryMode = false, preview = false, job = null, mode = 0, started = false;
+  const joystickCustom = {
+    'SELECT+CROSS': '', 'SELECT+CIRCLE': '', 'SELECT+SQUARE': '', 'SELECT+TRIANGLE': '',
+    'SELECT+L1': '', 'SELECT+L2': '', 'SELECT+R1': '', 'SELECT+R2': ''
+  };
+  const customSlots = Object.keys(joystickCustom);
+  const customResponse = () => ({ schema_version: 1, slots: [...customSlots], bindings: { ...joystickCustom }, persisted: true });
   // Demo Mode 4 (VisualPatrol): the line colour "sampled" at SetPoint(4). Cleared by Stop/Unload,
   // kept through fall recovery, like the robot. Other modes keep the old empty replies.
   let lineColor = [];
@@ -195,6 +201,22 @@ export function createDemo() {
         case 'FinishJointCalibration': return { applied: !!params[0], duration_ms: params[1] ?? 3000, finished: true };
         case 'StartJoystickMode': return { started: true, demo: true };
         case 'StopJoystickMode': return { stopped: true, demo: true };
+        case 'GetJoystickCustomActions': return customResponse();
+        case 'SetJoystickCustomAction': {
+          const slot = String(params[0] || '').trim().toUpperCase();
+          const key = customSlots.find(s => s === slot || s.endsWith(`+${slot}`) || `PSB_${slot.replace(/^SELECT\+/, '')}` === slot);
+          if (!key) throw new Error(`Unknown slot: ${params[0]}`);
+          joystickCustom[key] = String(params[1] || '').trim();
+          return customResponse();
+        }
+        case 'SetJoystickCustomActions': {
+          for (const [rawSlot, val] of Object.entries(params[0] || {})) {
+            const slot = String(rawSlot).trim().toUpperCase();
+            const key = customSlots.find(s => s === slot || s.endsWith(`+${slot}`));
+            if (key) joystickCustom[key] = String(val || '').trim();
+          }
+          return customResponse();
+        }
         case 'StandLegsOnly': return { standing: true, duration_ms: params[0] ?? 2000, demo: true };
         case 'StartStandPitchCalibration': return { started: true, demo: true };
         case 'MeasureStandPitch': return { pitch_deg: -2.4, target_pitch_deg: 0.0, error_deg: -2.4, correction_deg: 2.4, correction_pulse: 10, demo: true };

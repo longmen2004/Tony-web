@@ -86,8 +86,9 @@ test('Manual PC and Gamepad use Walking speed popover (0.0–1.0); walkingSpeedP
     assert.ok(!html.includes('data-speed='));
   }
   assert.ok(pc.includes('Robot Controls') && pc.includes('Move Body') && pc.includes('data-op="head-center"') && pc.includes('data-op="run-keybind"'));
-  assert.ok(gamepad.includes('Controller') && gamepad.includes('Physical gamepad'));
-  assert.ok(gamepad.includes('Fall recovery'), 'Fall recovery card sits beside Controller below the camera');
+  assert.ok(gamepad.includes('Gamepad Controls') && gamepad.includes('DualShock gamepad button layout'));
+  assert.ok(gamepad.includes('Custom Actions (SELECT + Button)') && gamepad.includes('data-op="gp-bind-add"'));
+  assert.ok(!gamepad.includes('style="'), 'strict CSP: no inline styles in Gamepad view');
 
   const panel = walkingSpeedPanel(pageState({ controlMethod: 'gamepad', joystickTiming: data }));
   assert.equal(panel.match(/id="walking-speed-panel"/g).length, 1);
