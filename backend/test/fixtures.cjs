@@ -8,7 +8,7 @@ const hardware = {
 const validParams = {
   RunAction: ["stand_slow", 1], RunActionFrom: ["ActionGroups", "stand_slow", 1],
   StopActionGroup: ["stopActionGroup"], StandUp: [], StandLegsOnly: [2000], SingAndDance: [0],
-  SetAutoStandUp: [false], GetAutoStandUpStatus: [],
+  SetAutoStandUp: [false], GetAutoStandUpStatus: [], SetCarryMode: [true], GetCarryModeStatus: [],
   GetRecoveryStatus: [], ApproveRecovery: ["0123456789abcdef0123456789abcdef"], DeclineRecovery: ["0123456789abcdef0123456789abcdef"],
   StartPCMovement: ["forward", "normal", "test-token-1"], RenewPCMovement: ["test-token-1"],
   StopPCMovement: ["test-token-1"], GetPCMovementStatus: [],

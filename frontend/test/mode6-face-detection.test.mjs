@@ -68,18 +68,18 @@ const FORBIDDEN_RPCS = ['SetPoint', 'SetThreshold', 'GetRGBValue', 'SetLABValue'
 
 // ---------- Render ----------
 
-test('Mode 6 shows the large live camera, the global bar and a dedicated Face detection rail', () => {
+test('Mode 6 shows the large live camera, the global bar and a compact Face detection bar', () => {
   const html = page();
   assert.ok(html.includes('control-camera-view'), 'large live camera stays');
   assert.ok(html.includes('id="camera-feed"') === false && html.includes('data-op="start-preview"'), 'existing camera component, with Start camera');
-  for (const op of ['mode-start', 'mode-stop', 'confirm-auto', 'confirm-reboot']) assert.ok(html.includes(`data-op="${op}"`), op);
-  assert.match(html, /class="mode-settings face-guide"/);
-  assert.match(html, /<button class="button primary" data-op="mode-start"[^>]*>.*Start Face Detection<\/button>/);
-  assert.match(html, /face-actions">[\s\S]*data-op="mode-stop"[^>]*>■ Stop<\/button>/);
-  assert.match(text(html), /looks for a face in its camera picture and waves when it finds one/);
-  assert.match(text(html), /does not recognise who the person is/);
-  assert.match(text(html), /Stop is a software stop, not an instant emergency stop/);
+  for (const op of ['mode-start', 'mode-stop']) assert.ok(html.includes(`data-op="${op}"`), op);
+  assert.match(html, /class="mode-settings face-guide m2-compact"/);
+  assert.ok(!faceDetectionGuide(pageState()).includes('data-op="mode-start"'), 'no duplicate Start inside panel');
+  assert.ok(!faceDetectionGuide(pageState()).includes('data-op="mode-stop"'), 'no duplicate Stop inside panel');
+  assert.match(text(html), /Face in view Waves/);
+  assert.match(text(html), /No face Keeps looking/);
   assert.equal(robotModes.find(m => m.id === 6).description, 'The robot looks for a face and waves when it finds one.');
+  assert.ok(!html.includes('style="'), 'strict CSP: no inline style attributes');
 });
 
 test('the camera stays live in Mode 6: a started live stream renders as the camera image', () => {
@@ -90,12 +90,11 @@ test('the camera stays live in Mode 6: a started live stream renders as the came
 });
 
 test('status text is truthful for each state', () => {
-  assert.match(text(page()), /Ready\. Press Start Face Detection to run Mode 6 on the robot\./);
+  assert.match(text(page()), /Ready · press Start above to begin\./);
   assert.match(text(page({ busy: true })), /Request in progress/);
-  assert.match(text(page({ controlRunning: true })), /Started: the robot is running its face detection program\. .*this page receives no face results/);
-  assert.match(text(page({ controlRunning: true, preview: true, cameraError: true })), /camera stream is unavailable\. Face detection may still be running on the robot: press Stop/);
+  assert.match(text(page({ controlRunning: true })), /Started · watching for faces/);
+  assert.match(text(page({ controlRunning: true, preview: true, cameraError: true })), /camera stream unavailable/);
   assert.match(text(page({ demo: false, robot: { status: 'offline' }, hardware: null })), /Not connected/);
-  assert.match(text(page({ controlRunning: true })), /Face detection started/, 'button label shows the running state');
 });
 
 test('Start is disabled while running, busy or disconnected; Stop stays available whenever connected', () => {
@@ -103,9 +102,8 @@ test('Start is disabled while running, busy or disconnected; Stop stays availabl
   assert.ok(start(page()).every(b => !b.includes('disabled')));
   for (const extra of [{ controlRunning: true }, { busy: true }, { demo: false, robot: { status: 'offline' }, hardware: null }])
     assert.ok(start(page(extra)).every(b => b.includes('disabled')), JSON.stringify(extra));
-  const stop = faceDetectionGuide(pageState({ busy: true, controlRunning: true })).match(/<button class="mode-stop" data-op="mode-stop"[^>]*>/)[0];
+  const stop = page({ busy: true, controlRunning: true }).match(/<button class="mode-stop" data-op="mode-stop"[^>]*>/)[0];
   assert.ok(!stop.includes('disabled'), 'Stop is never blocked by a request in progress');
-  assert.match(faceDetectionGuide(pageState({ demo: false, robot: { status: 'offline' }, hardware: null })), /data-op="mode-stop" disabled/);
 });
 
 test('Mode 6 invents no settings, telemetry or extra operations', () => {
@@ -114,11 +112,8 @@ test('Mode 6 invents no settings, telemetry or extra operations', () => {
     assert.ok(!html.includes(forbidden), forbidden);
   const rail = faceDetectionGuide(pageState({ controlRunning: true }));
   const ops = [...rail.matchAll(/data-op="([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual([...new Set(ops)].sort(), ['mode-start', 'mode-stop'], 'only the existing lifecycle operations');
-  for (const op of ops) assert.ok(modeOperations.includes(op), `${op} is handled by the mode controller`);
+  assert.deepEqual(ops, [], 'no duplicate lifecycle buttons inside compact panel');
   assert.doesNotMatch(text(rail), /\b\d+ faces?\b|face count:|confidence|faces? found:/i, 'no invented face telemetry');
-  assert.match(text(rail), /does not send face results/);
-  assert.match(text(rail), /no settings on this page/);
 });
 
 test('the Face detection rail stays out of every other mode; Modes 1-5 rails are unchanged', () => {
@@ -136,13 +131,10 @@ test('the Face detection rail stays out of every other mode; Modes 1-5 rails are
 test('a prominent notice says Pi fall recovery covers Modes 1-4 only, even with AUTO stand up On', () => {
   for (const [recovery, now] of [[{ enabled: true, supported_modes: [1, 2, 3, 4] }, 'On'], [{ enabled: false }, 'Off'], [null, 'unavailable']]) {
     const html = page({ recovery });
-    assert.match(html, /<div id="face-recovery-notice" class="face-recovery" role="alert"><strong>No fall recovery in Face detection\.<\/strong>/);
-    assert.match(text(html), new RegExp(`Pi fall recovery currently supports Mode 1, Mode 2, Mode 3 and Mode 4 only\\. Even with the global AUTO stand up setting On \\(now: ${now}\\), the robot will not stand up by itself if it falls during Mode 6\\.`));
-    assert.match(text(html), /press ■ Stop , then stand it up by hand/);
+    assert.match(html, /id="face-recovery-notice"[^>]*role="alert"><strong>No fall recovery:<\/strong>/);
+    assert.match(text(html), new RegExp(`AUTO stand up covers Mode 1, Mode 2, Mode 3 and Mode 4 only \\(now: ${now}\\)`));
+    assert.match(text(html), /press Stop and stand it up by hand/);
   }
-  // The notice comes before the instructions, right under the intro.
-  const rail = faceDetectionGuide(pageState());
-  assert.ok(rail.indexOf('face-recovery-notice') < rail.indexOf('face-status') && rail.indexOf('face-recovery-notice') < rail.indexOf('face-steps'));
 });
 
 test('Mode 6 shows no recovery banner, is never followed and never answers a recovery', async () => {

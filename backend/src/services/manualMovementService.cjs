@@ -347,7 +347,7 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     return session.stopping;
   }
 
-  async function play(robotId, { token, library, actionName, times }) {
+  async function play(robotId, { token, library, actionName, times, standAfter = false }) {
     validateCommand('RunActionFrom', [library, actionName, times]);
     if (times < 1 || times > 20) throw new AppError('INVALID_PARAMS', 'Playback repetitions must be from 1 to 20.');
     if (isCancelled(robotId, token)) throw new AppError('MOVEMENT_CANCELLED', 'This movement was already released.', 409);
@@ -358,8 +358,11 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     try {
       await session.start;
       if (session.cancelled) { await session.stopping; return { stopped: true }; }
-      if (actionName !== 'stand_slow') await standAfterAction(commandService, robotId, { ...standOptions, cancelled: () => session.cancelled });
-      return { standingRequested: true, action: actionName };
+      if (standAfter && actionName !== 'stand_slow') {
+        await standAfterAction(commandService, robotId, { ...standOptions, cancelled: () => session.cancelled });
+        return { standingRequested: true, action: actionName };
+      }
+      return { standingRequested: false, action: actionName };
     } catch (error) {
       if (session.stopping) { await session.stopping.catch(() => {}); throw error; }
       // A failed action is stopped without adding another movement (no stand).
@@ -370,7 +373,7 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     }
   }
 
-  async function playUser(robotId, { token, actionName }) {
+  async function playUser(robotId, { token, actionName, standAfter = false }) {
     validateCommand('PlayUserAction', [actionName, 1]);
     if (isCancelled(robotId, token)) throw new AppError('MOVEMENT_CANCELLED', 'This movement was already released.', 409);
     if (playSessions.has(robotId)) throw new AppError('ROBOT_BUSY', 'An action is already playing or stopping.', 409);
@@ -380,8 +383,11 @@ function createManualMovementService({ commandService, wait = ms => new Promise(
     try {
       await session.start;
       if (session.cancelled) { await session.stopping; return { stopped: true }; }
-      await standAfterAction(commandService, robotId, { ...standOptions, cancelled: () => session.cancelled });
-      return { standingRequested: true, action: actionName };
+      if (standAfter) {
+        await standAfterAction(commandService, robotId, { ...standOptions, cancelled: () => session.cancelled });
+        return { standingRequested: true, action: actionName };
+      }
+      return { standingRequested: false, action: actionName };
     } catch (error) {
       if (session.stopping) { await session.stopping.catch(() => {}); throw error; }
       await Promise.allSettled([send(robotId, 'StopUserAction', []), send(robotId, 'StopActionGroup', ['stopActionGroup']), send(robotId, 'StopBusServo', ['stopAction'])]);

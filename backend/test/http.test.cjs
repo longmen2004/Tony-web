@@ -32,8 +32,8 @@ function post(body) {
 
 test("HTTP exposes discovery, robots, catalog, health and command workflow", async t => {
   const { base, calls } = await start(t);
-  assert.equal((await (await fetch(base + "/api/health")).json()).commands, 123);
-  assert.equal((await (await fetch(base + "/api/commands")).json()).commands.length, 123);
+  assert.equal((await (await fetch(base + "/api/health")).json()).commands, 125);
+  assert.equal((await (await fetch(base + "/api/commands")).json()).commands.length, 125);
   const discovery = await fetch(base + "/api/discover", { method: "POST" });
   assert.equal(discovery.status, 200);
   assert.equal((await discovery.json()).robots[0].id, robot.id);

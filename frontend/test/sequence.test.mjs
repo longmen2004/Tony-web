@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, cleanSequence, resolveSteps, isAction, MAX_STEPS } from '../public/controls/sequence.mjs';
+import { emptyFolders, createFolder, renameFolder, deleteFolder, moveActionToFolder, folderOfAction, folderPath, folderItemCount } from '../public/controls/custom-folders.mjs';
 import { actionPresets } from '../public/ui-core.mjs';
 import { actions } from '../public/pages/actions.mjs';
 import { createDemo } from '../public/demo.mjs';
@@ -32,49 +33,69 @@ test('only installed action shortcuts can be sequenced; stored junk is dropped',
   assert.deepEqual(cleanSequence('not a list', records), []);
 });
 
-test('Actions library shows compact Auto stand-up above drag-and-drop Sequence without Playback or Activity', () => {
-  const demo = createDemo();
-  const base = { demo: true, robot: demo.robot, hardware: demo.hardware, catalog: [], records: [], logs: [], actionSearch: '', actionFilter: 'All', repeats: 1, actionsTab: 'library', recovery: null };
-  const empty = actions({ ...base, sequence: [] });
-  assert.match(empty, /data-op="seq-run"[^>]*disabled/);
-  assert.match(empty, /draggable="true" data-seq-drag-id="wave"/);
-  assert.match(empty, /data-seq-dropzone/);
-  assert.doesNotMatch(empty, /data-op="seq-add"/);
-  assert.doesNotMatch(empty, /Stop playback/);
-  assert.doesNotMatch(empty, /This browser session/);
-  assert.ok(empty.indexOf('id="auto-standup"') < empty.indexOf('class="panel sequence-panel"'), 'Auto stand-up sits above Sequence');
-  const filled = actions({ ...base, sequence: [{ id: 'wave', times: 2 }] });
-  assert.match(filled, /data-op="seq-run"(?![^>]*disabled)/);
-  assert.match(filled, /data-sequence-times="0">×2</);
-  assert.match(filled, /data-op="seq-dec" data-index="0"/);
-  assert.match(filled, /data-op="seq-inc" data-index="0"/);
-  assert.doesNotMatch(filled, /data-op="seq-up"|data-op="seq-down"/, 'up/down arrows removed');
-  assert.match(filled, /draggable="true" data-seq-step-index="0"/);
+test('custom folders: create, nest, rename, move action, count, and safe delete to root', () => {
+  let data = emptyFolders();
+  const r1 = createFolder(data, 'Hurdle_Race', 'root');
+  assert.equal(r1.error, null);
+  data = r1.data;
+  const r2 = createFolder(data, 'Leg_Tests', r1.folder.id);
+  assert.equal(r2.error, null);
+  data = r2.data;
+  assert.deepEqual(folderPath(data, r2.folder.id).map(f => f.name), ['Custom', 'Hurdle_Race', 'Leg_Tests']);
+
+  data = moveActionToFolder(data, 'cross_hurdle', r1.folder.id);
+  assert.equal(folderOfAction(data, 'cross_hurdle'), r1.folder.id);
+  assert.equal(folderItemCount(data, r1.folder.id, ['cross_hurdle', 'keep_up']), 2); // Leg_Tests + cross_hurdle
+
+  const rn = renameFolder(data, r1.folder.id, 'Race_2026');
+  assert.equal(rn.error, null);
+  data = rn.data;
+  assert.equal(folderPath(data, r1.folder.id).at(-1).name, 'Race_2026');
+
+  data = deleteFolder(data, r1.folder.id);
+  assert.equal(data.folders.length, 0, 'deleting parent removes subfolders');
+  assert.equal(folderOfAction(data, 'cross_hurdle'), 'root', 'actions safely return to root');
 });
 
-test('Pose Designer user actions can be added to Sequence and repeated with + / - buttons', () => {
+test('Actions library renders Full-Width 5-column Grid/List with ... menu and without right sidebar or factory presets', () => {
+  const demo = createDemo();
+  const folderRes = createFolder(emptyFolders(), 'Hurdle_Race', 'root');
+  const folders = moveActionToFolder(folderRes.data, 'keep_up', folderRes.folder.id);
+  const base = {
+    demo: true, robot: demo.robot, hardware: demo.hardware, catalog: [], records: [], logs: [],
+    actionSearch: '', libraryView: 'grid', currentFolderId: 'root', openActionMenu: null,
+    customFolders: folders, repeats: 1, actionsTab: 'library', recovery: null,
+    poseDesigner: { actions: [{ name: 'keep_up', frames: 7, modified: null }, { name: 'cross_hurdle', frames: 14, modified: null }] }
+  };
+  const grid = actions(base);
+  assert.ok(grid.includes('class="cx-full"') && grid.includes('class="cx-grid-5"'), 'full-width 5-column grid');
+  assert.ok(!grid.includes('sequence-panel') && !grid.includes('data-trash-dropzone') && !grid.includes('id="auto-standup"'), 'right sidebar removed');
+  assert.ok(!grid.includes('Say hello') && !grid.includes('CUSTOM ACTIONS EXPLORER') && !grid.includes('action-sort'), 'factory presets, headers, and sort removed');
+  assert.ok(grid.includes('Path:') && grid.includes('All Actions'), 'breadcrumb path shown');
+  assert.ok(grid.includes('Hurdle_Race') && grid.includes('1 action · Folder'), 'folder card renders');
+  assert.ok(grid.includes('cross_hurdle') && grid.includes('14 frames'), 'action card renders');
+  assert.ok(!grid.includes('keep_up'), 'action inside subfolder is hidden at root');
+  assert.match(grid, /draggable="true" data-action-move-name="cross_hurdle"/, 'action card is draggable into folders');
+  assert.doesNotMatch(grid, /<article[^>]*data-op="pose-edit-from-library"/, 'clicking card body does not open Pose Designer');
+  assert.match(grid, /data-op="cx-menu-toggle" data-menu-id="action:cross_hurdle"/);
+  assert.ok(!grid.includes('style="'), 'strict CSP: no inline style attributes');
+
+  // Opening "..." menu shows Edit above Rename, then Move to folder, Duplicate, Delete
+  const menuOpen = actions({ ...base, openActionMenu: 'action:cross_hurdle' });
+  assert.match(menuOpen, /data-op="pose-edit-from-library" data-name="cross_hurdle">Edit<\/button>\s*<button[^>]*data-op="library-rename-action"[^>]*>Rename<\/button>/);
+  assert.ok(menuOpen.includes('Move to folder') && menuOpen.includes('Duplicate') && menuOpen.includes('Delete'));
+
+  // Inside subfolder + List view: Duration column replaces Actions header and shows total frame duration
+  const sub = actions({ ...base, currentFolderId: folderRes.folder.id, libraryView: 'list', actionDurations: { keep_up: 8100 } });
+  assert.ok(sub.includes('Back to Parent') && sub.includes('keep_up') && sub.includes('<table class="cx-table">'));
+  assert.ok(sub.includes('<th>Duration</th>') && !sub.includes('>Actions</th>'), 'Duration header replaces Actions header');
+  assert.ok(sub.includes('8.1 s (8,100 ms)'), 'shows total frame duration in List view');
+});
+
+test('Pose Designer user actions resolve cleanly in Sequence helper', () => {
   const userRecord = { id: 'user-action:my_dance', kind: 'user-action', name: 'my_dance', library: 'UserActions', action: 'my_dance', type: 'Custom' };
   assert.equal(isAction(userRecord), true);
   assert.deepEqual(resolveSteps([{ id: 'user-action:my_dance', times: 3 }], [userRecord]), [
     { name: 'my_dance', library: 'UserActions', action: 'my_dance', times: 3, userAction: true }
   ]);
-  const demo = createDemo();
-  const html = actions({
-    demo: false,
-    robot: { ...demo.robot, status: 'online' },
-    hardware: demo.hardware,
-    catalog: [{ method: 'PlayUserAction' }, { method: 'RunActionFrom' }],
-    records: [],
-    logs: [],
-    actionSearch: '',
-    actionFilter: 'Custom',
-    repeats: 1,
-    actionsTab: 'library',
-    recovery: null,
-    poseDesigner: { actions: [{ name: 'my_dance', frames: 2, modified: null }] },
-    sequence: [{ id: 'user-action:my_dance', times: 2 }]
-  });
-  assert.match(html, /data-op="seq-dec" data-index="0"/);
-  assert.match(html, /data-sequence-times="0">×2</);
-  assert.match(html, /data-op="seq-inc" data-index="0"/);
 });

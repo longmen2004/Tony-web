@@ -9,8 +9,9 @@ const definitions = require('../../backend/src/domain/commands/index.cjs');
 const { validateCommand } = require('../../backend/src/domain/validateCommand.cjs');
 const catalog = Object.entries(definitions).map(([method, details]) => ({ method, ...details }));
 
-test('all six pages and legacy bookmarks resolve to a renderer', () => {
-  assert.equal(pages.length, 6);
+test('all five active pages and legacy bookmarks resolve to a renderer', () => {
+  assert.equal(pages.length, 5);
+  assert.ok(!pages.some(page => page.id === 'overview'), 'Overview is no longer in the main navigation');
   assert.ok(!pages.some(page => page.id === 'sensors'), 'Sensors is no longer in the main navigation');
   for (const page of pages) {
     assert.equal(pageFromPath(page.path), page.id);
@@ -28,6 +29,12 @@ test('saved joint positions produce the real gateway payload and preserve IDs', 
   assert.deepEqual(params, [1000, 3, 1, 500, 2, 388, 3, 500]);
   assert.doesNotThrow(() => validateCommand('SetBusServoPulse', params, demo.hardware));
   for (const action of actionPresets) assert.doesNotThrow(() => validateCommand('RunActionFrom', [action.library, action.action, 3]));
+  assert.ok(actionPresets.some(a => a.action === 'move_up' && a.library === 'ActionGroups'));
+  assert.ok(actionPresets.some(a => a.action === 'put_down' && a.library === 'ActionGroups'));
+  assert.ok(actionPresets.some(a => a.action === 'left_shot' && a.library === 'ActionGroups'));
+  assert.ok(actionPresets.some(a => a.action === 'right_shot' && a.library === 'ActionGroups'));
+  assert.ok(actionPresets.some(a => a.action === 'left_shot_fast' && a.library === 'ActionGroups'));
+  assert.ok(actionPresets.some(a => a.action === 'right_shot_fast' && a.library === 'ActionGroups'));
   assert.doesNotThrow(() => validateCommand('SetBusServoPulse', [1000, 1, 6, 10], demo.hardware));
   assert.throws(() => validateCommand('SetBusServoPulse', [1000, 1, 6, 1001], demo.hardware), /from 0 to 1000/);
 });
@@ -57,7 +64,7 @@ test('camera links cannot redirect to another host or use credentials or script 
 });
 
 test('all views render offline without invented telemetry and escape saved content', () => {
-  const s = { demo: false, hardware: null, robot: null, positions: [], imu: null, catalog, records: [{ id: 'x', kind: 'action', name: '<img src=x onerror=alert(1)>', library: 'ActionGroups', action: 'wave' }], logs: [], history: [[], [], []], selectedServo: 1, steps: 1, actionFilter: 'All', actionSearch: '', repeats: 1, catalogSearch: '', latency: null };
+  const s = { demo: false, hardware: null, robot: null, positions: [], imu: null, catalog, records: [], customFolders: { folders: [{ id: 'f1', name: '<img src=x onerror=alert(1)>', parentId: 'root', updatedAt: '' }], actionFolders: {} }, logs: [], history: [[], [], []], selectedServo: 1, steps: 1, actionFilter: 'All', actionSearch: '', repeats: 1, catalogSearch: '', latency: null };
   for (const render of Object.values(renderers)) assert.equal(typeof render(s), 'string');
   const actionHtml = renderers.actions(s);
   assert.ok(actionHtml.includes('&lt;img'));
@@ -84,18 +91,16 @@ test('demo state remains local and does not make any network request', async () 
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('Overview renders slim Status Bar, TonyPi 16-joint schematic, live sparklines, compact Hardware list, and no inline styles', () => {
+test('Overview renders 4 KPI cards, Robot Joint Status capsules, Balance gauge, Quick Actions, and no inline styles', () => {
   const demo = createDemo();
   const s = {
     demo: false,
-    robot: { id: 'R1', model: 'TonyPi', ip: '192.168.0.205', status: 'online' },
+    robot: { id: 'R1', model: 'RCSABOTPRO', ip: '192.168.0.208', status: 'online' },
     hardware: demo.hardware,
     positions: Array.from({ length: 16 }, (_, i) => 480 + i),
     imu: { corrected_robot_accel_g: [0.01, -0.02, 1.0], corrected_robot_gyro_dps: [0.1, 0.2, 0.3] },
-    imuAngles: { roll: -1.1, pitch: -0.6, yaw: 2.4 },
-    imuAnglesHistory: { roll: [0, -0.5, -1.1], pitch: [0, -0.3, -0.6], yaw: [0, 1.2, 2.4] },
-    latency: 358,
-    latencyHistory: [120, 210, 358],
+    imuAngles: { roll: -0.9, pitch: -4.1, yaw: -5.6 },
+    latency: 42,
     catalog,
     records: [],
     logs: [],
@@ -103,10 +108,14 @@ test('Overview renders slim Status Bar, TonyPi 16-joint schematic, live sparklin
   };
   const html = renderers.overview(s);
   assert.ok(!/ style="/.test(html), 'strict CSP: no inline style attributes');
-  assert.ok(html.includes('ov-status-bar') && html.includes('192.168.0.205') && html.includes('358 ms') && html.includes('tone-slow'), 'status bar shows IP and slow ping warning');
-  assert.ok(html.includes('tp-schematic') && html.includes('ID 01') && html.includes('ID 16') && html.includes('480'), 'TonyPi schematic renders all 16 live joints');
-  assert.ok(!html.includes('robot-studio.svg') && !html.includes('Servo positions'), 'cartoon image and duplicate 16-box table removed');
-  assert.ok(!html.includes('Quick start') && !html.includes('Joint health') && !html.includes('Recent activity'), 'Quick start, Joint health and Recent activity removed');
-  assert.ok(html.includes('Link latency') && html.includes('IMU orientation') && html.includes('R -1.1°') && html.includes('P -0.6°') && html.includes('Y +2.4°'), 'live sparklines rendered');
-  assert.ok(!html.includes('component-search'), 'Hardware search hidden for <= 12 items');
+  assert.ok(html.includes('ov-kpi-row') && html.includes('Connection') && html.includes('192.168.0.208'), 'Connection KPI card');
+  assert.ok(html.includes('Servos') && html.includes('16 / 16 Ready') && html.includes('All motors active'), 'Servos KPI card');
+  assert.ok(html.includes('Battery') && html.includes('N/A'), 'Battery KPI card');
+  assert.ok(html.includes('Balance') && html.includes('Upright') && html.includes('Back 4.1°') && html.includes('Left 0.9°'), 'Balance KPI card with tilt direction');
+  assert.ok(html.includes('Robot Joint Status') && html.includes('ID 01') && html.includes('ID 16') && html.includes('480'), '16 servo tick callouts');
+  assert.ok(html.includes('id="auto-standup"') && html.indexOf('id="auto-standup"') < html.indexOf('ov-balance-card'), 'Auto stand-up switch sits above Balance & Orientation');
+  assert.ok(html.includes('Balance &amp; Orientation') && html.includes('ov-gauge') && html.includes('-0.9°') && html.includes('-4.1°') && html.includes('-5.6°'), 'Balance & Orientation gauge');
+  assert.ok(html.includes('Quick Actions') && html.includes('Set Zero Posture') && html.includes('Open Control') && html.includes('Open Vision') && html.includes('data-nav="vision"'), '3 Quick Actions buttons');
+  assert.ok(!html.includes('data-op="stand-up"'), 'Stand Up button removed');
+  assert.ok(!html.includes('Link latency') && !html.includes('GPIO UART') && !html.includes('9600 baud') && !html.includes('MPU6050'), 'technical hardware table and latency graph removed');
 });

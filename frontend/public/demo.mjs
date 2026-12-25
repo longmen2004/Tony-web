@@ -8,7 +8,7 @@ export function createDemo() {
   const base = [500, 388, 500, 594, 500, 575, 800, 725, 500, 612, 500, 406, 500, 425, 200, 275];
   const hardware = { schema_version: 1, servo_count: 16, hardware: { bus: { backend: 'bus_servo_controller', transport: 'usb_hid', port: '/dev/hiwonder-bus', baudrate: 9600, timeout_s: 1 }, head: { backend: 'linux_pwm' }, imu: { backend: 'mpu6050_i2c', bus: 1, address: 104 }, camera: { backend: 'usb', usb_device: 'auto', width: 640, height: 480, fps: 30 }, auxiliary: { backend: 'disabled' } }, servos: Object.fromEntries(base.map((_, i) => [String(i + 1), { limit_min: [6, 7, 14, 15].includes(i + 1) ? 150 : 0, limit_max: [6, 7, 14, 15].includes(i + 1) ? 850 : 1000 }])) };
   hardware.head_centers = { servo1:933, servo2:1457 };
-  let positions = [...base], enabled = false, preview = false, job = null, mode = 0, started = false;
+  let positions = [...base], enabled = false, carryMode = false, preview = false, job = null, mode = 0, started = false;
   // Demo Mode 4 (VisualPatrol): the line colour "sampled" at SetPoint(4). Cleared by Stop/Unload,
   // kept through fall recovery, like the robot. Other modes keep the old empty replies.
   let lineColor = [];
@@ -153,6 +153,9 @@ export function createDemo() {
           clearTimeout(sampleTimer); job.state = 'cancelled'; job.result = null; return structuredClone(job);
         case 'ResetIMUCalibration': if (job && ACTIVE_STATES.includes(job.state)) throw new Error('Cancel the calibration session before resetting biases'); return { applied_to_tonypi_process: true };
         case 'RunActionFrom': case 'RunAction': return { accepted: true, demo: true };
+        case 'PlayUserAction': return { started: true, action: params[0], demo: true };
+        case 'GetCarryModeStatus': return { enabled: carryMode, legs_only_walking: carryMode, leg_servo_ids: [1, 2, 3, 4, 5, 9, 10, 11, 12, 13], arm_servo_ids: [6, 7, 8, 14, 15, 16] };
+        case 'SetCarryMode': carryMode = !!params[0]; return { enabled: carryMode, legs_only_walking: carryMode, leg_servo_ids: [1, 2, 3, 4, 5, 9, 10, 11, 12, 13], arm_servo_ids: [6, 7, 8, 14, 15, 16] };
         case 'StandUp': positions = [...base]; return [];
         case 'GetMovementTiming': return { profiles: { ...timing }, minimum: 0.85, maximum: 3, unit: 'frame_duration_multiplier' };
         case 'SetMovementTiming': { const error = checkProfiles(params[0]); if (error) throw new Error(error); timing = { ...params[0] }; return { profiles: { ...timing } }; }

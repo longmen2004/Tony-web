@@ -20,14 +20,10 @@ export const robotModes = [
   [18, 'AI weather', 'Run the robot weather function.']
 ].map(([id, name, description]) => ({ id, name, description }));
 
-// Modes the website offers. Mode 8 remains experimental because its Pi workflow
-// may not finish delivery and it has no fall recovery.
-export const ACTIVE_MODE_IDS = [1, 2, 3, 4, 5, 6, 7, 8];
+// Modes the website offers: Mode 1 (Control) only.
+export const ACTIVE_MODE_IDS = [1];
 export const modeGroups = [
-  { label: 'Manual', ids: [1] },
-  { label: 'Pick target', ids: [2, 4, 5] },
-  { label: 'Camera guide', ids: [3, 6, 7] },
-  { label: 'Experimental', ids: [8] }
+  { label: 'Manual', ids: [1] }
 ];
 export const modeIcons = { 1: 'gamepad', 2: 'ball', 3: 'hand', 4: 'route', 5: 'palette', 6: 'face', 7: 'qr', 8: 'servo' };
 export const activeModes = robotModes.filter(mode => ACTIVE_MODE_IDS.includes(mode.id));

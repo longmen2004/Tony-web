@@ -40,10 +40,10 @@ test('no speed profile buttons or profile editing panel on the Control page', ()
   assert.ok(!html.includes('Adjust speed profiles'), 'profile editing panel removed');
 });
 
-test('movement buttons carry the Pi direction names and Center uses CenterHead', () => {
+test('Robot Controls shows keyboard shortcuts and Center uses CenterHead', () => {
   const html = page();
-  for (const direction of ['forward', 'backward', 'rotate_left', 'rotate_right', 'shift_left', 'shift_right']) {
-    assert.match(html, new RegExp(`data-op="walk" data-direction="${direction}"`));
+  for (const text of ['Move Body', 'Slide', 'Move Head', 'Center Head', 'data-op="movement-stop"', 'data-op="run-keybind"']) {
+    assert.ok(html.includes(text), text);
   }
   assert.match(html, /data-op="head-center"(?![^>]*disabled)/);
   assert.match(page({ catalog: [{ method: 'set_pwm_servo' }] }), /data-op="head-center"[^>]*disabled/);

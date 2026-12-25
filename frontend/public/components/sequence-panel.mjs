@@ -28,12 +28,12 @@ export function sequencePanel(state, records) {
     ${panelHead('Sequence', 'Drag action cards here to play them in a row.', tag(`${steps.length} / ${MAX_STEPS}`, 'neutral'))}
     <div class="sequence-dropzone${steps.length ? ' has-steps' : ''}${full ? ' is-full' : ''}" data-seq-dropzone>
       ${steps.length ? `<ol class="sequence-list">${rows}</ol><p class="sequence-drop-hint">${full ? `Sequence full (${MAX_STEPS} / ${MAX_STEPS}).` : 'Drop another action card here to add it.'}</p>`
-        : `<p class="quiet-empty sequence-drop-empty">Drag an action card here (such as Say hello or A small step) to add it.</p>`}
+        : `<p class="quiet-empty sequence-drop-empty">Drag a custom action here to add it.</p>`}
     </div>
     <div class="button-pair">
       <button class="button primary" type="button" data-op="seq-run" ${off || !resolved.length ? 'disabled' : ''}>${icon('play')} Run sequence</button>
       <button class="button" type="button" data-op="seq-clear" ${!steps.length ? 'disabled' : ''}>Clear</button>
     </div>
-    <p class="inline-note">Each step plays, then the robot stands, then the next step starts. STOP cancels the remaining steps. Saved in this browser only.</p>
+    <p class="inline-note">Steps play continuously in order without resetting to stand_slow. STOP cancels the remaining steps. Saved in this browser only.</p>
   </section>`;
 }

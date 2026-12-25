@@ -105,10 +105,10 @@ function createRoutes({ config, repository, robotService, commandService, manual
     'components/action-timing.mjs', 'controls/motion-quiet.mjs', 'controls/servo-status.mjs', 'controls/servo-setup.mjs', 'controls/action-timing.mjs',
     // Settings → Camera source (USB / CSI) and preview close.
     'components/camera-settings.mjs', 'controls/camera-settings.mjs', 'controls/vision-studio.mjs',
-    // Actions → Sequence (redesign 2026-11).
-    'controls/sequence.mjs', 'components/sequence-panel.mjs',
-    // Control → Mode 2 Manual / Automatic ball selection.
-    'controls/ball-selection.mjs',
+    // Actions → Sequence (redesign 2026-11) & Custom Actions Explorer folders.
+    'controls/sequence.mjs', 'components/sequence-panel.mjs', 'controls/custom-folders.mjs',
+    // Control → Mode 1 custom keyboard action bindings & Mode 2 ball selection.
+    'controls/control-keybinds.mjs', 'controls/ball-selection.mjs',
     // Control → Mode 3 Gesture control guide.
     'components/gesture-control.mjs',
     // Control → Mode 4 Line following panel and line selection.

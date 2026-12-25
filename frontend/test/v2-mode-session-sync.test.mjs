@@ -167,7 +167,8 @@ test('active Mode 1 with an unknown input method: controls off, a clear notice, 
   assert.match(html, /Input method unknown/);
   assert.doesNotMatch(html, /data-control-method="(pc|gamepad)" aria-pressed="true"/, 'neither tab is shown as selected');
   assert.match(html, /data-op="mode-start"[^>]*disabled/, 'Start stays off while it runs');
-  assert.ok(/aria-label="Walk forward" disabled/.test(html), 'body pad disabled');
+  assert.match(html, /data-op="head-center"[^>]*disabled/, 'head center disabled');
+  assert.match(html, /data-op="run-keybind"[^>]*disabled/, 'custom action shortcuts disabled');
 
   // Choosing Manual PC follows the existing rule: stop the running mode first.
   await p.controller.select(1, 'pc');

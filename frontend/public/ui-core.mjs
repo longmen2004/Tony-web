@@ -1,24 +1,24 @@
 export const pages = [
-  { id: 'overview', path: '/', title: 'Overview', eyebrow: 'MONITOR', icon: 'grid' },
   { id: 'control', path: '/control', title: 'Control', eyebrow: 'OPERATE', icon: 'gamepad' },
   { id: 'actions', path: '/actions', title: 'Actions', eyebrow: 'OPERATE', icon: 'play' },
   { id: 'vision', path: '/vision', title: 'Vision', eyebrow: 'OPERATE', icon: 'eye' },
   { id: 'status', path: '/status', title: 'Diagnostics', eyebrow: 'MAINTAIN', icon: 'activity' },
   { id: 'settings', path: '/settings', title: 'Settings', eyebrow: 'MAINTAIN', icon: 'sliders' }
 ];
-// Sidebar navigation (redesign 2026-11): six main items in two groups. A main item is
-// active on every tab of its page; a sub item (indented) points at one page tab, using the
-// same addresses as the in-page tabs so bookmarks and the back button keep working.
+// Sidebar navigation: ROBOT (Control, Actions, Vision), SYSTEM (Connection, Camera), ADVANCED (Board & Servos, Calibration).
 export const navGroups = [
-  { label: 'Operate', items: [
-    { page: 'overview', label: 'Overview', icon: 'grid' },
-    { page: 'control', label: 'Control', icon: 'gamepad', meta: '1–8' },
+  { label: 'ROBOT', items: [
+    { page: 'control', label: 'Control', icon: 'gamepad' },
     { page: 'actions', label: 'Actions', icon: 'play' },
     { page: 'vision', label: 'Vision', icon: 'eye' }
   ] },
-  { label: 'Maintain', items: [
-    { page: 'status', label: 'Diagnostics', icon: 'activity' },
-    { page: 'settings', label: 'Settings', icon: 'sliders' }
+  { label: 'SYSTEM', items: [
+    { page: 'settings', tab: 'general', tabs: ['general'], label: 'Connection', icon: 'network' },
+    { page: 'settings', tab: 'camera', tabs: ['camera'], label: 'Camera', icon: 'camera' }
+  ] },
+  { label: 'ADVANCED', items: [
+    { page: 'settings', tab: 'board', tabs: ['board', 'servo-setup'], label: 'Board & Servos', icon: 'chip' },
+    { page: 'settings', tab: 'imu', tabs: ['imu', 'joint-calibration', 'stand-pitch'], label: 'Calibration', icon: 'sliders' }
   ] }
 ];
 const tabAttribute = { settings: 'data-settings-tab', status: 'data-status-tab', actions: 'data-actions-tab' };
@@ -26,7 +26,7 @@ const tabAttribute = { settings: 'data-settings-tab', status: 'data-status-tab',
 export function navHtml(state) {
   const tabOf = page => page === 'settings' ? state.settingsTab || 'general' : page === 'status' ? state.statusTab || 'positions' : page === 'actions' ? state.actionsTab || 'library' : null;
   return navGroups.map(group => `<div class="nav-group"><span class="nav-group-label">${esc(group.label)}</span>${group.items.map(item => {
-    const active = state.page === item.page && (!item.tab || item.tab === tabOf(item.page));
+    const active = state.page === item.page && (item.tabs ? item.tabs.includes(tabOf(item.page)) : (!item.tab || item.tab === tabOf(item.page)));
     const tab = item.tab ? ` ${tabAttribute[item.page]}="${item.tab}"` : '';
     const current = item.sub ? active : active && !(navGroups.some(g => g.items.some(i => i.sub && i.page === item.page && i.tab === tabOf(item.page))));
     return `<a class="nav-link${item.sub ? ' sub' : ''}${current ? ' active' : active ? ' within' : ''}" href="${pathFor(item.page, item.tab)}" data-nav="${item.page}"${tab} ${current ? 'aria-current="page"' : ''}>${item.sub ? '<span class="nav-sub-mark" aria-hidden="true"></span>' : icon(item.icon)}<span>${esc(item.label)}</span>${item.meta ? `<span class="nav-meta">${esc(item.meta)}</span>` : ''}</a>`;
@@ -75,7 +75,7 @@ export function format(value, digits = 2, fallback = '—') { return typeof valu
 // Settings has tabs (General, Board connection, Camera, IMU Calibration, Joint Calibration, Servo Setup).
 // Each tab has its own address, so it can be bookmarked.
 export const settingsTabs = [
-  { id: 'general', path: '/settings', title: 'Settings', label: 'General' },
+  { id: 'general', path: '/settings', title: 'Connection', label: 'Connection' },
   { id: 'board', path: '/settings/board-connection', title: 'Board connection', label: 'Board connection' },
   { id: 'camera', path: '/settings/camera', title: 'Camera', label: 'Camera' },
   { id: 'imu', path: '/settings/imu-calibration', title: 'IMU Calibration', label: 'IMU Calibration' },
@@ -95,13 +95,14 @@ export const actionsTabs = [
 ];
 // Old addresses that still work. /sensors -> IMU Calibration; /status/set-id -> Servo Setup; /status/servo-count -> Board connection.
 const legacyPaths = {
-  '/index.html': { page: 'overview' }, '/robots.html': { page: 'overview' },
+  '/': { page: 'control' }, '/overview': { page: 'control' },
+  '/index.html': { page: 'control' }, '/robots.html': { page: 'control' },
   '/motion.html': { page: 'actions' }, '/controls.html': { page: 'control' },
   '/sensors': { page: 'settings', tab: 'imu' },
   '/status/set-id': { page: 'settings', tab: 'servo-setup' },
   '/status/servo-count': { page: 'settings', tab: 'board' }
 };
-// Browser address -> { page, tab }. Unknown addresses open Overview.
+// Browser address -> { page, tab }. Unknown addresses open Control.
 export function routeFromPath(pathname) {
   const path = pathname.length > 1 ? pathname.replace(/\/$/, '') : pathname;
   const tab = settingsTabs.find(t => t.path === path);
@@ -113,14 +114,14 @@ export function routeFromPath(pathname) {
   if (page) return { page: page.id, tab: page.id === 'settings' ? 'general' : null };
   const legacy = legacyPaths[path];
   if (legacy) return { page: legacy.page, tab: legacy.tab || (legacy.page === 'settings' ? 'general' : null) };
-  return { page: 'overview', tab: null };
+  return { page: 'control', tab: null };
 }
 // The current address for a page (and Settings tab).
 export function pathFor(page, tab) {
   if (page === 'settings') return (settingsTabs.find(t => t.id === tab) || settingsTabs[0]).path;
   if (page === 'status') return (statusTabs.find(t => t.id === tab) || statusTabs[0]).path;
   if (page === 'actions') return (actionsTabs.find(t => t.id === tab) || actionsTabs[0]).path;
-  return pages.find(p => p.id === page)?.path || '/';
+  return pages.find(p => p.id === page)?.path || '/control';
 }
 export function pageFromPath(pathname) { return routeFromPath(pathname).page; }
 export function readArray(result) { return Array.isArray(result) ? result.flat(1) : []; }
@@ -159,14 +160,20 @@ export const actionPresets = [
   { id: 'left_move', name: 'Sidestep left', action: 'left_move', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Shift sideways to the left.' },
   { id: 'right_move', name: 'Sidestep right', action: 'right_move', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Shift sideways to the right.' },
   { id: 'stepping', name: 'March in place', action: 'stepping', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Step in place without moving forward.' },
-  { id: 'left_kick', name: 'Left kick', action: 'left_kick', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Kick forward with the left leg.' },
-  { id: 'right_kick', name: 'Right kick', action: 'right_kick', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Kick forward with the right leg.' },
+  { id: 'left_kick', name: 'Left kick', action: 'left_kick', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Quick kick forward with the left leg (5 frames, 1,100 ms).' },
+  { id: 'right_kick', name: 'Right kick', action: 'right_kick', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Quick kick forward with the right leg (5 frames, 1,100 ms).' },
+  { id: 'left_shot', name: 'Left shot', action: 'left_shot', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Full kick with the left leg (12 frames, 6,400 ms).' },
+  { id: 'right_shot', name: 'Right shot', action: 'right_shot', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Full kick with the right leg (12 frames, 6,400 ms).' },
+  { id: 'left_shot_fast', name: 'Left shot (fast)', action: 'left_shot_fast', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Fast power kick with the left leg (10 frames, 3,900 ms).' },
+  { id: 'right_shot_fast', name: 'Right shot (fast)', action: 'right_shot_fast', library: 'ActionGroups', type: 'Movement', icon: 'ball', description: 'Fast power kick with the right leg (10 frames, 3,900 ms).' },
   { id: 'hurdles', name: 'Cross hurdle', action: 'hurdles', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Step over a low hurdle.' },
   { id: 'climb_stairs', name: 'Climb stairs', action: 'climb_stairs', library: 'ActionGroups', type: 'Movement', icon: 'move', description: 'Step up onto a stair.' },
   // Essential Posture & recovery actions
   { id: 'squat', name: 'Squat', action: 'squat', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Squat down and rise back up.' },
   { id: 'stand_up_front', name: 'Stand up (front)', action: 'stand_up_front', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Stand up from lying face down.' },
   { id: 'stand_up_back', name: 'Stand up (back)', action: 'stand_up_back', library: 'ActionGroups', type: 'Posture', icon: 'servo', description: 'Stand up from lying on its back.' },
+  { id: 'move_up', name: 'Pick up box (move_up)', action: 'move_up', library: 'ActionGroups', type: 'Posture', icon: 'hand', description: 'Squat, grab box, lift overhead, and stand (9 frames, 8,100 ms).' },
+  { id: 'put_down', name: 'Put down box (put_down)', action: 'put_down', library: 'ActionGroups', type: 'Posture', icon: 'hand', description: 'Squat with box, lower arms, release, and stand (9 frames, 7,100 ms).' },
   // Essential Gesture & performance actions
   { id: 'chest', name: 'Celebration', action: 'chest', library: 'ActionGroups', type: 'Gesture', icon: 'activity', description: 'Celebrate with a chest-beat gesture.' },
   { id: 'twist', name: 'Twist waist', action: 'twist', library: 'ActionGroups', type: 'Gesture', icon: 'activity', description: 'Warm-up waist twist motion.' },

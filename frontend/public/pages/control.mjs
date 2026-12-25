@@ -17,6 +17,7 @@ import { recoveryStatus } from '../components/recovery-status.mjs';
 import { canApprove, RECOVERY_MODES } from '../controls/recovery-monitor.mjs';
 import { walkingSpeedPanel } from '../components/action-timing.mjs';
 import { joystickRows } from '../controls/action-timing.mjs';
+import { DEFAULT_KEYBINDS } from '../controls/control-keybinds.mjs';
 
 // ---- Mode 1 (redesign 2026-11, slides 05 and M1) ----
 // Camera on top (key hints and the live movement status laid over it), then a row of
@@ -131,12 +132,62 @@ function inputUnknownNotice(state) {
   if (!mode1InputUnknown(state)) return '';
   return `<p class="kick-ball-warning" role="status" id="mode-input-unknown"><strong>Mode 1 is running on the robot, but the page does not know whether it uses Manual PC or Gamepad.</strong> Keyboard and on-screen movement controls are off. Press <strong>■ Stop</strong>, then choose Manual PC or Gamepad and press Start.</p>`;
 }
-// Camera overlay for Mode 1: key hints (Manual PC) and the live movement status,
-// which app.js keeps up to date (#held-movement-status, updateHeldStatus).
+// Camera overlay for Mode 1: shows live movement status (#held-movement-status).
 function mode1Overlay(state) {
   if (mode1InputUnknown(state)) return '<div class="m1-overlay"><span class="m1-chip accent">Input method unknown · controls off</span></div>';
   if (state.controlMethod === 'gamepad') return '<div class="m1-overlay"><span class="m1-chip accent">Gamepad in control · keyboard disabled</span></div>';
-  return `<div class="m1-overlay"><span class="m1-keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk · <kbd>Shift</kbd> sideways · <kbd>←↑→↓</kbd> head</span><span id="held-movement-status" class="m1-chip accent" aria-live="polite"></span></div>`;
+  return `<div class="m1-overlay"><span></span><span id="held-movement-status" class="m1-chip accent" aria-live="polite"></span></div>`;
+}
+
+// Compact controls bar inside the Robot Camera header for Mode 1 (replaces the old MODE 01 card).
+function mode1CameraActions(state) {
+  const connected = ready(state), busy = state.busy;
+  return `${inputTabs(state)}
+    <span class="mode-status ${state.controlRunning ? 'running' : ''}" id="mode-status">${state.controlRunning ? 'Started' : 'Ready'}</span>
+    <button class="button small primary" data-op="mode-start" ${!connected || busy || state.controlRunning ? 'disabled' : ''}>${icon('play')} Start</button>
+    <button class="mode-stop small" data-op="mode-stop" ${!connected ? 'disabled' : ''}>■ Stop</button>
+    ${speedGearButton(state)}`;
+}
+
+const KEYBOARD_ICON = `<svg class="icon rc-kbd-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>`;
+
+function robotControlsPanel(state) {
+  const connected = ready(state);
+  const activeRun = !!state.controlRunning && !state.busy && !state.recoveryLock && !state.modeInputUnknown;
+  const actionDisabled = !activeRun ? 'disabled' : '';
+  const centerDisabled = !activeRun || !hasCommand(state.catalog, 'CenterHead', state.hardware) ? 'disabled' : '';
+  const carryOn = !!state.carryMode?.enabled;
+  const binds = Array.isArray(state.controlKeybinds) ? state.controlKeybinds : DEFAULT_KEYBINDS;
+
+  return `<section class="rc-panel" aria-label="Robot Controls">
+    <div class="rc-head">
+      <div class="rc-title"><h3>Robot Controls</h3>${KEYBOARD_ICON}</div>
+      <div class="rc-head-right">
+        <span id="m1-carry-pill" class="m1-carry-pill${carryOn ? ' on' : ''}">${carryOn ? 'Carry ON' : 'Carry OFF'}</span>
+        <span class="rc-sub">Keyboard Shortcuts</span>
+      </div>
+    </div>
+    <div class="rc-group">
+      <span class="rc-group-label">Movement</span>
+      <div class="rc-chips">
+        <span class="rc-chip"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>Move Body</span></span>
+        <span class="rc-chip"><kbd>Shift</kbd><span class="rc-plus">+</span><kbd>A</kbd><kbd>D</kbd><span>Slide</span></span>
+        <span class="rc-chip"><kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd><span>Move Head</span></span>
+        <button type="button" class="rc-chip rc-chip-btn" data-op="head-center" ${centerDisabled}><kbd>Home</kbd><span>Center Head</span></button>
+        <button type="button" class="rc-chip rc-chip-btn" data-op="movement-stop" ${!connected ? 'disabled' : ''}><kbd>Space</kbd><span>Stop</span></button>
+      </div>
+    </div>
+    <div class="rc-group">
+      <span class="rc-group-label">Custom Actions</span>
+      <div class="rc-chips">
+        ${binds.map(b => `<div class="rc-bind-chip">
+          <button type="button" class="rc-bind-run" data-op="run-keybind" data-keybind-id="${esc(b.id)}" ${actionDisabled} title="Run ${esc(b.action)} (${esc(b.keyLabel)})"><kbd>${esc(b.keyLabel)}</kbd><span>${esc(b.label)}</span></button>
+          <button type="button" class="rc-bind-del" data-op="keybind-remove" data-keybind-id="${esc(b.id)}" aria-label="Remove ${esc(b.label)} shortcut" title="Remove shortcut">×</button>
+        </div>`).join('')}
+        <button type="button" class="rc-bind-add" data-op="keybind-add">+ Bind Action</button>
+      </div>
+    </div>
+  </section>`;
 }
 // ---- Gamepad tab (slide M1): camera + Walking speed in the middle, a rail on the right ----
 // Gamepad button map (SVG). For reference only; the exact layout comes from the robot's
@@ -149,9 +200,29 @@ const gamepadMap = `<svg class="m1-pad-map" viewBox="0 0 226 120" role="img" ari
 function serviceRow(label, value, tone) {
   return `<div class="m1-rail-row"><span>${esc(label)}</span><strong class="${tone}">${tone === 'ok' ? '● ' : tone === 'off' ? '○ ' : ''}${esc(value)}</strong></div>`;
 }
+function objectCarryCard(state) {
+  const disabled = !state.controlRunning || state.busy || state.recoveryLock || state.modeInputUnknown ? 'disabled' : '';
+  const carryOn = !!state.carryMode?.enabled;
+  return `<section class="m1-card m1-object" aria-label="Object carry and kick actions">
+    <div class="m1-card-head">
+      <h3>Object &amp; Kick</h3>
+      <span id="m1-carry-pill" class="m1-carry-pill${carryOn ? ' on' : ''}">${carryOn ? 'Carry ON' : 'Carry OFF'}</span>
+    </div>
+    <div class="m1-object-actions">
+      <button class="button primary" data-op="carry-keep-up" ${disabled}><span>Keep up</span><kbd>I</kbd></button>
+      <button class="button" data-op="carry-keep-down" ${disabled}><span>Keep down</span><kbd>O</kbd></button>
+      <button class="button" data-op="kick-left-shot" ${disabled}><span>Left shot</span><kbd>K</kbd></button>
+      <button class="button" data-op="kick-right-shot" ${disabled}><span>Right shot</span><kbd>L</kbd></button>
+    </div>
+    <p class="mode-hint">Keep up locks arms for walking; Keep down restores normal walk.</p>
+  </section>`;
+}
+
 function controllerRail(state) {
   const status = state.programStatus;
   const service = status?.gamepadService || 'unknown';
+  const carryOn = !!state.carryMode?.enabled;
+  const actionDisabled = !ready(state) || state.busy ? 'disabled' : '';
   return `<section class="m1-rail-card gamepad-panel m1-gp-controller">
     <div class="m1-card-head">
       <h3>Controller</h3>
@@ -162,11 +233,18 @@ function controllerRail(state) {
         ${serviceRow('joystick.service', service, service === 'active' ? 'ok' : service === 'unknown' ? '' : 'off')}
         ${serviceRow('Control link (SSH)', status ? 'available' : 'not checked', status ? 'ok' : '')}
         ${serviceRow('Gamepad', status ? status.gamepadConnected ? (status.gamepadName || 'connected') : 'not detected' : '—', status?.gamepadConnected ? 'ok' : status ? 'off' : '')}
+        ${serviceRow('Carry mode', carryOn ? 'On (legs-only)' : 'Off', carryOn ? 'ok' : '')}
+        <div class="m1-gp-actions">
+          <button class="button small primary" data-op="carry-keep-up" ${actionDisabled}>Keep up <kbd>L1</kbd></button>
+          <button class="button small" data-op="carry-keep-down" ${actionDisabled}>Keep down <kbd>R1</kbd></button>
+          <button class="button small" data-op="kick-left-shot" ${actionDisabled}>Left shot</button>
+          <button class="button small" data-op="kick-right-shot" ${actionDisabled}>Right shot</button>
+        </div>
       </div>
       <div class="m1-gp-map-col">
         <p class="m1-rail-sub">Physical gamepad</p>
         ${gamepadMap}
-        <div class="gamepad-mapping"><span>Left stick / D-pad: movement</span><span>L2 / R2: turn</span><span>L1 / R1: kick</span><span>Triangle: wave · Cross: bow</span></div>
+        <div class="gamepad-mapping"><span>Left stick / D-pad: movement</span><span>L2 / R2: turn</span><span>L1: keep up (Carry ON) · R1: keep down (Carry OFF)</span><span>L3: toggle Carry mode · START: stand_slow</span></div>
       </div>
     </div>
   </section>`;
@@ -187,7 +265,7 @@ function recoveryRail(state) {
 function gamepadLayout(state) {
   return `<div class="mode-stage m1-stage">
       <div class="m1-camera-wrap">
-        ${controlCamera(state, { overlay: mode1Overlay(state), headAction: speedGearButton(state) })}
+        ${controlCamera(state, { overlay: mode1Overlay(state), headAction: mode1CameraActions(state) })}
         ${ikSpeedPopover(state)}
       </div>
       <div class="m1-gp-bottom">
@@ -201,10 +279,10 @@ function mode1Stage(state) {
   if (state.controlMethod === 'gamepad') return gamepadLayout(state);
   return `<div class="mode-stage m1-stage">
       <div class="m1-camera-wrap">
-        ${controlCamera(state, { overlay: mode1Overlay(state), headAction: speedGearButton(state) })}
+        ${controlCamera(state, { overlay: mode1Overlay(state), headAction: mode1CameraActions(state) })}
         ${ikSpeedPopover(state)}
       </div>
-      <div class="mode-controls m1-cards two-col">${bodyCard(state)}${headCard(state)}</div>
+      ${robotControlsPanel(state)}
     </div>`;
 }
 
@@ -240,39 +318,96 @@ function cameraFirstStage(state, panel, before = '') {
           <div class="mode-controls">${panel}</div>
         </div></div>`;
 }
-// Mode 5 Color tracking: the same fields and operation as the generic tracking target
-// (ids mode-target-x / -y / mode-threshold / mode-rgb, data-op="mode-target"), laid out as
-// D1 Target · D2 Apply · D3 Safety. Clicking the camera fills X and Y (app.js).
+// Mode 5 Color tracking: single-bar layout with camera crosshair pin, color swatch,
+// threshold slider, and collapsible manual X/Y coordinates. Keeps the exact IDs
+// (#mode-target-x, #mode-target-y, #mode-threshold, #mode-rgb, data-op="mode-target")
+// used by controls/mode-controller.mjs.
+function colorTrackingOverlay(state) {
+  const point = state.visionDraft || { x: .5, y: .5, threshold: .3 };
+  const x = Number.isFinite(Number(point.x)) ? Math.max(0, Math.min(1, Number(point.x))) : 0.5;
+  const y = Number.isFinite(Number(point.y)) ? Math.max(0, Math.min(1, Number(point.y))) : 0.5;
+  const applied = Array.isArray(state.pickedColor) && state.pickedColor.length >= 3;
+  const showPin = !!state.controlRunning && (!!point.picked || applied);
+  const cx = (x * 100).toFixed(2), cy = (y * 100).toFixed(2);
+  const pin = showPin ? `<svg class="m5-pin-overlay${applied ? ' tracking' : ''}" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    <line id="m5-pin-h" x1="0" y1="${cy}" x2="100" y2="${cy}" class="m5-crosshair"/>
+    <line id="m5-pin-v" x1="${cx}" y1="0" x2="${cx}" y2="100" class="m5-crosshair"/>
+    <circle id="m5-pin-ring" cx="${cx}" cy="${cy}" r="3.2" class="m5-ring"/>
+    <circle id="m5-pin-dot" cx="${cx}" cy="${cy}" r="1.1" class="m5-dot"/>
+  </svg>` : `<svg class="m5-pin-overlay hidden" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    <line id="m5-pin-h" x1="0" y1="${cy}" x2="100" y2="${cy}" class="m5-crosshair"/>
+    <line id="m5-pin-v" x1="${cx}" y1="0" x2="${cx}" y2="100" class="m5-crosshair"/>
+    <circle id="m5-pin-ring" cx="${cx}" cy="${cy}" r="3.2" class="m5-ring"/>
+    <circle id="m5-pin-dot" cx="${cx}" cy="${cy}" r="1.1" class="m5-dot"/>
+  </svg>`;
+  const chipText = !state.controlRunning
+    ? 'Press Start to pick a color on the camera'
+    : applied
+      ? `Tracking · RGB(${state.pickedColor.slice(0, 3).join(', ')})`
+      : point.picked
+        ? `Point (${x.toFixed(2)}, ${y.toFixed(2)}) · press Start tracking`
+        : 'Click any object on the camera to pick its color';
+  return `${pin}<div class="m1-overlay"><span></span><span id="m5-camera-chip" class="m1-chip ${applied ? 'ok' : 'accent'}">${esc(chipText)}</span></div>`;
+}
+function mode5Stage(state) {
+  return `<div class="m2-wrap">${colorTrackingStepper(state)}<div class="mode-stage">
+          ${controlCamera(state, { overlay: colorTrackingOverlay(state) })}
+          <div class="mode-controls">${colorTrackingPanel(state)}</div>
+        </div></div>`;
+}
 function colorTrackingPanel(state) {
   const off = !state.controlRunning || state.busy ? 'disabled' : '';
   const point = state.visionDraft || { x: .5, y: .5, threshold: .3 };
-  const picked = Array.isArray(state.pickedColor) && state.pickedColor.length ? `Picked color (RGB): ${state.pickedColor.join(', ')}` : '';
-  return `<section class="mode-settings m5-guide" aria-labelledby="m5-title"><h3 id="m5-title" class="sr-only">Color tracking</h3>
-    <div class="m2-cards">
-      <section class="m2-card" aria-label="Target"><h4 class="m2-card-title"><span class="m2-code">D1</span>Target</h4>
-        <p class="mode-hint">After Start, click the camera picture on the colour to track: X and Y fill in. You can also type them (0 to 1, left → right, top → bottom).</p>
-        <div class="mode-fields kick-ball-fields">
-          <label>Target X<input id="mode-target-x" type="number" min="0" max="1" step=".01" value="${esc(point.x)}"></label>
-          <label>Target Y<input id="mode-target-y" type="number" min="0" max="1" step=".01" value="${esc(point.y)}"></label>
+  const xVal = Number.isFinite(Number(point.x)) ? Number(point.x) : 0.5;
+  const yVal = Number.isFinite(Number(point.y)) ? Number(point.y) : 0.5;
+  const thrVal = Number.isFinite(Number(point.threshold)) ? Number(point.threshold) : 0.3;
+  const hasRgb = Array.isArray(state.pickedColor) && state.pickedColor.length >= 3;
+  const rgbStr = hasRgb ? state.pickedColor.slice(0, 3).map(v => Math.max(0, Math.min(255, Math.round(Number(v) || 0)))).join(', ') : '';
+  const swatch = hasRgb
+    ? `<svg class="m5-swatch" viewBox="0 0 28 28" role="img" aria-label="Tracked color RGB ${esc(rgbStr)}"><rect x="1" y="1" width="26" height="26" rx="7" fill="rgb(${esc(rgbStr)})"/></svg>`
+    : `<svg class="m5-swatch empty" viewBox="0 0 28 28" aria-hidden="true"><rect x="1.5" y="1.5" width="25" height="25" rx="7"/></svg>`;
+  const pickedText = hasRgb ? `Picked color (RGB): ${rgbStr}` : state.controlRunning ? 'Click the camera on the object to pick a color' : 'Press Start first, then click a color on the camera';
+  return `<section class="mode-settings m5-panel" aria-labelledby="m5-title"><h3 id="m5-title" class="sr-only">Color tracking</h3>
+    <div class="m5-bar">
+      <div class="m5-target-col">
+        ${swatch}
+        <div class="m5-target-meta">
+          <div class="m5-target-top">
+            <strong>Target color</strong>
+            <span id="m5-coord" class="m5-coord mono">(${xVal.toFixed(2)}, ${yVal.toFixed(2)})</span>
+          </div>
+          <span id="mode-rgb" class="mode-hint">${esc(pickedText)}</span>
         </div>
-      </section>
-      <section class="m2-card" aria-label="Apply"><h4 class="m2-card-title"><span class="m2-code">D2</span>Apply</h4>
-        <div class="mode-fields kick-ball-fields"><label>Color threshold<input id="mode-threshold" type="number" min="0" max="1" step=".01" value="${esc(point.threshold)}"></label></div>
-        <span class="mode-hint">How wide a range of colours around the picked one counts. Start at 0.3.</span>
-        <span id="mode-rgb" class="mode-hint">${esc(picked)}</span>
-        <button class="button primary m-apply" data-op="mode-target" ${off}>Apply target</button>
-      </section>
-      <section class="m2-card m2-safety" aria-label="Safety and tips"><h4 class="m2-card-title"><span class="m2-code">D3</span>Safety &amp; tips</h4>
-        <p class="kick-ball-warning"><strong>The robot may move right after Apply</strong> to follow the colour. Keep <strong>■ Stop</strong> within reach; Stop is a software stop, not an instant emergency stop.</p>
-        <p class="m2-fall">Use one solid-coloured object in even light. Raise the threshold a little if the target is lost; lower it if it jumps to other objects. Stop or a mode change clears the target.</p>
-      </section>
+      </div>
+      <div class="m5-range-col">
+        <div class="m5-range-head">
+          <label for="mode-threshold">Color range</label>
+          <strong id="m5-threshold-val" class="mono">${thrVal.toFixed(2)}</strong>
+        </div>
+        <input id="mode-threshold" class="speed-range" type="range" min="0" max="1" step="0.01" value="${thrVal.toFixed(2)}">
+        <div class="m5-range-scale"><span>Strict (exact)</span><span>Wide (tolerant)</span></div>
+      </div>
+      <div class="m5-cta-col">
+        <button class="button primary m5-track-btn" data-op="mode-target" ${off}>${hasRgb ? 'Update tracking' : 'Start tracking'}</button>
+      </div>
+    </div>
+    <div class="m5-footer">
+      <p class="m5-safety-line"><strong>Safety:</strong> The robot moves right after tracking starts. Use one solid-colored object in even light and keep <strong>■ Stop</strong> within reach.</p>
+      <details class="m5-advanced">
+        <summary>Coordinates (X, Y)</summary>
+        <div class="mode-fields m5-xy-fields">
+          <label>Target X<input id="mode-target-x" type="number" min="0" max="1" step=".01" value="${xVal.toFixed(2)}"></label>
+          <label>Target Y<input id="mode-target-y" type="number" min="0" max="1" step=".01" value="${yVal.toFixed(2)}"></label>
+        </div>
+      </details>
     </div>
   </section>`;
 }
 function colorTrackingStepper(state) {
   const running = !!state.controlRunning, applied = Array.isArray(state.pickedColor) && state.pickedColor.length > 0;
+  const picked = !!state.visionDraft?.picked || applied;
   const chip = (n, label, done, active) => `<li class="line-chip${done ? ' done' : ''}${active ? ' active' : ''}"><span class="line-chip-num" aria-hidden="true">${n}</span>${label}${done ? ' <span aria-hidden="true">✓</span>' : ''}</li>`;
-  return `<ol class="line-stepper" aria-label="Color tracking steps">${chip(1, 'Start Mode 5', running, !running)}${chip(2, 'Pick the colour on the camera', applied, running && !applied)}${chip(3, applied ? 'Tracking' : 'Apply target', applied, false)}</ol>`;
+  return `<ol class="line-stepper" aria-label="Color tracking steps">${chip(1, 'Start Mode 5', running, !running)}${chip(2, 'Click color on camera', picked, running && !picked)}${chip(3, applied ? 'Tracking' : 'Start tracking', applied, running && picked && !applied)}</ol>`;
 }
 
 // Mode picker: supported UI modes in groups. A mode outside the picker that the
@@ -288,28 +423,23 @@ function modePicker(mode) {
 // The whole Control page.
 export function control(state) {
   const mode = selectedMode(state), connected = ready(state), busy = state.busy;
-  const autoDisabled = !connected || busy || !state.recovery ? 'disabled' : '';
+  const showSidebar = mode.id !== 1;
   return `${connectionNotice(state)}<div class="mode-studio">
-    <div class="mode-global-bar">
-      <button class="mode-auto" data-op="confirm-auto" role="switch" aria-checked="${!!state.recovery?.enabled}" ${autoDisabled}><span class="mode-switch" aria-hidden="true"></span><span class="mode-auto-text">AUTO stand up <small>Stands up after a fall</small></span><strong id="mode-auto-state">${state.recovery ? state.recovery.enabled?'On':'Off':'Unavailable'}</strong></button>
-      <div class="mode-button-row"><button data-op="confirm-reboot" ${!connected||busy?'disabled':''}>${icon('power')} Reboot system</button></div>
-    </div>
-    <div class="mode-layout">
-      ${modePicker(mode)}
+    <div class="mode-layout${showSidebar ? '' : ' single-mode'}">
+      ${showSidebar ? modePicker(mode) : ''}
       <section class="mode-workspace">
-        <div class="mode-heading"><span class="mode-heading-icon">${icon(modeIcons[mode.id] || 'chip')}</span><div><span class="mode-eyebrow">MODE ${String(mode.id).padStart(2,'0')}</span><h2>${esc(mode.name)}</h2><p>${esc(mode.description)}</p></div>
-          ${mode.id===1?inputTabs(state):''}
+        ${mode.id === 1 ? '' : `<div class="mode-heading"><span class="mode-heading-icon">${icon(modeIcons[mode.id] || 'chip')}</span><div><span class="mode-eyebrow">MODE ${String(mode.id).padStart(2,'0')}</span><h2>${esc(mode.name)}</h2><p>${esc(mode.description)}</p></div>
           <span class="mode-status ${state.controlRunning?'running':''}" id="mode-status">${state.controlRunning?'Started':'Ready'}</span>
           <button class="button primary" data-op="mode-start" ${!connected||busy||state.controlRunning?'disabled':''}>${icon('play')} Start</button>
           <button class="mode-stop" data-op="mode-stop" ${!connected?'disabled':''}>■ Stop</button>
-        </div>
+        </div>`}
         ${inputUnknownNotice(state)}
         ${RECOVERY_MODES.includes(mode.id) ? recoveryStatus(state, { supported: canApprove(state) }) : ''}
-        ${mode.id===1 ? mode1Stage(state) : mode.id===2 ? mode2Stage(state) : mode.id===4 ? mode4Stage(state) : mode.id===5 ? cameraFirstStage(state, colorTrackingPanel(state), colorTrackingStepper(state)) : [3,6,7].includes(mode.id) ? cameraFirstStage(state, modeSettings(state)) : `<div class="mode-stage">
+        ${mode.id===1 ? mode1Stage(state) : mode.id===2 ? mode2Stage(state) : mode.id===4 ? mode4Stage(state) : mode.id===5 ? mode5Stage(state) : [3,6,7].includes(mode.id) ? cameraFirstStage(state, modeSettings(state)) : `<div class="mode-stage">
           ${controlCamera(state)}
           <div class="mode-controls">${modeSettings(state)}</div>
         </div>`}
-        <p class="mode-hint">${state.demo?'Demo workspace — no physical robot commands.':'Camera shows the selected function’s output when the robot supplies frames.'} Selecting a mode stops the current task. Press Start to run it.</p>
+        ${mode.id === 1 ? '' : `<p class="mode-hint">${state.demo?'Demo workspace — no physical robot commands.':'Camera shows the selected function’s output when the robot supplies frames.'} Selecting a mode stops the current task. Press Start to run it.</p>`}
       </section>
     </div>
   </div>`;

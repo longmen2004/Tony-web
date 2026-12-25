@@ -27,7 +27,9 @@ import { freshVisionStudio, rgbToOpenCvLab, labRangeFromSample, currentLabRange 
 import { createPoseDesigner, freshDesigner, userActionRecords } from './controls/pose-designer.mjs';
 import { pairPartnerOf } from './shared/servo-joints.mjs';
 import { loadBoardChoice, boardCatalog, boardDraft, boardProfile, boardTransport } from './controls/board-choice.mjs';
-import { SEQUENCE_KEY, MAX_STEPS, isAction, cleanSequence, addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, resolveSteps } from './controls/sequence.mjs';
+import { SEQUENCE_KEY, MAX_STEPS, isAction, validStep, cleanSequence, addStep, insertStep, removeStep, moveStep, reorderStep, setTimes, adjustTimes, resolveSteps } from './controls/sequence.mjs';
+import { loadCustomFolders, saveCustomFolders, createFolder, renameFolder, deleteFolder, moveActionToFolder, renameActionFolderRef, removeActionFolderRef, folderOfAction, folderPathText } from './controls/custom-folders.mjs';
+import { loadKeybinds, saveKeybinds, addKeybind, removeKeybind, findKeybindByCode } from './controls/control-keybinds.mjs';
 // API V2 (contracts/phase2-frontend.md, phase3-browser-sessions.md): off by default.
 // Only the robot list, the selected robot's presence/capabilities (read-only, Phase 4
 // step 1), the Status → Positions servo read (read-only, Phase 4 step 2) and the
@@ -43,11 +45,29 @@ import { apiStatusView } from './components/v2-status.mjs';
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const root = $('#page-content');
 function savedRecords() { try { return JSON.parse(localStorage.getItem('rcsa.studio.records') || '[]').filter(validRecord).map(r => ({ ...r, id: String(r.id || crypto.randomUUID()) })); } catch { return []; } }
-function savedSequence() { try { return cleanSequence(JSON.parse(localStorage.getItem(SEQUENCE_KEY) || '[]'), [...actionPresets, ...savedRecords()]); } catch { return []; } }
+function savedSequence() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SEQUENCE_KEY) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(step => validStep(step) && step.id.startsWith('user-action:')).slice(0, MAX_STEPS);
+  } catch { return []; }
+}
 function storeSequence(list) { state.sequence = list; try { localStorage.setItem(SEQUENCE_KEY, JSON.stringify(list)); } catch { /* storage unavailable */ } render(); }
-// Play the sequence: one step after another, each = play then stand (playThenStand).
+function storeCustomFolders(next) { state.customFolders = next; saveCustomFolders(next); render(); }
+// Play the sequence back-to-back in order without inserting stand_slow between steps.
 // A newer request or STOP changes state.revision, so guard() ends the remaining steps.
-function allLibraryRecords() { return [...actionPresets.map(r => ({ ...r, kind: 'action' })), ...userActionRecords(state.poseDesigner?.actions), ...state.records]; }
+function allLibraryRecords() { return userActionRecords(state.poseDesigner?.actions); }
+async function playSequenceStep(method, params, guard) {
+  if (!state.demo) await waitForTelemetryIdle();
+  guard();
+  await commandWhenIdle(method, params, guard);
+  if (state.demo) return;
+  // Brief probe: handles Hiwonder's idle cooperative-stop flag and ensures the
+  // action player is running before the next step polls for idle.
+  await sleepGuarded(150, guard);
+  try { await command(method, params); }
+  catch (error) { if (!isPlayBusyError(error)) { /* already started or finished */ } }
+}
 function runSequence() {
   const steps = resolveSteps(state.sequence, allLibraryRecords()); if (!steps.length) return;
   return runWrite(`Sequence · ${steps.length} step(s)`, async guard => {
@@ -56,19 +76,18 @@ function runSequence() {
       state.lastAction = `Sequence ${index + 1}/${steps.length} · ${step.name}`;
       const label = $('#last-action-label'); if (label) label.textContent = state.lastAction;
       if (step.userAction) {
-        const record = allLibraryRecords().find(r => r.kind === 'user-action' && r.action === step.action);
-        const isPose = record?.type === 'Pose';
         for (let rep = 0; rep < step.times; rep++) {
           guard();
           state.lastAction = `Sequence ${index + 1}/${steps.length} · ${step.name}${step.times > 1 ? ` (${rep + 1}/${step.times})` : ''}`;
           const repLabel = $('#last-action-label'); if (repLabel) repLabel.textContent = state.lastAction;
-          if (isPose) await playPoseHoldThenStand(step.action, guard);
-          else await playUserThenStand(step.action);
+          await playSequenceStep('PlayUserAction', [step.action, 1], guard);
         }
-      } else await playThenStand(step.library, step.action, step.times);
+      } else {
+        await playSequenceStep('RunActionFrom', [step.library, step.action, step.times], guard);
+      }
     }
     state.lastAction = `Sequence finished requesting ${steps.length} step(s)`;
-  }, { message: 'Sequence requested step by step.' });
+  }, { message: 'Sequence requested continuously step by step.' });
 }
 // Shared memory for this browser tab. Page functions receive this object to render HTML.
 const state = {
@@ -76,7 +95,7 @@ const state = {
   page: routeFromPath(location.pathname).page, settingsTab: routeFromPath(location.pathname).page === 'settings' ? routeFromPath(location.pathname).tab : 'general',
   statusTab: routeFromPath(location.pathname).page === 'status' ? routeFromPath(location.pathname).tab : 'positions',
   actionsTab: routeFromPath(location.pathname).tab === 'pose-designer' ? 'pose-designer' : 'library', catalog: [], robots: [], robot: null, hardware: null,
-  positions: [], imu: null, recovery: null, demo: false, demoClient: null, gateway: false,
+  positions: [], imu: null, recovery: null, carryMode: null, demo: false, demoClient: null, gateway: false,
   busy: false, polling: false, epoch: 0, revision: 0, latency: null, latencyHistory: [], syncedAt: null,
   imuAngles: null, imuAnglesHistory: { roll: [], pitch: [], yaw: [] }, imuYaw: 0, imuYawAt: null,
   selectedServo: 1, servoDraft: null, stepSize: 'small', modelView: 'front',
@@ -86,6 +105,9 @@ const state = {
   // Actions → Sequence (controls/sequence.mjs): action shortcuts played in a row; this browser only.
   // Settings → Board connection: controller board chosen in this browser (no Pi API yet).
   boardChoice: loadBoardChoice(),
+  customFolders: loadCustomFolders(), currentFolderId: 'root', libraryView: 'grid', librarySort: 'name', openActionMenu: null,
+  actionDurations: {}, actionDurationsEpoch: 0, actionDurationsLoading: false,
+  controlKeybinds: loadKeybinds(),
   sequence: savedSequence(), records: savedRecords(), actionSearch: '', actionFilter: 'All', repeats: 1, catalogSearch: '',
   logs: [], lastAction: null, preview: false, streamUrl: null, behaviorMode: 5,
   modeOwned: false, robotMode:1, controlMethod:'pc', controlRunning:false,
@@ -192,13 +214,10 @@ async function playPoseHoldThenStand(actionName, guard) {
     try { await command('PlayUserAction', [actionName, 1]); }
     catch (error) { if (!isPlayBusyError(error)) { /* already started */ } }
   }
-  await sleepGuarded(POSE_HOLD_MS + 500, guard);
-  await standSlowNow(guard);
 }
 async function playUserThenStand(actionName) {
   if (state.demo) {
     await command('PlayUserAction', [actionName, 1]);
-    await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
     return;
   }
   const token = crypto.randomUUID();
@@ -634,15 +653,53 @@ const poseDesigner = createPoseDesigner({
     }
     await standSlowNow();
   },
-  standAfterPose: async () => {
-    if (!active() || state.demo) return;
-    await waitForTelemetryIdle();
-    await standSlowNow();
-  },
   onLiveNudge: () => updateSensorDom(),
   changed: () => { if (state.page === 'actions' && !root.contains(document.activeElement?.closest?.('input:not([type=checkbox]),select,textarea'))) render(); }
 });
 const poseDesignerOpen = () => state.page === 'actions' && state.actionsTab === 'pose-designer';
+
+async function loadActionDurations() {
+  if (state.demo || state.actionDurationsLoading || !active()) return;
+  if (!hasCommand(state.catalog, 'GetUserAction', state.hardware)) return;
+  const epoch = state.epoch;
+  if (state.actionDurationsEpoch !== epoch) {
+    state.actionDurations = {};
+    state.actionDurationsEpoch = epoch;
+  }
+  const missing = (state.poseDesigner?.actions || []).filter(a => !Number.isSafeInteger(a.durationMs) && state.actionDurations[a.name] === undefined);
+  if (!missing.length) return;
+  state.actionDurationsLoading = true;
+  try {
+    for (const item of missing) {
+      if (epoch !== state.epoch || !active() || state.page !== 'actions' || state.actionsTab !== 'library' || state.libraryView !== 'list') break;
+      try {
+        const res = await command('GetUserAction', [item.name]);
+        if (epoch !== state.epoch) break;
+        const frames = Array.isArray(res?.frames) ? res.frames : [];
+        const total = frames.reduce((sum, f) => sum + (Number.isSafeInteger(f?.duration_ms) ? f.duration_ms : 0), 0);
+        state.actionDurations[item.name] = total > 0 ? total : null;
+      } catch {
+        state.actionDurations[item.name] = null;
+      }
+      if (state.page === 'actions' && state.actionsTab === 'library' && state.libraryView === 'list' && !state.busy) render();
+    }
+  } finally {
+    state.actionDurationsLoading = false;
+    if (epoch === state.epoch && state.page === 'actions' && state.actionsTab === 'library' && state.libraryView === 'list' && !state.busy) render();
+  }
+}
+
+let heldDiagramTimer = null;
+function scheduleHeldDiagramClear() {
+  if (heldDiagramTimer !== null) { clearTimeout(heldDiagramTimer); heldDiagramTimer = null; }
+  const epoch = state.epoch;
+  heldDiagramTimer = setTimeout(() => {
+    heldDiagramTimer = null;
+    if (epoch !== state.epoch || state.poseDesigner?.diagramAction !== 'held') return;
+    state.poseDesigner = { ...state.poseDesigner, diagramAction: null, selected: [], group: null };
+    if (poseDesignerOpen() && !state.busy) render();
+  }, 5000);
+}
 
 // Demo errors are certain refusals (the simulated robot said no).
 const demoRefusal = error => Object.assign(error, { code: error.code || 'ROBOT_REJECTED', details: { reason: error.message } });
@@ -731,14 +788,30 @@ function updateChrome() {
   $('#navigation').innerHTML = navHtml(state);
   $('#connection-label').textContent = state.demo ? 'RCSA Bot · Demo' : state.robot ? `${state.robot.model} · ${state.robot.status === 'online' ? 'Online' : 'Offline'}` : 'Connect robot';
   $('#connection-dot').className = `status-dot ${state.demo ? 'demo' : active() ? 'online' : ''}`;
-  $('#mode-badge').textContent = state.demo ? 'DEMO' : active() ? 'LIVE' : 'OFFLINE';
-  $('#mode-badge').className = `mode-badge ${state.demo ? 'demo' : active() ? 'live' : ''}`;
-  $('#demo-button').textContent = state.demo ? 'Leave demo' : 'Explore demo';
-  $('#backend-dot').className = `status-dot ${state.gateway ? 'online' : ''}`;
-  $('#backend-label').textContent = state.gateway ? 'Gateway connected' : 'Gateway unavailable';
-  $('#footer-robot').textContent = state.demo ? 'Demo · no physical robot' : state.robot ? `${state.robot.model} · ${state.robot.ip || state.robot.status}` : 'No robot selected';
+  if ($('#mode-badge')) {
+    $('#mode-badge').textContent = state.demo ? 'DEMO' : active() ? 'LIVE' : 'OFFLINE';
+    $('#mode-badge').className = `mode-badge ${state.demo ? 'demo' : active() ? 'live' : ''}`;
+  }
+  if ($('#demo-button')) $('#demo-button').textContent = state.demo ? 'Leave demo' : 'Explore demo';
+  if ($('#backend-dot')) $('#backend-dot').className = `status-dot ${active() ? 'online' : ''}`;
+  if ($('#backend-label')) $('#backend-label').textContent = state.gateway ? 'Gateway connected' : 'Gateway unavailable';
+  if ($('#footer-robot')) {
+    $('#footer-robot').textContent = state.demo
+      ? 'Connected · Demo'
+      : active()
+        ? `Connected · ${state.robot?.ip || state.robot?.id || 'Online'}`
+        : 'Disconnected';
+  }
+  if ($('#footer-signal')) {
+    const ms = state.latency;
+    $('#footer-signal').textContent = !active()
+      ? 'Signal: —'
+      : Number.isFinite(ms)
+        ? `Signal: ${ms <= 80 ? 'Strong' : ms <= 180 ? 'Good' : 'Weak'} (${ms} ms)`
+        : 'Signal: Connected';
+  }
   updateApiStatus();
-  $('#sync-label').textContent = state.syncedAt ? `${state.demo ? 'Demo updated' : 'Last received'} ${new Date(state.syncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Awaiting telemetry';
+  if ($('#sync-label')) $('#sync-label').textContent = state.syncedAt ? `${state.demo ? 'Demo updated' : 'Last received'} ${new Date(state.syncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Awaiting telemetry';
   $('#stop-button').disabled = !active();
   $('#stop-button').hidden = state.page === 'control';
 }
@@ -823,7 +896,20 @@ function navigate(id, push = true, tab = null) {
   const path = pathFor(id, currentTab(id));
   if (push && location.pathname !== path) history.pushState({}, '', path);
   render(); window.scrollTo({ top: 0, behavior: 'instant' });
-  if (id === 'control' && entering && active()) syncModeSession();
+  if (id === 'control' && entering && active()) { syncModeSession(); refreshCarryMode(); }
+}
+async function refreshCarryMode() {
+  if (!active()) return;
+  if (!state.demo && !hasCommand(state.catalog, 'GetCarryModeStatus', state.hardware)) return;
+  const epoch = state.epoch;
+  try {
+    const res = await command('GetCarryModeStatus');
+    if (epoch !== state.epoch) return;
+    if (res && typeof res.enabled === 'boolean') {
+      state.carryMode = res;
+      if (state.page === 'control') updateSensorDom();
+    }
+  } catch { /* older firmware may not expose GetCarryModeStatus */ }
 }
 // Control page: read the robot's own mode lifecycle once (controls/mode-controller.mjs
 // sync()). Read-only, at most one GET /mode-session per call; nothing with V1 or demo.
@@ -853,7 +939,7 @@ function updateSensorDom() {
     const id = Number(el.dataset.poseMeasured);
     const live = isEditingPoseFrame ? pd.editingDraft[id] : state.positions[id - 1];
     if (!Number.isFinite(live)) return;
-    const rowJogAllowed = jogAllowed && (isJointTest || (pd?.selected || []).includes(id));
+    const rowJogAllowed = jogAllowed && (isJointTest || pd?.jointTab === 'move' || (pd?.selected || []).includes(id));
     const rounded = Math.round(live);
     if (el.tagName === 'INPUT') {
       if (document.activeElement !== el) el.value = String(rounded);
@@ -900,6 +986,29 @@ function updateSensorDom() {
   const modeAuto = $('[data-op="confirm-auto"]');
   if (modeAuto) { modeAuto.setAttribute('aria-checked', String(!!state.recovery?.enabled)); modeAuto.disabled = !active() || state.busy || !state.recovery; }
   if ($('#mode-auto-state')) $('#mode-auto-state').textContent = state.recovery ? state.recovery.enabled?'On':'Off' : 'Unavailable';
+  const modeCarry = $('[data-op="toggle-carry-mode"]');
+  const carrySupported = state.demo || hasCommand(state.catalog, 'SetCarryMode', state.hardware);
+  const carryOn = !!state.carryMode?.enabled;
+  if (modeCarry) { modeCarry.setAttribute('aria-checked', String(carryOn)); modeCarry.disabled = !active() || state.busy || !carrySupported; }
+  if ($('#mode-carry-state')) $('#mode-carry-state').textContent = !carrySupported ? 'Unavailable' : carryOn ? 'On' : 'Off';
+  const carryPill = $('#m1-carry-pill');
+  if (carryPill) { carryPill.textContent = carryOn ? 'Carry ON · legs-only' : 'Carry OFF'; carryPill.classList.toggle('on', carryOn); }
+  // Overview circular Balance & Orientation gauge live update
+  const angles = state.imuAngles;
+  if (angles && $('#ov-gauge-reticle')) {
+    const roll = Number.isFinite(angles.roll) ? angles.roll : 0;
+    const pitch = Number.isFinite(angles.pitch) ? angles.pitch : 0;
+    const yaw = Number.isFinite(angles.yaw) ? angles.yaw : 0;
+    const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
+    const cx = (80 + clamp((roll / 30) * 42, 42)).toFixed(1);
+    const cy = (80 + clamp((pitch / 30) * 42, 42)).toFixed(1);
+    const reticle = $('#ov-gauge-reticle');
+    reticle.setAttribute('transform', `translate(${cx} ${cy})`);
+    reticle.classList.toggle('tilted', Math.abs(roll) > 10 || Math.abs(pitch) > 10);
+    if ($('#ov-roll')) $('#ov-roll').textContent = `${roll.toFixed(1)}°`;
+    if ($('#ov-pitch')) $('#ov-pitch').textContent = `${pitch.toFixed(1)}°`;
+    if ($('#ov-yaw')) $('#ov-yaw').textContent = `${yaw.toFixed(1)}°`;
+  }
 }
 function $$(selector) { return [...document.querySelectorAll(selector)]; }
 
@@ -911,9 +1020,11 @@ async function telemetry({ rerender = false, includeServos = false } = {}) {
   const methods = ['GetBusServosPulse', 'GetIMUData', 'GetAutoStandUpStatus'];
   const work = (async () => {
   try {
-    // Never poll servo positions on the background timer — only read them when explicitly
-    // requested (on connect, on manual refresh, or right after the robot stops).
-    const skip = m => m === 'GetBusServosPulse' && (!includeServos || (poseDesignerOpen() && (state.busy || !!state.poseDesigner?.activity)));
+    // Never poll servo positions continuously on the background timer — only read them when
+    // explicitly requested, on connect/stop, or once on Overview if no snapshot has loaded yet.
+    const needOverviewServos = state.page === 'overview' && (!Array.isArray(state.positions) || state.positions.filter(Number.isFinite).length === 0);
+    const shouldReadServos = includeServos || needOverviewServos;
+    const skip = m => m === 'GetBusServosPulse' && (!shouldReadServos || (poseDesignerOpen() && (state.busy || !!state.poseDesigner?.activity)));
     const results = await Promise.allSettled(methods.map(m => skip(m) ? Promise.resolve(null) : hasCommand(state.catalog, m, state.hardware)
       ? (m === 'GetAutoStandUpStatus' ? recoveryCommand(m) : command(m, m === 'GetBusServosPulse' ? ['angularReadback'] : []))
       : Promise.reject(new Error('Unsupported'))));
@@ -1712,7 +1823,14 @@ function loadPageData() {
   if (state.page === 'actions' && state.actionsTab === 'library' && !state.demo
     && hasCommand(state.catalog, 'ListUserActions', state.hardware)
     && state.poseDesigner.actionsEpoch !== state.epoch && !state.poseDesigner.actionsLoading) {
-    queueMicrotask(() => poseDesigner.refreshList().catch(() => {}));
+    queueMicrotask(() => poseDesigner.refreshList().then(() => {
+      if (state.page === 'actions' && state.actionsTab === 'library' && state.libraryView === 'list') loadActionDurations();
+    }).catch(() => {}));
+  }
+  if (state.page === 'actions' && state.actionsTab === 'library' && state.libraryView === 'list'
+    && !state.demo && hasCommand(state.catalog, 'GetUserAction', state.hardware)
+    && !state.actionDurationsLoading && (state.poseDesigner.actions || []).some(a => !Number.isSafeInteger(a.durationMs) && state.actionDurations[a.name] === undefined)) {
+    queueMicrotask(() => loadActionDurations().catch(() => {}));
   }
   if (boardOpen && state.servoCountEpoch !== state.epoch && (state.demo || hasCommand(state.catalog, 'GetServoCount', state.hardware))) {
     loadServoCount().catch(() => {}).finally(() => { if (state.page === 'settings' && state.settingsTab === 'board' && !state.busy) render(); });
@@ -1792,7 +1910,7 @@ async function registry() {
   } catch { state.gateway = false; updateChrome(); }
 }
 // The selected robot is no longer online: release inputs and forget live readings.
-function robotWentAway() { cameraChanged(); lineSelection.invalidate(); releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
+function robotWentAway() { cameraChanged(); lineSelection.invalidate(); releaseMovement(); state.controlRunning = false; state.positions = []; state.imu = null; state.recovery = null; state.carryMode = null; stopHeartbeat(); state.modeOwned = false; recoveryMonitor.reset(); servoSetup.invalidate('The robot disconnected. Press Get Status again after reconnecting.'); servoPoller.reset(); }
 function renderRobotList() {
   $('#robot-list').innerHTML = state.robots.length ? state.robots.map(robot => `<button class="discovered-robot" data-select-robot="${esc(robot.id)}" ${robot.status !== 'online' ? 'disabled' : ''}><span class="robot-mini">${icon('servo')}</span><span><strong>${esc(robot.model)}</strong><small>${esc(robot.ip || robot.ips?.join(', ') || 'No current address')} · ${esc(robot.version || '')}</small><code>${esc(robot.id)}</code></span><span class="tag ${robot.status === 'online' ? 'green' : 'neutral'}">${esc(robot.status)}</span>${icon('arrow')}</button>`).join('') : `<div class="empty-state"><span class="empty-symbol">${icon('network')}</span><h3>Waiting for a first hello.</h3><p>Run discovery to find robots on your local network.</p></div>`;
 }
@@ -1807,7 +1925,7 @@ async function selectRobot(id) {
   const robot = state.robots.find(r => r.id === id && r.status === 'online'); if (!robot) return;
   resetRobotPages();
   recoveryMonitor.reset(); // a new robot starts with no recovery or approval state
-  stopHeartbeat(); state.epoch++; state.cameraAttempted = false; state.cameraError = false; state.robot = robot; state.demo = false; state.hardware = null; state.positions = []; state.imu = null; state.imuAngles = null; state.imuAnglesHistory = { roll: [], pitch: [], yaw: [] }; state.imuYaw = 0; state.imuYawAt = null; state.recovery = null; state.preview = false; state.streamUrl = null; state.modeOwned = false; state.servoDraft = null; resetCalibration(); state.latency = null; state.latencyHistory = []; state.syncedAt = null;
+  stopHeartbeat(); state.epoch++; state.cameraAttempted = false; state.cameraError = false; state.robot = robot; state.demo = false; state.hardware = null; state.positions = []; state.imu = null; state.imuAngles = null; state.imuAnglesHistory = { roll: [], pitch: [], yaw: [] }; state.imuYaw = 0; state.imuYawAt = null; state.recovery = null; state.carryMode = null; state.preview = false; state.streamUrl = null; state.modeOwned = false; state.servoDraft = null; resetCalibration(); state.latency = null; state.latencyHistory = []; state.syncedAt = null;
   const epoch = state.epoch; $('#connection-dialog').close(); v2.selectRobot(robot.id); render();
   try {
     const hardware = await command('GetHardwareConfig');
@@ -1824,6 +1942,7 @@ async function selectRobot(id) {
     if (epoch !== state.epoch) return;
     state.selectedServo = 1; log('Robot connected', robot.ip); render(); await telemetry({ rerender: true, includeServos: true });
     modeController.status().catch(() => {});
+    refreshCarryMode();
     if (epoch === state.epoch) syncModeSession(); // the robot may already run a mode (page reload)
   } catch (error) { failure(error); render(); }
 }
@@ -1834,14 +1953,14 @@ async function toggleDemo() {
   if (state.busy || state.modeOwned) { toast('Finish the active request or stop the behavior first.'); return; }
   recoveryMonitor.reset(); // demo on/off starts with no recovery or approval state
   resetRobotPages();
-  state.epoch++; stopHeartbeat(); state.demo = !state.demo; state.preview = false; state.streamUrl = null; state.positions = []; state.imu = null; state.imuAngles = null; state.imuAnglesHistory = { roll: [], pitch: [], yaw: [] }; state.imuYaw = 0; state.imuYawAt = null; state.recovery = null; state.servoDraft = null; state.syncedAt = null; state.latency = null; state.latencyHistory = []; resetCalibration(); state.lastAction = null;
+  state.epoch++; stopHeartbeat(); state.demo = !state.demo; state.preview = false; state.streamUrl = null; state.positions = []; state.imu = null; state.imuAngles = null; state.imuAnglesHistory = { roll: [], pitch: [], yaw: [] }; state.imuYaw = 0; state.imuYawAt = null; state.recovery = null; state.carryMode = null; state.servoDraft = null; state.syncedAt = null; state.latency = null; state.latencyHistory = []; resetCalibration(); state.lastAction = null;
   if (state.demo) { state.demoClient = createDemo(); state.hardware = structuredClone(state.demoClient.hardware); state.robot = state.demoClient.robot; }
   else { state.robot = null; state.hardware = null; }
   v2.selectRobot(null); // demo, or no robot: nothing for V2 to poll
   state.controlRunning = false; state.modeInputUnknown = false; state.programStatus = null;
   state.headPan = state.hardware?.head_centers?.servo2 ?? null; state.headTilt = state.hardware?.head_centers?.servo1 ?? null;
   state.keyTiming = null;
-  render(); if (state.demo) { await telemetry({ rerender: true, includeServos: true }); await modeController.status(); }
+  render(); if (state.demo) { await telemetry({ rerender: true, includeServos: true }); await modeController.status(); await refreshCarryMode(); }
 }
 // A different robot (or demo on/off): forget everything read from the previous one.
 function resetRobotPages() {
@@ -1875,11 +1994,13 @@ async function deleteLibraryRecord(id) {
       await command('DeleteUserAction', [name]);
       guard();
     }, { message: `Deleted ${name} from the robot.` });
-    // Remove from cached user actions, sequence, and savedName if open in Pose Designer.
+    // Remove from cached user actions, folder refs, sequence, and savedName if open in Pose Designer.
     const d = state.poseDesigner;
     const remainingActions = Array.isArray(d.actions) ? d.actions.filter(item => item.name !== name) : d.actions;
     const savedCleared = d.savedName === name ? { savedName: null, dirty: d.project.frames.length > 0 } : {};
     state.poseDesigner = { ...d, actions: remainingActions, ...savedCleared };
+    state.customFolders = removeActionFolderRef(state.customFolders, name);
+    saveCustomFolders(state.customFolders);
     const nextSeq = state.sequence.filter(step => step.id !== id);
     if (nextSeq.length !== state.sequence.length) storeSequence(nextSeq); else render();
     poseDesigner.refreshList().catch(() => {});
@@ -2065,8 +2186,35 @@ function updateCalibrationLive() {
   button.textContent = check.ready ? (start ? 'Start sampling' : 'Capture this position') : (start ? 'Start anyway' : 'Capture anyway');
 }
 
+function runKeybindAction(binding) {
+  if (!binding) return;
+  releaseMovement();
+  return runWrite(binding.label || binding.action, async guard => {
+    await playSequenceStep('RunActionFrom', ['UserActions', binding.action, 1], guard);
+    guard();
+    if (binding.carry === 'on' || binding.carry === 'off') {
+      const nextCarry = binding.carry === 'on';
+      const res = await command('SetCarryMode', [nextCarry]);
+      state.carryMode = res && typeof res.enabled === 'boolean' ? res : { enabled: nextCarry, legs_only_walking: nextCarry };
+    }
+    state.lastAction = `${binding.label} (${binding.keyLabel})`;
+  }, { message: `${binding.label} requested${binding.carry === 'on' ? ' · Carry ON' : binding.carry === 'off' ? ' · Carry OFF' : ''}.` });
+}
+
+async function toggleAutoStandUpNow(next) {
+  if (!state.recovery) { toast('AUTO stand up status is unavailable.'); return; }
+  const enabled = typeof next === 'boolean' ? next : !state.recovery.enabled;
+  releaseMovement();
+  headControl.stop();
+  return runWrite('AUTO stand up', async () => {
+    if (!enabled) recoveryMonitor.reset();
+    state.recovery = await command('SetAutoStandUp', [enabled]);
+  }, { message: `AUTO stand up ${enabled ? 'enabled' : 'disabled'}.` });
+}
+
 // A page button's data-op attribute chooses an operation in this switch.
 async function perform(op, button) {
+  if (op === 'confirm-auto') return toggleAutoStandUpNow(!state.recovery?.enabled);
   if (modeOperations.includes(op)) return modeController.operation(op);
   switch (op) {
     case 'connect': return openConnections();
@@ -2078,10 +2226,95 @@ async function perform(op, button) {
     case 'refresh': await telemetry({ rerender: true, includeServos: true }); return;
     case 'model-front': state.modelView = 'front'; render(); return;
     case 'model-angle': state.modelView = 'angle'; render(); return;
-    case 'servo-focus': state.selectedServo = Number(button.dataset.id); state.servoDraft = null; navigate('status', true, 'positions'); return;
+    case 'servo-focus': state.selectedServo = Number(button.dataset.id); state.servoDraft = null; navigate('settings', true, 'joint-calibration'); return;
     case 'stop': return stopAction();
     case 'movement-stop': return stopMovement();
     case 'walk': if (useContinuousIK() || state.demo) return; return stepAction(button.dataset.direction);
+    case 'toggle-carry-mode': {
+      const next = !state.carryMode?.enabled;
+      return runWrite(next ? 'Enable carry mode' : 'Disable carry mode', async () => {
+        const res = await command('SetCarryMode', [next]);
+        state.carryMode = res && typeof res.enabled === 'boolean' ? res : { enabled: next, legs_only_walking: next };
+      }, { message: next ? 'Carry mode ON — walking uses legs only.' : 'Carry mode OFF — normal walking restored.' });
+    }
+    case 'carry-keep-up': {
+      releaseMovement();
+      return runWrite('Keep up', async guard => {
+        await playSequenceStep('RunActionFrom', ['UserActions', 'keep_up', 1], guard);
+        guard();
+        const res = await command('SetCarryMode', [true]);
+        state.carryMode = res && typeof res.enabled === 'boolean' ? res : { enabled: true, legs_only_walking: true };
+        state.lastAction = 'Keep up (Carry mode ON)';
+      }, { message: 'Keep up requested · Carry mode ON.' });
+    }
+    case 'carry-keep-down': {
+      releaseMovement();
+      return runWrite('Keep down', async guard => {
+        await playSequenceStep('RunActionFrom', ['UserActions', 'keep_down', 1], guard);
+        guard();
+        const res = await command('SetCarryMode', [false]);
+        state.carryMode = res && typeof res.enabled === 'boolean' ? res : { enabled: false, legs_only_walking: false };
+        state.lastAction = 'Keep down (Carry mode OFF)';
+      }, { message: 'Keep down requested · Carry mode OFF.' });
+    }
+    case 'run-keybind': {
+      const kb = (state.controlKeybinds || []).find(b => b.id === button.dataset.keybindId);
+      if (kb) return runKeybindAction(kb);
+      return;
+    }
+    case 'keybind-remove': {
+      const id = button.dataset.keybindId;
+      state.controlKeybinds = removeKeybind(state.controlKeybinds, id);
+      saveKeybinds(state.controlKeybinds);
+      render();
+      toast('Shortcut removed.');
+      return;
+    }
+    case 'keybind-add': {
+      if (active() && !state.demo && (!Array.isArray(state.poseDesigner?.actions) || !state.poseDesigner.actions.length)) {
+        await poseDesigner.refreshList().catch(() => {});
+      }
+      const names = (state.poseDesigner?.actions || []).map(a => a.name).filter(Boolean);
+      const actionField = names.length
+        ? `<label>Custom action<select id="kb-action">${names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select></label>`
+        : `<label>Custom action name<input id="kb-action" required maxlength="64" placeholder="e.g. cross_hurdle"></label>`;
+      openEditor('Bind Custom Action', `
+        <label>Shortcut key (A–Z or 0–9)<input id="kb-key" required maxlength="1" placeholder="e.g. 1" autocomplete="off"></label>
+        ${actionField}
+        <label>Carry mode after action<select id="kb-carry">
+          <option value="none">Keep current</option>
+          <option value="on">Turn Carry ON (legs-only walk)</option>
+          <option value="off">Turn Carry OFF (normal walk)</option>
+        </select></label>
+        <div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Save binding</button></div>
+      `, async () => {
+        const key = $('#kb-key').value.trim();
+        const action = $('#kb-action').value.trim();
+        const carry = $('#kb-carry').value;
+        const res = addKeybind(state.controlKeybinds, { key, action, label: action, carry });
+        if (res.error) { toast(res.error, 'error'); return; }
+        $('#editor-dialog').close();
+        state.controlKeybinds = res.list;
+        saveKeybinds(state.controlKeybinds);
+        render();
+        toast(`Bound [${res.entry.keyLabel}] → ${res.entry.label}`);
+      });
+      return;
+    }
+    case 'kick-left-shot': {
+      releaseMovement();
+      return runWrite('Left shot', async guard => {
+        await playSequenceStep('RunActionFrom', ['UserActions', 'left_shot', 1], guard);
+        state.lastAction = 'Left shot';
+      }, { message: 'Left shot requested.' });
+    }
+    case 'kick-right-shot': {
+      releaseMovement();
+      return runWrite('Right shot', async guard => {
+        await playSequenceStep('RunActionFrom', ['UserActions', 'right_shot', 1], guard);
+        state.lastAction = 'Right shot';
+      }, { message: 'Right shot requested.' });
+    }
     case 'ik-speed-toggle': {
       state.ikSpeedOpen = !state.ikSpeedOpen;
       state.ikSpeedDrafts = {};
@@ -2108,7 +2341,13 @@ async function perform(op, button) {
       toast('Walking speeds saved.');
       return;
     }
-    case 'stand': return runWrite('Standing pose', async () => { await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]); state.lastAction = 'Standing pose'; }).then(() => telemetry({ rerender: true, includeServos: true }).catch(() => {}));
+    case 'stand':
+    case 'stand-up':
+      return runWrite('Stand up', async () => {
+        if (state.demo || hasCommand(state.catalog, 'StandUp', state.hardware)) await command('StandUp');
+        else await command('RunActionFrom', ['ActionGroups', 'stand_slow', 1]);
+        state.lastAction = 'Stand up';
+      }, { message: 'Stand up requested.' }).then(() => telemetry({ rerender: true, includeServos: true }).catch(() => {}));
     case 'head-center': return centerHeadNow();
     case 'apply-servo': {
       const target = Number($('#servo-target').value), duration = Number($('#servo-duration').value), id = state.selectedServo;
@@ -2134,18 +2373,16 @@ async function perform(op, button) {
       return runWrite(record.name, async guard => {
         if (record.kind === 'pose') {
           await command('SetBusServoPulse', moveParams(record.targets, record.duration));
-          await sleepGuarded((Number(record.duration) || 500) + POSE_HOLD_MS, guard);
-          await standSlowNow();
-          state.lastAction = `${record.name} (5s) → stand_slow`;
+          state.lastAction = record.name;
         } else if (record.kind === 'user-action' && record.type === 'Pose') {
           await playPoseHoldThenStand(record.action, guard);
-          state.lastAction = `${record.name} (5s) → stand_slow`;
+          state.lastAction = record.name;
         } else if (record.kind === 'user-action') {
           await playUserThenStand(record.action);
-          state.lastAction = `${record.name} → stand_slow`;
+          state.lastAction = record.name;
         } else {
           await playThenStand(record.library, record.action, state.repeats);
-          state.lastAction = `${record.name} → stand_slow`;
+          state.lastAction = record.name;
         }
       });
     }
@@ -2303,6 +2540,7 @@ async function perform(op, button) {
     case 'pose-config-retry': return poseDesigner.loadConfig({ force: true });
     case 'pose-edit-from-library': {
       const name = button.dataset.name;
+      state.openActionMenu = null;
       navigate('actions', true, 'pose-designer');
       await poseDesigner.loadConfig();
       if (state.poseDesigner.phase === 'ready') {
@@ -2311,8 +2549,138 @@ async function perform(op, button) {
       }
       return;
     }
+    case 'cx-menu-toggle': {
+      const id = button.dataset.menuId || null;
+      state.openActionMenu = state.openActionMenu === id ? null : id;
+      render();
+      return;
+    }
+    case 'folder-open': {
+      const id = button.dataset.folderId || 'root';
+      state.openActionMenu = null;
+      state.currentFolderId = id === 'root' || state.customFolders.folders.some(f => f.id === id) ? id : 'root';
+      state.actionSearch = '';
+      render();
+      return;
+    }
+    case 'library-view': {
+      state.openActionMenu = null;
+      state.libraryView = button.dataset.view === 'list' ? 'list' : 'grid';
+      render();
+      if (state.libraryView === 'list') loadActionDurations().catch(() => {});
+      return;
+    }
+    case 'folder-new': {
+      state.openActionMenu = null;
+      const loc = folderPathText(state.customFolders, state.currentFolderId);
+      openEditor('Create New Folder', `<p class="mode-hint">Location: <strong>${esc(loc)} /</strong></p><label>Folder name<input id="cx-folder-name" required maxlength="64" placeholder="e.g. Walk_Tests_2026"></label><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Create Folder</button></div>`, async () => {
+        const res = createFolder(state.customFolders, $('#cx-folder-name').value, state.currentFolderId);
+        if (res.error) { toast(res.error, 'error'); return; }
+        $('#editor-dialog').close();
+        storeCustomFolders(res.data);
+        toast(`Created folder "${res.folder.name}".`);
+      });
+      return;
+    }
+    case 'folder-rename': {
+      state.openActionMenu = null;
+      const folderId = button.dataset.folderId;
+      const folder = state.customFolders.folders.find(f => f.id === folderId);
+      if (!folder) return;
+      openEditor('Rename Folder', `<label>Folder name<input id="cx-folder-rename" required maxlength="64" value="${esc(folder.name)}"></label><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Save</button></div>`, async () => {
+        const res = renameFolder(state.customFolders, folderId, $('#cx-folder-rename').value);
+        if (res.error) { toast(res.error, 'error'); return; }
+        $('#editor-dialog').close();
+        storeCustomFolders(res.data);
+        toast('Folder renamed.');
+      });
+      return;
+    }
+    case 'folder-delete': {
+      state.openActionMenu = null;
+      const folderId = button.dataset.folderId;
+      const folder = state.customFolders.folders.find(f => f.id === folderId);
+      if (!folder) return;
+      const ok = await poseConfirm({
+        title: `Delete folder "${folder.name}"?`,
+        body: 'The folder will be removed. Custom actions inside will safely move back to Custom (root).',
+        confirmLabel: 'Delete folder'
+      });
+      if (!ok) return;
+      const next = deleteFolder(state.customFolders, folderId);
+      if (state.currentFolderId !== 'root' && !next.folders.some(f => f.id === state.currentFolderId)) state.currentFolderId = 'root';
+      storeCustomFolders(next);
+      toast(`Deleted folder "${folder.name}".`);
+      return;
+    }
+    case 'folder-move-action': {
+      state.openActionMenu = null;
+      const actionName = button.dataset.name;
+      if (!actionName) return;
+      const cur = folderOfAction(state.customFolders, actionName);
+      const opts = [{ id: 'root', label: 'Custom (Root)' }, ...state.customFolders.folders.map(f => ({ id: f.id, label: folderPathText(state.customFolders, f.id) }))];
+      openEditor(`Move "${actionName}"`, `<label>Destination folder<select id="cx-move-dest">${opts.map(o => `<option value="${esc(o.id)}"${o.id === cur ? ' selected' : ''}>${esc(o.label)}</option>`).join('')}</select></label><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Move</button></div>`, async () => {
+        const dest = $('#cx-move-dest').value;
+        $('#editor-dialog').close();
+        storeCustomFolders(moveActionToFolder(state.customFolders, actionName, dest));
+        toast(`Moved "${actionName}" to ${folderPathText(state.customFolders, dest)}.`);
+      });
+      return;
+    }
+    case 'library-rename-action': {
+      state.openActionMenu = null;
+      const oldName = button.dataset.name;
+      if (!oldName) return;
+      openEditor(`Rename "${oldName}"`, `<label>New action name<input id="cx-action-rename" required maxlength="64" value="${esc(oldName)}"></label><p class="mode-hint">Letters, numbers, underscores, and hyphens only.</p><div class="dialog-footer"><button class="button" type="button" data-close-dialog>Cancel</button><button class="button primary" type="submit">Rename</button></div>`, async () => {
+        const newName = $('#cx-action-rename').value.trim();
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(newName)) { toast('Use 1–64 letters, numbers, underscores or hyphens.', 'error'); return; }
+        if (newName === oldName) { $('#editor-dialog').close(); return; }
+        $('#editor-dialog').close();
+        await runWrite(`Rename ${oldName}`, async guard => {
+          await command('RenameUserAction', [oldName, newName]);
+          guard();
+        }, { message: `Renamed "${oldName}" to "${newName}".` });
+        state.customFolders = renameActionFolderRef(state.customFolders, oldName, newName);
+        saveCustomFolders(state.customFolders);
+        const updatedSeq = state.sequence.map(s => (s.id === `user-action:${oldName}` ? { ...s, id: `user-action:${newName}` } : s));
+        if (updatedSeq.some((s, i) => s !== state.sequence[i])) storeSequence(updatedSeq);
+        await poseDesigner.refreshList().catch(() => {});
+        render();
+      });
+      return;
+    }
+    case 'library-duplicate-action': {
+      state.openActionMenu = null;
+      const srcName = button.dataset.name;
+      if (!srcName) return;
+      const existing = new Set((state.poseDesigner?.actions || []).map(a => a.name));
+      let copyName = `${srcName}_copy`.slice(0, 64);
+      let idx = 2;
+      while (existing.has(copyName)) { copyName = `${srcName}_copy${idx++}`.slice(0, 64); }
+      await runWrite(`Duplicate ${srcName}`, async guard => {
+        const fetched = await command('GetUserAction', [srcName]);
+        guard();
+        const frames = Array.isArray(fetched?.frames) ? fetched.frames : [];
+        if (!frames.length) throw new Error(`Could not read frames from "${srcName}".`);
+        await command('SaveUserAction', [copyName, frames, false]);
+        guard();
+      }, { message: `Duplicated "${srcName}" as "${copyName}".` });
+      const srcFolder = folderOfAction(state.customFolders, srcName);
+      if (srcFolder !== 'root') {
+        state.customFolders = moveActionToFolder(state.customFolders, copyName, srcFolder);
+        saveCustomFolders(state.customFolders);
+      }
+      await poseDesigner.refreshList().catch(() => {});
+      render();
+      return;
+    }
+    case 'library-delete-action': {
+      state.openActionMenu = null;
+      const name = button.dataset.name;
+      if (name) return deleteLibraryRecord(`user-action:${name}`);
+      return;
+    }
     case 'pose-open-custom-library':
-      state.actionFilter = 'Custom';
       navigate('actions', true, 'library');
       return;
     case 'pose-new': return poseDesigner.newProject({ stand: true });
@@ -2322,7 +2690,15 @@ async function perform(op, button) {
       if (!state.demo) await waitForTelemetryIdle();
       await standSlowNow(guard);
       state.lastAction = 'Set zero point (stand_slow)';
-    }, { message: 'Robot moved to zero point (stand_slow).' });
+      if (poseDesignerOpen() && state.poseDesigner?.config) {
+        const torque = { ...state.poseDesigner.torque };
+        for (const s of state.poseDesigner.config.servos) torque[s.id] = 'held';
+        state.poseDesigner = { ...state.poseDesigner, torque, diagramAction: 'held' };
+        scheduleHeldDiagramClear();
+        render();
+        if (active() && !state.demo) poseDesigner.refreshPositions({ silent: true, domOnly: true }).catch(() => {});
+      }
+    }, { message: 'Robot moved to zero posture (stand_slow) — all joints held.' });
     case 'pose-open': {
       const name = button.dataset.name;
       await poseDesigner.open(name);
@@ -2340,6 +2716,10 @@ async function perform(op, button) {
           if (all[prevSaved]) { delete all[prevSaved]; try { localStorage.setItem(POSE_LABELS_KEY, JSON.stringify(all)); } catch { /* ignore */ } }
         }
         savePoseLabels(state.poseDesigner.savedName, state.poseDesigner.project.frames);
+        if (!prevSaved && state.currentFolderId !== 'root') {
+          state.customFolders = moveActionToFolder(state.customFolders, state.poseDesigner.savedName, state.currentFolderId);
+          saveCustomFolders(state.customFolders);
+        }
       }
       return;
     }
@@ -2356,7 +2736,13 @@ async function perform(op, button) {
       const id = Number(button.dataset.id);
       return poseDesigner.toggleServo(id, !state.poseDesigner.selected.includes(id));
     }
-    case 'pose-joint-tab': return poseDesigner.setJointTab(button.dataset.jointTab);
+    case 'pose-joint-tab': {
+      poseDesigner.setJointTab(button.dataset.jointTab);
+      if (button.dataset.jointTab === 'move' && active() && !state.demo) {
+        poseDesigner.refreshPositions({ silent: true, domOnly: true }).catch(() => {});
+      }
+      return;
+    }
     case 'pose-pair-mode': return poseDesigner.setPairMode(button.dataset.pairMode);
     case 'pose-read-positions': return poseDesigner.refreshPositions();
     case 'jc-start': {
@@ -2506,8 +2892,8 @@ async function perform(op, button) {
     case 'pose-add-frame': return poseDesigner.addFrame();
     case 'pose-frame-select': return poseDesigner.selectFrame(Number(button.dataset.index));
     case 'pose-frame-preview': return poseDesigner.previewFrame(Number(button.dataset.index));
-    case 'pose-frame-duplicate': return poseDesigner.frameOp('duplicate');
-    case 'pose-frame-delete': return poseDesigner.frameOp('delete');
+    case 'pose-frame-duplicate': return poseDesigner.frameOp('duplicate', button.dataset.index !== undefined ? Number(button.dataset.index) : null);
+    case 'pose-frame-delete': return poseDesigner.frameOp('delete', button.dataset.index !== undefined ? Number(button.dataset.index) : null);
     case 'pose-frame-zero': return poseDesigner.addZeroPointFrame();
     case 'pose-stand-legs': return poseDesigner.standLegsOnly(2000);
     case 'pose-frame-edit': return poseDesigner.toggleEditFrame(Number(button.dataset.index));
@@ -2526,6 +2912,10 @@ async function perform(op, button) {
 
 // Event delegation: one listener handles buttons even after the page HTML changes.
 document.addEventListener('click', event => {
+  if (state.openActionMenu && !event.target.closest('.cx-menu-wrap')) {
+    state.openActionMenu = null;
+    if (!event.target.closest('[data-op], [data-nav]')) { render(); return; }
+  }
   const mode = event.target.closest('[data-robot-mode]');
   if (mode && !mode.disabled && Number(mode.dataset.robotMode)!==state.robotMode) { modeController.select(Number(mode.dataset.robotMode)).catch(failure); return; }
   const method = event.target.closest('[data-control-method]');
@@ -2584,12 +2974,13 @@ window.addEventListener('blur', stopPoseJogHold);
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopPoseJogHold(); });
 
 // Actions → Sequence, Trash & Pose Designer Timeline: drag-and-drop handlers.
-let seqDragActionId = null, seqDragStepIndex = null, poseDragFrameIndex = null, poseDropAfter = false, trashDragId = null;
+let seqDragActionId = null, seqDragStepIndex = null, poseDragFrameIndex = null, poseDropAfter = false, trashDragId = null, trashDragFolderId = null, moveDragActionName = null;
 function clearSeqDragUi() {
   root.querySelectorAll('.is-dragging').forEach(el => el.classList.remove('is-dragging'));
   root.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
   root.querySelectorAll('.drop-before').forEach(el => el.classList.remove('drop-before'));
   root.querySelectorAll('.drop-after').forEach(el => el.classList.remove('drop-after'));
+  root.querySelectorAll('.folder-drop-over').forEach(el => el.classList.remove('folder-drop-over'));
 }
 document.addEventListener('dragstart', event => {
   if (event.target.closest('button, input, select, a, label')) { event.preventDefault(); return; }
@@ -2597,26 +2988,36 @@ document.addEventListener('dragstart', event => {
   if (poseRow) {
     poseDragFrameIndex = Number(poseRow.dataset.poseFrameRow);
     poseDropAfter = false;
-    seqDragActionId = null; seqDragStepIndex = null; trashDragId = null;
+    seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; trashDragFolderId = null; moveDragActionName = null;
     poseRow.classList.add('is-dragging');
     event.dataTransfer?.setData('text/plain', `pose-frame:${poseDragFrameIndex}`);
     if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
     return;
   }
-  const card = event.target.closest('[data-seq-drag-id], [data-trash-drag-id]');
+  const folderTile = event.target.closest('[data-trash-folder-id]');
+  if (folderTile) {
+    trashDragFolderId = folderTile.dataset.trashFolderId;
+    seqDragActionId = null; trashDragId = null; seqDragStepIndex = null; poseDragFrameIndex = null; moveDragActionName = null;
+    folderTile.classList.add('is-dragging');
+    event.dataTransfer?.setData('text/plain', `folder:${trashDragFolderId}`);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+    return;
+  }
+  const card = event.target.closest('[data-action-move-name], [data-seq-drag-id], [data-trash-drag-id]');
   if (card) {
     seqDragActionId = card.dataset.seqDragId || null;
     trashDragId = card.dataset.trashDragId || null;
-    seqDragStepIndex = null; poseDragFrameIndex = null;
+    moveDragActionName = card.dataset.actionMoveName || null;
+    trashDragFolderId = null; seqDragStepIndex = null; poseDragFrameIndex = null;
     card.classList.add('is-dragging');
-    event.dataTransfer?.setData('text/plain', seqDragActionId ? `action:${seqDragActionId}` : `trash:${trashDragId}`);
+    event.dataTransfer?.setData('text/plain', moveDragActionName ? `move:${moveDragActionName}` : seqDragActionId ? `action:${seqDragActionId}` : `trash:${trashDragId}`);
     if (event.dataTransfer) event.dataTransfer.effectAllowed = 'copyMove';
     return;
   }
   const step = event.target.closest('[data-seq-step-index]');
   if (step) {
     seqDragStepIndex = Number(step.dataset.seqStepIndex);
-    seqDragActionId = null; poseDragFrameIndex = null; trashDragId = null;
+    seqDragActionId = null; poseDragFrameIndex = null; trashDragId = null; trashDragFolderId = null; moveDragActionName = null;
     step.classList.add('is-dragging');
     event.dataTransfer?.setData('text/plain', `step:${seqDragStepIndex}`);
     if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
@@ -2637,8 +3038,16 @@ document.addEventListener('dragover', event => {
     }
     return;
   }
+  const folderDrop = event.target.closest('[data-folder-drop-id]');
+  if (folderDrop && moveDragActionName) {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    root.querySelectorAll('.folder-drop-over').forEach(el => el.classList.remove('folder-drop-over'));
+    folderDrop.classList.add('folder-drop-over');
+    return;
+  }
   const trashZone = event.target.closest('[data-trash-dropzone]');
-  if (trashZone && trashDragId) {
+  if (trashZone && (trashDragId || trashDragFolderId)) {
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
     trashZone.classList.add('drag-over');
@@ -2656,6 +3065,8 @@ document.addEventListener('dragover', event => {
   if (overStep && Number(overStep.dataset.seqStepIndex) !== seqDragStepIndex) overStep.classList.add('drop-before');
 });
 document.addEventListener('dragleave', event => {
+  const folderDrop = event.target.closest('[data-folder-drop-id]');
+  if (folderDrop && !folderDrop.contains(event.relatedTarget)) { folderDrop.classList.remove('folder-drop-over'); return; }
   const trashZone = event.target.closest('[data-trash-dropzone]');
   if (trashZone && !trashZone.contains(event.relatedTarget)) { trashZone.classList.remove('drag-over'); return; }
   const zone = event.target.closest('[data-seq-dropzone]');
@@ -2678,11 +3089,26 @@ document.addEventListener('drop', event => {
     if (state.poseDesigner.savedName) savePoseLabels(state.poseDesigner.savedName, state.poseDesigner.project.frames);
     return;
   }
+  const folderDrop = event.target.closest('[data-folder-drop-id]');
+  if (folderDrop && moveDragActionName) {
+    const actionName = moveDragActionName, destId = folderDrop.dataset.folderDropId;
+    seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; trashDragFolderId = null; moveDragActionName = null; clearSeqDragUi();
+    event.preventDefault();
+    storeCustomFolders(moveActionToFolder(state.customFolders, actionName, destId));
+    toast(`Moved "${actionName}" to ${folderPathText(state.customFolders, destId)}.`);
+    return;
+  }
   const trashZone = event.target.closest('[data-trash-dropzone]');
   if (trashZone) {
     const payload = event.dataTransfer?.getData('text/plain') || '';
+    const folderId = trashDragFolderId ?? (payload.startsWith('folder:') ? payload.slice(7) : null);
     const deleteId = trashDragId ?? (payload.startsWith('trash:') ? payload.slice(6) : payload.startsWith('action:') ? payload.slice(7) : null);
-    seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; clearSeqDragUi();
+    seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; trashDragFolderId = null; moveDragActionName = null; clearSeqDragUi();
+    if (folderId) {
+      event.preventDefault();
+      perform('folder-delete', { dataset: { folderId } }).catch(failure);
+      return;
+    }
     if (!deleteId) return;
     event.preventDefault();
     deleteLibraryRecord(deleteId).catch(failure);
@@ -2693,7 +3119,7 @@ document.addEventListener('drop', event => {
   const payload = event.dataTransfer?.getData('text/plain') || '';
   const actionId = seqDragActionId ?? (payload.startsWith('action:') ? payload.slice(7) : null);
   const fromIndex = seqDragStepIndex ?? (payload.startsWith('step:') ? Number(payload.slice(5)) : null);
-  seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; clearSeqDragUi();
+  seqDragActionId = null; seqDragStepIndex = null; trashDragId = null; trashDragFolderId = null; moveDragActionName = null; clearSeqDragUi();
   if (actionId === null && !Number.isInteger(fromIndex)) return;
   event.preventDefault();
   const targetStep = event.target.closest('[data-seq-step-index]');
@@ -2708,17 +3134,33 @@ document.addEventListener('drop', event => {
   if (state.sequence.length >= MAX_STEPS) { toast(`Sequence is full (${MAX_STEPS} / ${MAX_STEPS}).`); return; }
   storeSequence(targetIndex !== null ? insertStep(state.sequence, record.id, targetIndex) : addStep(state.sequence, record.id));
 });
-document.addEventListener('dragend', () => { seqDragActionId = null; seqDragStepIndex = null; poseDragFrameIndex = null; poseDropAfter = false; trashDragId = null; clearSeqDragUi(); });
+document.addEventListener('dragend', () => { seqDragActionId = null; seqDragStepIndex = null; poseDragFrameIndex = null; poseDropAfter = false; trashDragId = null; trashDragFolderId = null; moveDragActionName = null; clearSeqDragUi(); });
 $('#connect-button').addEventListener('click', () => openConnections().catch(failure));
-$('#demo-button').addEventListener('click', () => toggleDemo().catch(failure));
+$('#demo-button')?.addEventListener('click', () => toggleDemo().catch(failure));
 $('#stop-button').addEventListener('click', stopAction);
-$('#help-button').addEventListener('click', () => $('#guide-dialog').showModal());
-// Color theme: follows the OS until the user picks one; the choice is kept in this browser.
-function currentTheme() { return document.documentElement.dataset.theme || 'dark'; }
-function syncThemeButton() { const next = currentTheme() === 'dark' ? 'light' : 'dark'; $('#theme-button').setAttribute('aria-label', `Switch to ${next} theme`); $('#theme-button').innerHTML = next === 'dark' ? icon('moon') : icon('sun'); }
-try { const saved = localStorage.getItem('rcsa-theme'); if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved; } catch { /* storage unavailable */ }
+$('#help-button')?.addEventListener('click', () => $('#guide-dialog').showModal());
+// Color theme: Light Mode is the default; user choice is stored in localStorage.
+function currentTheme() { return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'; }
+function syncThemeButton() {
+  const mode = currentTheme(), next = mode === 'dark' ? 'light' : 'dark';
+  const btn = $('#theme-button');
+  if (btn) { btn.setAttribute('aria-label', `Switch to ${next} theme`); btn.setAttribute('aria-pressed', String(mode === 'dark')); }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', mode === 'dark' ? '#0b0e13' : '#f5f7f9');
+}
+try {
+  const saved = localStorage.getItem('rcsa-theme');
+  document.documentElement.dataset.theme = saved === 'dark' ? 'dark' : 'light';
+} catch {
+  document.documentElement.dataset.theme = 'light';
+}
 syncThemeButton();
-$('#theme-button').addEventListener('click', () => { const next = currentTheme() === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = next; try { localStorage.setItem('rcsa-theme', next); } catch { /* storage unavailable */ } syncThemeButton(); });
+$('#theme-button').addEventListener('click', () => {
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('rcsa-theme', next); } catch { /* storage unavailable */ }
+  syncThemeButton();
+});
 // Narrow screens: the sidebar is a drawer.
 function setNavOpen(open) { document.body.classList.toggle('nav-open', open); $('#menu-button').setAttribute('aria-expanded', String(open)); }
 $('#menu-button').addEventListener('click', () => setNavOpen(!document.body.classList.contains('nav-open')));
@@ -2726,6 +3168,7 @@ document.querySelectorAll('[data-sidebar-close]').forEach(el => el.addEventListe
 $('#navigation').addEventListener('click', event => { if (event.target.closest('[data-nav]')) setNavOpen(false); });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && document.body.classList.contains('nav-open')) setNavOpen(false);
+  if (event.key === 'Escape' && state.openActionMenu) { state.openActionMenu = null; render(); }
   if (event.key === 'Escape' && state.ikSpeedOpen) { state.ikSpeedOpen = false; state.ikSpeedDrafts = {}; render(); }
   if (event.key === 'Enter' && event.target?.dataset?.jointMoveInput) { event.preventDefault(); event.target.blur(); }
 });
@@ -2799,10 +3242,36 @@ document.addEventListener('input', event => {
       const x = $('#mode-target-x')?.value, y = $('#mode-target-y')?.value;
       ballSelection.type(x === '' ? NaN : Number(x), y === '' ? NaN : Number(y)); syncBallApply();
     }
-    if (target.id === 'mode-threshold') state.visionDraft = { ...state.visionDraft, threshold: target.value };
+    if (target.id === 'mode-threshold') {
+      state.visionDraft = { ...state.visionDraft, threshold: target.value };
+      const label = $('#m2-threshold-val');
+      if (label && Number.isFinite(Number(target.value))) label.textContent = Number(target.value).toFixed(2);
+    }
   }
   // Mode 4 threshold: kept across re-renders; Apply updates without a re-render (keeps focus).
-  if (state.page === 'control' && state.robotMode === 4 && target.id === 'line-threshold') { lineSelection.setThreshold(target.value); syncLineApply(); }
+  if (state.page === 'control' && state.robotMode === 4 && target.id === 'line-threshold') {
+    lineSelection.setThreshold(target.value);
+    const label = $('#m4-threshold-val');
+    if (label && Number.isFinite(Number(target.value))) label.textContent = Number(target.value).toFixed(2);
+    syncLineApply();
+  }
+  // Mode 5: keep threshold slider and manual X/Y coordinates synced with the pin overlay.
+  if (state.page === 'control' && state.robotMode === 5) {
+    if (target.id === 'mode-threshold') {
+      const val = Number(target.value);
+      if (Number.isFinite(val)) {
+        state.visionDraft = { ...(state.visionDraft || { x: 0.5, y: 0.5 }), threshold: val };
+        const label = $('#m5-threshold-val'); if (label) label.textContent = val.toFixed(2);
+      }
+    }
+    if (target.id === 'mode-target-x' || target.id === 'mode-target-y') {
+      const x = Number($('#mode-target-x')?.value), y = Number($('#mode-target-y')?.value);
+      if (Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+        state.visionDraft = { ...(state.visionDraft || { threshold: 0.3 }), x, y, picked: true };
+        syncMode5Pin(x, y);
+      }
+    }
+  }
   // Camera form: remember the choice so a re-render shows it, not the saved value.
   if (target.dataset?.cameraField) state.camera = updateDraft(state.camera, target.dataset.cameraField, target.value);
   // Walking speed slider and number box mirror each other; the number box is what Save sends.
@@ -2851,6 +3320,7 @@ document.addEventListener('change', event => {
   if (event.target.dataset?.sequenceTimes !== undefined) { storeSequence(setTimes(state.sequence, Number(event.target.dataset.sequenceTimes), event.target.value)); return; }
   // Demo only: make the capture that completes the six slightly tilted (shows the redo flow).
   if (event.target.id === 'demo-tilt-capture' && state.demo) { state.calibrationDemoTilt = event.target.checked; state.demoClient.command('DemoTiltNextSet', [event.target.checked]).catch(failure); return; }
+  if (event.target.id === 'action-sort') { state.librarySort = event.target.value; render(); return; }
   if (event.target.id === 'servo-select') { state.selectedServo = Number(event.target.value); state.servoDraft = null; render(); }
   if (event.target.dataset?.wsField === 'mode') { setWorkspaceField(state.servoWorkspace, 'mode', event.target.value); render(); return; }
   if (event.target.id === 'step-size') state.stepSize = event.target.value;
@@ -2880,10 +3350,26 @@ document.addEventListener('change', event => {
   if (event.target.dataset?.poseGroupAll) { poseDesigner.setGroupSelected(event.target.dataset.poseGroupAll, event.target.checked); return; }
   if (event.target.dataset?.poseServo) poseDesigner.toggleServo(Number(event.target.dataset.poseServo), event.target.checked);
   if (event.target.dataset?.poseReleaseMode !== undefined) { poseDesigner.setReleaseMode(event.target.checked); return; }
+  if (event.target.dataset?.poseMirrorToggle !== undefined) { poseDesigner.setPairMode(event.target.checked ? 'mirror' : 'off'); return; }
   if (event.target.dataset?.poseJogMode !== undefined) {
-    poseDesigner.setJogMode(event.target.checked);
-    if (event.target.checked && active() && !state.demo) {
-      poseDesigner.refreshPositions({ silent: true, domOnly: true }).catch(() => {});
+    const on = event.target.checked;
+    poseDesigner.setJogMode(on);
+    if (on && active() && !state.demo) {
+      (async () => {
+        const cfg = state.poseDesigner?.config;
+        const releasedIds = cfg ? cfg.servos.map(s => s.id).filter(id => state.poseDesigner.torque?.[id] === 'released') : [];
+        if (releasedIds.length && hasCommand(state.catalog, 'HoldBusServoIDs', state.hardware)) {
+          try {
+            await command('HoldBusServoIDs', releasedIds);
+            const torque = { ...state.poseDesigner.torque };
+            for (const id of releasedIds) torque[id] = 'held';
+            state.poseDesigner = { ...state.poseDesigner, torque, diagramAction: 'held' };
+            scheduleHeldDiagramClear();
+            render();
+          } catch { /* refreshPositions still runs */ }
+        }
+        await poseDesigner.refreshPositions({ silent: true, domOnly: true });
+      })().catch(() => {});
     }
     return;
   }
@@ -2924,7 +3410,7 @@ document.addEventListener('change', event => {
   // Source picked: show "Not saved yet" at once (number fields wait for the next render).
   if (event.target.id === 'camera-source') { state.camera = updateDraft(state.camera, 'backend', event.target.value); render(); }
   if (event.target.id === 'behavior-mode') { if (state.modeOwned) { toast('Stop the current behavior before choosing another.'); event.target.value = state.behaviorMode; } else state.behaviorMode = Number(event.target.value); }
-  if (event.target.id === 'auto-standup') { event.target.checked = !!state.recovery?.enabled; modeController.operation('confirm-auto'); }
+  if (event.target.id === 'auto-standup') { toggleAutoStandUpNow(event.target.checked).catch(failure); }
 });
 document.addEventListener('submit', event => {
   const form = event.target; if (form.id === 'editor-form') return;
@@ -2986,6 +3472,12 @@ document.addEventListener('keydown', event => {
   if (!manualPC(state)) return;
   if (head) { heldHeadKey = event.key; headControl.start(head); return; }
   if (event.key === 'Home') { centerHeadNow(); return; }
+  const kb = findKeybindByCode(state.controlKeybinds, event.code);
+  if (kb && active() && !state.busy && !state.recoveryLock) {
+    event.preventDefault();
+    runKeybindAction(kb).catch(failure);
+    return;
+  }
   if (event.key === 'Shift' && heldCode && !state.busy) { heldMovement.setDirection(movementDirection(heldCode, true)); updateHeldStatus(); return; }
   const direction = movementDirection(event.code, event.shiftKey);
   if (!direction || !active() || state.busy || (!state.demo && !hasCommand(state.catalog, 'KeepMoving', state.hardware) && !hasCommand(state.catalog, 'StartPCMovement', state.hardware))) return;
@@ -3046,9 +3538,29 @@ document.addEventListener('pointerdown', event => {
     const x = (event.clientX-rect.left-(rect.width-width)/2)/width;
     const y = (event.clientY-rect.top-(rect.height-height)/2)/height;
     if (x<0 || x>1 || y<0 || y>1) return;
-    $('#mode-target-x').value = x.toFixed(2); $('#mode-target-y').value = y.toFixed(2);
+    const fx = Number(x.toFixed(2)), fy = Number(y.toFixed(2));
+    if ($('#mode-target-x')) $('#mode-target-x').value = fx.toFixed(2);
+    if ($('#mode-target-y')) $('#mode-target-y').value = fy.toFixed(2);
+    if (state.robotMode === 5) {
+      state.visionDraft = { ...(state.visionDraft || { threshold: 0.3 }), x: fx, y: fy, picked: true };
+      syncMode5Pin(fx, fy);
+    }
   }
 });
+function syncMode5Pin(x, y) {
+  const cx = (x * 100).toFixed(2), cy = (y * 100).toFixed(2);
+  const svg = $('.m5-pin-overlay');
+  if (svg) svg.classList.remove('hidden');
+  const h = $('#m5-pin-h'); if (h) { h.setAttribute('y1', cy); h.setAttribute('y2', cy); }
+  const v = $('#m5-pin-v'); if (v) { v.setAttribute('x1', cx); v.setAttribute('x2', cx); }
+  const ring = $('#m5-pin-ring'); if (ring) { ring.setAttribute('cx', cx); ring.setAttribute('cy', cy); }
+  const dot = $('#m5-pin-dot'); if (dot) { dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); }
+  const coord = $('#m5-coord'); if (coord) coord.textContent = `(${x.toFixed(2)}, ${y.toFixed(2)})`;
+  const chip = $('#m5-camera-chip');
+  if (chip && !(Array.isArray(state.pickedColor) && state.pickedColor.length >= 3)) {
+    chip.textContent = `Point (${x.toFixed(2)}, ${y.toFixed(2)}) · press Start tracking`;
+  }
+}
 document.addEventListener('pointermove', event => {
   if (state.page !== 'vision') return;
   const stage = event.target.closest('[data-vision-stage]');

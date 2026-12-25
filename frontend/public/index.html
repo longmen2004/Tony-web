@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0b0e13">
+  <meta name="theme-color" content="#f5f7f9">
   <meta name="description" content="RCSA Bot Studio. A connected workspace for robot control, actions, vision and calibration.">
-  <title>Overview · RCSA Bot Studio</title>
+  <title>Control · RCSA Bot Studio</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Style.css">
   <link rel="stylesheet" href="/control.css">
@@ -22,31 +22,32 @@
     <!-- Sidebar: grouped navigation (rendered by app.js from ui-core.mjs navGroups) and system status. -->
     <aside class="sidebar" id="sidebar" aria-label="Sidebar">
       <div class="sidebar-brand">
-        <a class="brand" href="/" data-nav="overview" aria-label="RCSA Bot Studio home"><span class="brand-mark"><img src="/mark.svg" width="20" height="23" alt=""></span><span class="brand-name">RCSA Bot<small>Studio</small></span></a>
+        <a class="brand" href="/control" data-nav="control" aria-label="RCSA Bot Studio home"><span class="brand-mark"><img src="/mark.svg" width="20" height="23" alt=""></span><span class="brand-name">RCSA Bot<small>Studio</small></span></a>
         <button class="icon-button sidebar-close" type="button" data-sidebar-close aria-label="Close menu">×</button>
       </div>
       <nav id="navigation" class="navigation" aria-label="Main navigation"></nav>
       <div class="sidebar-footer">
-        <div class="system-status" aria-label="System status">
-          <div class="system-row"><span class="status-dot" id="backend-dot"></span><span id="backend-label">Connecting to gateway</span></div>
-          <div class="system-row"><span class="status-dot muted-dot"></span><span id="footer-robot">No robot selected</span></div>
-          <div class="system-row system-sync"><span id="sync-label">Awaiting telemetry</span></div>
+        <div class="system-status" aria-label="Connection status">
+          <div class="system-row"><span class="status-dot" id="backend-dot"></span><span id="footer-robot">Disconnected</span></div>
+          <div class="system-row system-signal"><svg class="icon wifi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg><span id="footer-signal">Signal: —</span></div>
           <div class="system-row api-status" id="api-status" role="status" aria-live="polite" hidden></div>
         </div>
-        <span class="footer-version">RCSA BOT PROJECT · v1.0</span>
       </div>
     </aside>
     <div class="sidebar-scrim" data-sidebar-close aria-hidden="true"></div>
     <div class="main-column">
       <header class="app-header">
         <button class="icon-button menu-button" id="menu-button" type="button" aria-label="Open menu" aria-controls="sidebar" aria-expanded="false"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-        <div class="page-heading"><div class="eyebrow" id="page-eyebrow">MONITOR</div><h1 id="page-title">Overview</h1></div>
-        <div class="header-actions">
-          <span class="mode-badge" id="mode-badge">OFFLINE</span>
+        <div class="page-heading">
+          <div class="eyebrow sr-only" id="page-eyebrow">MONITOR</div>
+          <h1 id="page-title">Control</h1>
           <button class="robot-picker" id="connect-button" type="button"><span class="status-dot" id="connection-dot"></span><span id="connection-label">Connect robot</span><span class="chevron" aria-hidden="true">⌄</span></button>
-          <button class="button subtle" id="demo-button" type="button">Explore demo</button>
-          <button class="icon-button" id="theme-button" type="button" aria-label="Switch to light theme" title="Switch theme"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg></button>
-          <button class="icon-button" id="help-button" type="button" aria-label="Open workspace guide" title="Guide">?</button>
+        </div>
+        <div class="header-actions">
+          <button class="theme-pill" id="theme-button" type="button" aria-label="Switch to dark theme" title="Switch light / dark theme">
+            <span class="theme-pill-opt sun" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg></span>
+            <span class="theme-pill-opt moon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg></span>
+          </button>
           <button class="button stop-button" id="stop-button" type="button" title="Stop every task this page started: mode, movement, action player, Pose Designer" disabled><span class="stop-symbol"></span>STOP</button>
         </div>
       </header>

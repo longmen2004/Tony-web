@@ -41,27 +41,18 @@ function harness(reply = () => null, robotMode = 4) {
 
 // ---------- Mode 4 guide ----------
 
-test('Mode 4 keeps the camera and global controls and explains the real line-following workflow', () => {
+test('Mode 4 keeps the camera and global controls and renders the clean compact single bar', () => {
   const html = page(), words = text(html);
   assert.ok(html.includes('control-camera-view'), 'large live camera stays');
-  for (const op of ['mode-start', 'mode-stop', 'confirm-auto', 'confirm-reboot']) assert.ok(html.includes(`data-op="${op}"`), op);
-  assert.match(html, /class="mode-settings line-guide"/);
-  assert.match(words, /Lay the line. One solid, matte line in a single colour/);
-  assert.match(words, /Place the robot. Stand it on the line, facing along it/);
-  assert.match(words, /Even light with no strong shadows or glare/);
-  assert.match(words, /red boxes mark the line pieces it sees/);
-  assert.match(words, /Line in the centre Walk forward/);
-  assert.match(words, /Line to the right Small turn right/);
-  assert.match(words, /Line to the left Small turn left/);
-  assert.match(words, /No line seen Stands still/);
-  assert.match(words, /does not search for a lost line/);
-  // The old misleading claim is gone: the line IS chosen from this page now.
-  assert.ok(!/not set from this page/i.test(words), 'no "line colour is not set from this page"');
-  assert.match(html, /class="line-warning" role="note"><strong>The robot starts walking as soon as it has the line colour/);
-  assert.match(words, /not an instant emergency stop/);
-  assert.match(words, /does not send its line position or a “line lost” state/);
-  assert.match(words, /Start only opens Mode 4 camera processing and waits for line selection; the robot does not walk yet/);
-  assert.match(text(page({ controlRunning: true, preview: true })), /Mode 4 started: waiting for line selection. The robot does not walk until you apply a line/);
+  for (const op of ['mode-start', 'mode-stop']) assert.ok(html.includes(`data-op="${op}"`), op);
+  assert.match(html, /class="mode-settings line-guide m2-compact"/);
+  assert.ok(html.includes('class="m2-bar"'));
+  assert.ok(html.includes('data-op="line-select"') && html.includes('data-op="line-clear"') && html.includes('data-op="line-apply"'));
+  assert.match(html, /id="line-threshold"[^>]*type="range"/);
+  assert.match(html, /id="line-apply-warning"[^>]*role="note"><strong>Safety:<\/strong> The robot starts walking as soon as it has the line colour/);
+  assert.match(words, /Press Start above to open Mode 4 camera processing; the robot does not walk yet/);
+  assert.match(text(page({ controlRunning: true, preview: true })), /Mode 4 started: press Select line, then click the line on the camera/);
+  assert.ok(!html.includes('style="'), 'strict CSP: no inline style attributes');
 });
 
 test('Mode 4 invents no unrelated controls or telemetry, and its panel stays out of other modes', () => {

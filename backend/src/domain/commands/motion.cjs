@@ -35,6 +35,21 @@ module.exports = {
     notes: "Moves only the leg servos to standing pose over durationMs (ms) without changing arm poses."
   },
 
+  SetCarryMode: {
+    category: "motion",
+    parameters: ["enabled"],
+    resultFormat: "vendor-array",
+    timeoutMs: 15000,
+    notes: "Enables or disables Carry Mode (legs-only 10-servo walking so arms stay locked holding an object)."
+  },
+
+  GetCarryModeStatus: {
+    category: "motion",
+    parameters: [],
+    resultFormat: "vendor-array",
+    notes: "Returns { enabled, legs_only_walking, leg_servo_ids, arm_servo_ids }."
+  },
+
   SingAndDance: {
     category: "motion",
     parameters: ["number"],

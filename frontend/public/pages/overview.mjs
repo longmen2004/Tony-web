@@ -1,152 +1,145 @@
-// Dashboard (Overview) page:
-//   - Slim single-row Status Bar (connection, latency with warning color, servos, IMU, UART, compact voltage chip)
-//   - TonyPi interactive SVG schematic with live ID 01–16 joint ticks (replaces cartoon + duplicate 16-box table)
-//   - Live telemetry sparklines: Link latency (ms) & IMU Roll / Pitch / Yaw (°)
-//   - Compact Joint health, Key–Value Hardware list (search hidden until > 12 items), and Recent activity
+// Overview page — Educational Scratch-inspired layout (English UI, Light default + Dark mode):
+//   - Top row: 4 equal KPI cards (Connection, Servos, Battery, Balance with tilt direction/degrees)
+//   - Main 2-column area:
+//       Left  : Robot Joint Status (TonyPi front photo + 16 clean capsule ID badges; raw ticks on hover)
+//       Right : Balance & Orientation (circular level gauge + Roll / Pitch / Yaw °) + Quick Actions (3 buttons)
 // Strict CSP: zero inline style="" attributes.
 import { connectionNotice } from '../shared/connection-notice.mjs';
-import { icon, esc, format, imuAxes } from '../ui-core.mjs';
-import { ready, count } from '../shared/view-helpers.mjs';
+import { esc } from '../ui-core.mjs';
+import { ready, count, disabled } from '../shared/view-helpers.mjs';
 import { robotStage } from '../components/robot-stage.mjs';
+import { autoStandUpTogglePanel } from '../components/recovery-panel.mjs';
 
-const HARDWARE_SEARCH_THRESHOLD = 12;
+const KPI_ICONS = {
+  wifi: `<svg class="ov-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>`,
+  servos: `<svg class="ov-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9 16h6"/></svg>`,
+  battery: `<svg class="ov-kpi-icon ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="17" height="10" rx="2.5"/><path d="M22 10.5v3"/><rect x="4.5" y="9.5" width="10" height="5" rx="1" fill="currentColor" stroke="none"/></svg>`,
+  balance: `<svg class="ov-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M5 9h14M8 20h8"/><circle cx="6.5" cy="13.5" r="2"/><circle cx="17.5" cy="13.5" r="2"/></svg>`,
+  home: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9 21v-6h6v6"/></svg>`,
+  control: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="10" rx="5"/><path d="M7 12h4M9 10v4"/><circle cx="15.5" cy="11" r=".8" fill="currentColor"/><circle cx="17.5" cy="13" r=".8" fill="currentColor"/></svg>`,
+  vision: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>`
+};
 
-function latencyTone(ms) {
-  if (!Number.isFinite(ms)) return 'muted';
-  if (ms > 300) return 'slow';
-  if (ms >= 150) return 'warn';
-  return 'ok';
+function tiltSummary(angles) {
+  if (!angles || (!Number.isFinite(angles.roll) && !Number.isFinite(angles.pitch))) {
+    return { label: '—', sub: 'Waiting for IMU', tilted: false };
+  }
+  const pitch = Number.isFinite(angles.pitch) ? angles.pitch : 0;
+  const roll = Number.isFinite(angles.roll) ? angles.roll : 0;
+  const tilted = Math.abs(pitch) > 10 || Math.abs(roll) > 10;
+  const fb = Math.abs(pitch) < 0.5 ? 'Level' : `${pitch > 0 ? 'Fwd' : 'Back'} ${Math.abs(pitch).toFixed(1)}°`;
+  const lr = Math.abs(roll) < 0.5 ? 'Center' : `${roll > 0 ? 'Right' : 'Left'} ${Math.abs(roll).toFixed(1)}°`;
+  const sub = !tilted && Math.abs(pitch) < 1.5 && Math.abs(roll) < 1.5
+    ? `IMU stabilized · ${fb}, ${lr}`
+    : `${fb} · ${lr}`;
+  return { label: tilted ? 'Tilted' : 'Upright', sub, tilted };
 }
 
-function statusBar(state) {
+function kpiRow(state) {
   const online = ready(state);
-  const hw = state.hardware?.hardware;
-  const axes = imuAxes(state.imu);
   const total = count(state) || 16;
   const responding = (state.positions || []).filter(Number.isFinite).length;
-  const connText = state.demo
-    ? 'Demo (simulated)'
-    : online
-      ? `Connected (${state.robot?.ip || state.robot?.id || 'online'})`
-      : 'Offline';
-  const dotCls = state.demo ? 'demo' : online ? 'online' : '';
-  const pingTone = latencyTone(state.latency);
-  const pingText = Number.isFinite(state.latency) ? `${state.latency} ms` : '—';
-  const servoText = responding ? `${responding}/${total}` : '—';
-  const servoTone = responding === total ? 'ok' : responding ? 'warn' : 'muted';
-  const imuText = state.imu && Number.isFinite(axes.accel[2]) ? `${format(axes.accel[2], 2)} g` : '—';
-  const busLabel = hw ? (hw.bus?.transport === 'usb_hid' ? 'USB HID' : 'UART: 9600') : 'UART: —';
-  const voltageChip = state.demo ? '12.4 V' : 'API unavailable';
 
-  return `<div class="ov-status-bar" role="status" aria-label="Robot telemetry status bar">
-    <div class="ov-sb-items">
-      <span class="ov-sb-item"><span class="status-dot ${dotCls}" aria-hidden="true"></span><strong>${esc(connText)}</strong></span>
-      <span class="ov-sb-sep" aria-hidden="true"></span>
-      <span class="ov-sb-item"><span class="ov-sb-key">Ping:</span><strong class="ov-num tone-${pingTone}">${esc(pingText)}</strong></span>
-      <span class="ov-sb-sep" aria-hidden="true"></span>
-      <span class="ov-sb-item"><span class="ov-sb-key">Servos:</span><strong class="ov-num tone-${servoTone}">${esc(servoText)}</strong></span>
-      <span class="ov-sb-sep" aria-hidden="true"></span>
-      <span class="ov-sb-item"><span class="ov-sb-key">IMU:</span><strong class="ov-num">${esc(imuText)}</strong></span>
-      <span class="ov-sb-sep" aria-hidden="true"></span>
-      <span class="ov-sb-item"><strong class="ov-num">${esc(busLabel)}</strong></span>
-    </div>
-    <span class="ov-voltage-chip ov-num" title="Supply voltage">${esc(state.demo ? `Supply: ${voltageChip}` : `Voltage: ${voltageChip}`)}</span>
-  </div>`;
-}
+  // 1. Connection
+  const connValue = state.demo ? 'Demo' : online ? 'Connected' : 'Disconnected';
+  const connSub = state.demo ? 'Simulated robot' : online ? (state.robot?.ip || state.robot?.id || 'Online') : 'No robot selected';
 
-function sparkPath(values, width, height, padY, minVal, maxVal) {
-  if (!values.length) return '';
-  const span = Math.max(0.001, maxVal - minVal);
-  const stepX = values.length > 1 ? width / (values.length - 1) : 0;
-  const pts = values.map((v, i) => {
-    const x = values.length > 1 ? i * stepX : width / 2;
-    const y = height - padY - ((v - minVal) / span) * (height - padY * 2);
-    return `${x.toFixed(1)},${Math.max(padY, Math.min(height - padY, y)).toFixed(1)}`;
-  });
-  return `M${pts.join(' L')}`;
-}
+  // 2. Servos
+  const servoValue = responding ? `${responding} / ${total} Ready` : online ? `0 / ${total} Ready` : '—';
+  const servoSub = responding === total ? 'All motors active' : responding > 0 ? `${total - responding} motor(s) missing` : online ? 'Reading motors…' : 'Offline';
 
-function latencySparkline(state) {
-  const hist = Array.isArray(state.latencyHistory) ? state.latencyHistory.filter(Number.isFinite) : [];
-  const current = Number.isFinite(state.latency) ? state.latency : null;
-  const tone = latencyTone(current);
-  const w = 280, h = 54, padY = 6;
-  const maxVal = hist.length ? Math.max(200, ...hist) * 1.1 : 400;
-  const minVal = 0;
-  const line = hist.length >= 2 ? sparkPath(hist, w, h, padY, minVal, maxVal) : '';
-  const area = line ? `${line} L${w},${h} L0,${h} Z` : '';
-  const warnY = (h - padY - (150 / maxVal) * (h - padY * 2)).toFixed(1);
-  const minText = hist.length ? Math.min(...hist) : null;
-  const maxText = hist.length ? Math.max(...hist) : null;
+  // 3. Battery (clean N/A when no voltage API; demo shows example values)
+  const batPct = state.demo ? '85%' : 'N/A';
+  const batSub = state.demo ? '11.2V · Good' : 'API unavailable';
+  const batSubCls = state.demo ? 'ov-kpi-sub ok' : 'ov-kpi-sub';
 
-  return `<div class="ov-spark-block">
-    <div class="ov-spark-head">
-      <div>
-        <span class="ov-spark-title">Link latency</span>
-        <span class="ov-spark-meta ov-num">${minText !== null ? `min ${minText} · max ${maxText} ms` : 'waiting for samples'}</span>
+  // 4. Balance (Upright / Tilted + Fwd/Back/Left/Right degrees)
+  const bal = tiltSummary(state.imuAngles);
+
+  return `<div class="ov-kpi-row" aria-label="Robot status overview">
+    <section class="ov-kpi-card">
+      ${KPI_ICONS.wifi}
+      <div class="ov-kpi-body">
+        <span class="ov-kpi-label">Connection</span>
+        <strong class="ov-kpi-value">${esc(connValue)}</strong>
+        <span class="ov-kpi-sub mono">${esc(connSub)}</span>
       </div>
-      <strong class="ov-spark-val ov-num tone-${tone}">${current !== null ? `${current} ms` : '—'}</strong>
-    </div>
-    <svg class="ov-spark-svg tone-${tone}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Live link latency sparkline">
-      <line class="ov-spark-ref" x1="0" y1="${warnY}" x2="${w}" y2="${warnY}"/>
-      ${area ? `<path class="ov-spark-area" d="${area}"/>` : ''}
-      ${line ? `<path class="ov-spark-line" d="${line}"/>` : '<line class="ov-spark-empty" x1="0" y1="27" x2="280" y2="27"/>'}
-    </svg>
-  </div>`;
-}
-
-function imuSparkline(state) {
-  const hist = state.imuAnglesHistory || { roll: [], pitch: [], yaw: [] };
-  const roll = Array.isArray(hist.roll) ? hist.roll.filter(Number.isFinite) : [];
-  const pitch = Array.isArray(hist.pitch) ? hist.pitch.filter(Number.isFinite) : [];
-  const yaw = Array.isArray(hist.yaw) ? hist.yaw.filter(Number.isFinite) : [];
-  const cur = state.imuAngles;
-  const w = 280, h = 62, padY = 6;
-  const all = [...roll, ...pitch, ...yaw];
-  const bound = Math.max(15, ...all.map(v => Math.abs(v))) * 1.15;
-  const rollPath = roll.length >= 2 ? sparkPath(roll, w, h, padY, -bound, bound) : '';
-  const pitchPath = pitch.length >= 2 ? sparkPath(pitch, w, h, padY, -bound, bound) : '';
-  const yawPath = yaw.length >= 2 ? sparkPath(yaw, w, h, padY, -bound, bound) : '';
-  const fmtDeg = v => (Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(1)}°` : '—');
-
-  return `<div class="ov-spark-block">
-    <div class="ov-spark-head">
-      <span class="ov-spark-title">IMU orientation</span>
-      <div class="ov-imu-legend ov-num">
-        <span class="ov-axis-r">R ${esc(fmtDeg(cur?.roll))}</span>
-        <span class="ov-axis-p">P ${esc(fmtDeg(cur?.pitch))}</span>
-        <span class="ov-axis-y">Y ${esc(fmtDeg(cur?.yaw))}</span>
+    </section>
+    <section class="ov-kpi-card">
+      ${KPI_ICONS.servos}
+      <div class="ov-kpi-body">
+        <span class="ov-kpi-label">Servos</span>
+        <strong class="ov-kpi-value ov-num">${esc(servoValue)}</strong>
+        <span class="ov-kpi-sub">${esc(servoSub)}</span>
       </div>
-    </div>
-    <svg class="ov-spark-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Live IMU Roll, Pitch and Yaw sparkline">
-      <line class="ov-spark-ref" x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}"/>
-      ${rollPath ? `<path class="ov-spark-line axis-r" d="${rollPath}"/>` : ''}
-      ${pitchPath ? `<path class="ov-spark-line axis-p" d="${pitchPath}"/>` : ''}
-      ${yawPath ? `<path class="ov-spark-line axis-y" d="${yawPath}"/>` : ''}
-      ${!rollPath && !pitchPath && !yawPath ? `<line class="ov-spark-empty" x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}"/>` : ''}
-    </svg>
+    </section>
+    <section class="ov-kpi-card">
+      ${KPI_ICONS.battery}
+      <div class="ov-kpi-body">
+        <span class="ov-kpi-label">Battery</span>
+        <strong class="ov-kpi-value ov-num">${esc(batPct)}</strong>
+        <span class="${batSubCls}">${esc(batSub)}</span>
+      </div>
+    </section>
+    <section class="ov-kpi-card">
+      ${KPI_ICONS.balance}
+      <div class="ov-kpi-body">
+        <span class="ov-kpi-label">Balance</span>
+        <strong class="ov-kpi-value${bal.tilted ? ' warn' : ''}">${esc(bal.label)}</strong>
+        <span class="ov-kpi-sub ov-num">${esc(bal.sub)}</span>
+      </div>
+    </section>
   </div>`;
 }
 
-function hardwareList(state) {
-  const hw = state.hardware?.hardware;
-  const items = [
-    { key: 'Servo controller', detail: hw ? (hw.bus?.transport === 'usb_hid' ? 'USB HID · Bus controller' : 'GPIO UART · 9600 baud') : 'Not connected', val: hw ? '01' : '—' },
-    { key: 'Bus servos', detail: hw ? 'Position feedback' : 'Waiting for profile', val: count(state) ? String(count(state)).padStart(2, '0') : '—' },
-    { key: 'Camera', detail: hw ? `${hw.camera?.backend?.toUpperCase() || 'Camera'} · ${hw.camera?.width || '—'}×${hw.camera?.height || '—'}` : 'USB / CSI', val: hw ? '01' : '—' },
-    { key: 'Pan & tilt', detail: hw ? `${hw.head?.backend === 'linux_pwm' ? 'Linux PWM' : hw.head?.backend || 'PWM'} · Head` : 'Head servos', val: hw ? '02' : '—' },
-    { key: 'Inertial sensor', detail: hw ? (hw.imu?.backend === 'mpu6050_i2c' ? 'MPU6050 · I²C' : hw.imu?.backend || 'IMU') : '6-axis IMU', val: hw ? '6-AX' : '—' }
-  ];
-  const searchHtml = items.length > HARDWARE_SEARCH_THRESHOLD
-    ? `<label class="search-field">${icon('target')}<input id="component-search" aria-label="Filter components" placeholder="Filter components"></label>`
-    : '';
-  return `<section class="ov-section">
-    <div class="ov-sec-head">
-      <h3>Hardware</h3>
-      ${searchHtml || `<button class="text-button" type="button" data-nav="settings">Configure ${icon('arrow')}</button>`}
+function balanceCard(state) {
+  const cur = state.imuAngles || {};
+  const roll = Number.isFinite(cur.roll) ? cur.roll : null;
+  const pitch = Number.isFinite(cur.pitch) ? cur.pitch : null;
+  const yaw = Number.isFinite(cur.yaw) ? cur.yaw : null;
+  const fmtDeg = v => (v !== null ? `${v.toFixed(1)}°` : '—');
+
+  // Map roll/pitch (-30°..+30°) onto the circular dial radius (max 42 px from center 80,80).
+  const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
+  const dx = roll !== null ? clamp((roll / 30) * 42, 42) : 0;
+  const dy = pitch !== null ? clamp((pitch / 30) * 42, 42) : 0;
+  const cx = (80 + dx).toFixed(1);
+  const cy = (80 + dy).toFixed(1);
+  const tilted = (roll !== null && Math.abs(roll) > 10) || (pitch !== null && Math.abs(pitch) > 10);
+
+  return `<section class="ov-card ov-balance-card" aria-label="Balance and Orientation">
+    <div class="ov-card-head"><h2>Balance &amp; Orientation</h2></div>
+    <div class="ov-gauge-wrap">
+      <svg class="ov-gauge" viewBox="0 0 160 160" role="img" aria-label="Circular balance level indicator">
+        <circle class="ov-gauge-ring" cx="80" cy="80" r="68"/>
+        <circle class="ov-gauge-ring inner" cx="80" cy="80" r="40"/>
+        <line class="ov-gauge-axis" x1="80" y1="12" x2="80" y2="148"/>
+        <line class="ov-gauge-axis" x1="12" y1="80" x2="148" y2="80"/>
+        <g id="ov-gauge-reticle" class="ov-gauge-reticle${tilted ? ' tilted' : ''}" transform="translate(${cx} ${cy})">
+          <circle class="ov-reticle-halo" cx="0" cy="0" r="16"/>
+          <line class="ov-reticle-cross" x1="-18" y1="0" x2="-7" y2="0"/>
+          <line class="ov-reticle-cross" x1="7" y1="0" x2="18" y2="0"/>
+          <line class="ov-reticle-cross" x1="0" y1="-18" x2="0" y2="-7"/>
+          <line class="ov-reticle-cross" x1="0" y1="7" x2="0" y2="18"/>
+          <circle class="ov-reticle-ring" cx="0" cy="0" r="7"/>
+        </g>
+      </svg>
     </div>
-    <div class="ov-kv-list">
-      ${items.map(it => `<button class="ov-kv-row ov-kv-btn" type="button" data-nav="settings"><span class="ov-kv-left"><strong>${esc(it.key)}</strong><small class="ov-muted">${esc(it.detail)}</small></span><span class="ov-num ov-kv-val">${esc(it.val)}</span></button>`).join('')}
+    <div class="ov-rpy-row ov-num">
+      <span><small>Roll:</small> <strong id="ov-roll">${esc(fmtDeg(roll))}</strong></span>
+      <span><small>Pitch:</small> <strong id="ov-pitch">${esc(fmtDeg(pitch))}</strong></span>
+      <span><small>Yaw:</small> <strong id="ov-yaw">${esc(fmtDeg(yaw))}</strong></span>
+    </div>
+  </section>`;
+}
+
+function quickActionsCard(state) {
+  return `<section class="ov-card ov-actions-card" aria-label="Quick Actions">
+    <div class="ov-card-head"><h2>Quick Actions</h2></div>
+    <div class="ov-actions-stack">
+      <button class="button primary ov-qa-btn" type="button" data-op="library-zero-point" ${disabled(state, 'RunActionFrom')}>${KPI_ICONS.home} Set Zero Posture</button>
+      <a class="button ov-qa-btn" href="/control" data-nav="control">${KPI_ICONS.control} Open Control</a>
+      <a class="button ov-qa-btn" href="/vision" data-nav="vision">${KPI_ICONS.vision} Open Vision</a>
     </div>
   </section>`;
 }
@@ -154,21 +147,13 @@ function hardwareList(state) {
 export function overview(state) {
   return `${connectionNotice(state)}
   <div class="ov-page">
-    ${statusBar(state)}
-    <div class="ov-grid">
+    ${kpiRow(state)}
+    <div class="ov-main-grid">
       ${robotStage(state)}
-      <aside class="ov-side" aria-label="Live telemetry and hardware">
-        <section class="ov-section">
-          <div class="ov-sec-head">
-            <h3>Live telemetry</h3>
-            <span class="ov-sec-hint ov-num">2.5 s poll</span>
-          </div>
-          <div class="ov-sparks">
-            ${latencySparkline(state)}
-            ${imuSparkline(state)}
-          </div>
-        </section>
-        ${hardwareList(state)}
+      <aside class="ov-side" aria-label="Auto stand-up, Balance and Quick Actions">
+        ${autoStandUpTogglePanel(state)}
+        ${balanceCard(state)}
+        ${quickActionsCard(state)}
       </aside>
     </div>
   </div>`;

@@ -120,7 +120,8 @@ test('recovery pauses inputs once; duplicate statuses change nothing; Stop and c
   const html = page(h);
   assert.match(html, /Fall recovery · Standing up/);
   assert.match(html, /<li class="done">Fall detected<\/li><li class="done">Preparing<\/li><li class="current">Standing up<\/li>/);
-  assert.match(html, /data-op="walk" data-direction="forward"[^>]*disabled/);
+  assert.match(html, /data-op="run-keybind"[^>]*disabled/);
+  assert.match(html, /data-op="head-center"[^>]*disabled/);
   assert.match(html, /data-op="mode-stop"(?![^>]*disabled)/, 'Stop stays available');
   assert.ok(html.includes('control-camera-view'), 'camera stays visible');
 });

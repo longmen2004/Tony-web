@@ -75,6 +75,7 @@ export function userActionRecords(actions) {
       type: isSingleFrame ? 'Pose' : 'Custom',
       icon: 'servo',
       frames: frameCount,
+      durationMs: int(item.durationMs) ? item.durationMs : int(item.duration_ms) ? item.duration_ms : null,
       modified: typeof item.modified === 'string' ? item.modified : null,
       description: frameCount
         ? (isSingleFrame
@@ -301,7 +302,15 @@ export function normalizeActionList(result) {
   const seen = new Set();
   return list.map(item => typeof item === 'string' ? { name: item } : item)
     .filter(item => item && typeof item.name === 'string' && NAME_PATTERN.test(item.name) && !seen.has(item.name) && seen.add(item.name))
-    .map(item => ({ name: item.name, frames: int(item.frames) ? item.frames : int(item.frame_count) ? item.frame_count : null, modified: typeof item.modified === 'string' ? item.modified : null }))
+    .map(item => {
+      const dur = int(item.duration_ms) ? item.duration_ms : int(item.total_duration_ms) ? item.total_duration_ms : int(item.total_ms) ? item.total_ms : null;
+      return {
+        name: item.name,
+        frames: int(item.frames) ? item.frames : int(item.frame_count) ? item.frame_count : null,
+        modified: typeof item.modified === 'string' ? item.modified : null,
+        ...(dur ? { durationMs: dur } : {})
+      };
+    })
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -473,7 +482,12 @@ export function createPoseDesigner(ctx) {
   }
   function setJointTab(tab) {
     const next = tab === 'move' ? 'move' : 'release';
-    set({ jointTab: next }); changed();
+    if (next === 'move') {
+      set({ jointTab: 'move', activeJogId: null, activeJogPairId: null });
+    } else {
+      set({ jointTab: 'release', jogMode: false, activeJogId: null, activeJogPairId: null });
+    }
+    changed();
   }
   function setReleaseMode(on) {
     set(on ? { releaseMode: true, jogMode: false, activeJogId: null, activeJogPairId: null, diagramAction: null } : { releaseMode: false, diagramAction: null }); changed();
@@ -598,7 +612,7 @@ export function createPoseDesigner(ctx) {
     if (!usable()) return false;
     const d = view();
     if (!d.jogMode) { notice('error', 'Turn Move joints ON first to move servos with − / +.'); return false; }
-    if (!d.selected.includes(id)) { notice('error', 'Tick Pick on this joint first to move it.'); return false; }
+    if (d.jointTab !== 'move' && !d.selected.includes(id)) { notice('error', 'Tick Pick on this joint first to move it.'); return false; }
     if (d.running) { notice('error', 'Wait for playback to finish before moving servos.'); return false; }
     if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > JOG_STEP) return false;
     const servo = servoById(d.config, id);
@@ -673,7 +687,7 @@ export function createPoseDesigner(ctx) {
     if (!usable()) return false;
     const d = view();
     if (!d.jogMode) { notice('error', 'Turn Move joints ON first to move servos.'); return false; }
-    if (!d.selected.includes(id)) { notice('error', 'Tick Pick on this joint first to move it.'); return false; }
+    if (d.jointTab !== 'move' && !d.selected.includes(id)) { notice('error', 'Tick Pick on this joint first to move it.'); return false; }
     if (d.running) { notice('error', 'Wait for playback to finish before moving servos.'); return false; }
     const servo = servoById(d.config, id);
     if (!servo) return false;
@@ -896,8 +910,9 @@ export function createPoseDesigner(ctx) {
     if (failures.length) { notice('error', `Not applied: ${failureText(failures)}.`, { failedIds: failures.map(f => f.id), failures }); return; }
     mutate(updateFrame(d.project, d.selectedFrame, { servos }), { failedIds: [], failures: [], notice: { tone: 'ok', text: `Frame ${d.selectedFrame + 1} updated from the editor.` } }); changed();
   }
-  function frameOp(kind) {
-    const d = view(), index = d.selectedFrame;
+  function frameOp(kind, targetIndex = null) {
+    const d = view();
+    const index = Number.isInteger(targetIndex) && targetIndex >= 0 ? targetIndex : d.selectedFrame;
     if (!d.project.frames[index]) { notice('error', 'Select a frame first.'); return; }
     if (kind === 'duplicate' && !frameRoom()) return;
     const result = kind === 'duplicate' ? duplicateFrame(d.project, index) : kind === 'delete' ? deleteFrame(d.project, index)
@@ -954,8 +969,23 @@ export function createPoseDesigner(ctx) {
   }
 
   // ---- Manual pose: release / capture / hold ----
+  let heldClearTimer = null;
+  function clearHeldTimer() {
+    if (heldClearTimer !== null) { unschedule(heldClearTimer); heldClearTimer = null; }
+  }
+  function scheduleHeldClear() {
+    clearHeldTimer();
+    const epoch = state.epoch;
+    heldClearTimer = schedule(() => {
+      heldClearTimer = null;
+      if (epoch !== state.epoch) return;
+      if (view().diagramAction === 'held') { set({ diagramAction: null, selected: [], group: null }); changed(); }
+    }, 5000);
+  }
+
   async function release() {
     if (!usable()) return;
+    clearHeldTimer();
     const d = view(), ids = [...d.selected];
     if (!ids.length) { notice('error', 'Select the joints to release first.'); return; }
     const blocked = releaseBlocker(d);
@@ -971,7 +1001,12 @@ export function createPoseDesigner(ctx) {
     });
     if (!ok) return;
     try { need('UnloadBusServoIDs'); } catch (error) { notice('error', describeError(error, 'UnloadBusServoIDs')); return; }
+    const reholdIds = configIds(d.config).filter(id => !ids.includes(id) && d.torque[id] === 'released');
     await write(`Release ${ids.length} joint(s)`, 'UnloadBusServoIDs', async guard => {
+      if (reholdIds.length && has('HoldBusServoIDs')) {
+        await command('HoldBusServoIDs', reholdIds);
+        guard(); setTorque(reholdIds, 'held');
+      }
       try { await command('UnloadBusServoIDs', ids); }
       catch (error) { if (error.details?.outcomeUnknown) setTorque(ids, 'unknown'); throw error; }
       guard(); setTorque(ids, 'released');
@@ -992,6 +1027,7 @@ export function createPoseDesigner(ctx) {
       const heldByButton = { ...view().heldByButton };
       ids.forEach(id => { heldByButton[id] = true; });
       set({ heldByButton, diagramAction: 'held', notice: { tone: 'ok', text: 'Hold requested. The robot does not report torque back, so check the joints by hand.' } });
+      scheduleHeldClear();
     }, { activity: 'holding', message: 'Hold requested for the selected joints.' });
   }
   // One position read for every configured servo. All or nothing: a missing or invalid

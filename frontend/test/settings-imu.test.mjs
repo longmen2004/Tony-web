@@ -22,13 +22,13 @@ test('addresses map to pages and Settings tabs; old /sensors opens IMU Calibrati
   assert.deepEqual(routeFromPath('/sensors'), { page: 'settings', tab: 'imu' });
   assert.deepEqual(routeFromPath('/sensors/'), { page: 'settings', tab: 'imu' });
   assert.deepEqual(routeFromPath('/control'), { page: 'control', tab: null });
-  assert.deepEqual(routeFromPath('/no-such-page'), { page: 'overview', tab: null });
+  assert.deepEqual(routeFromPath('/no-such-page'), { page: 'control', tab: null });
   assert.equal(pathFor('settings', 'imu'), '/settings/imu-calibration');
   assert.equal(pathFor('settings', 'general'), '/settings');
   assert.equal(pathFor('settings', 'unknown'), '/settings');
   assert.equal(pathFor('actions'), '/actions');
-  assert.deepEqual(pages.map(p => p.id), ['overview', 'control', 'actions', 'vision', 'status', 'settings']);
-  assert.deepEqual(settingsTabs.map(t => t.label), ['General', 'Board connection', 'Camera', 'IMU Calibration', 'Joint Calibration', 'Stand Pitch Calibration', 'Servo Setup']);
+  assert.deepEqual(pages.map(p => p.id), ['control', 'actions', 'vision', 'status', 'settings']);
+  assert.deepEqual(settingsTabs.map(t => t.label), ['Connection', 'Board connection', 'Camera', 'IMU Calibration', 'Joint Calibration', 'Stand Pitch Calibration', 'Servo Setup']);
   assert.deepEqual(routeFromPath('/settings/board-connection'), { page: 'settings', tab: 'board' });
   assert.deepEqual(routeFromPath('/settings/camera'), { page: 'settings', tab: 'camera' });
   assert.deepEqual(routeFromPath('/settings/joint-calibration'), { page: 'settings', tab: 'joint-calibration' });
@@ -37,19 +37,21 @@ test('addresses map to pages and Settings tabs; old /sensors opens IMU Calibrati
   assert.equal(pathFor('settings', 'servo-setup'), '/settings/servo-setup');
 });
 
-test('Settings shows tab links, removes Pose Designer link, and renders Joint Calibration wizard', () => {
+test('Settings shows grouped section tabs, removes Pose Designer link, and renders Joint Calibration wizard', () => {
   const general = renderers.settings(demoState());
   const imu = renderers.settings(demoState({ settingsTab: 'imu' }));
   const jc = renderers.settings(demoState({ settingsTab: 'joint-calibration' }));
-  for (const html of [general, imu, jc]) {
-    assert.match(html, /href="\/settings" data-nav="settings" data-settings-tab="general"/);
+  for (const html of [imu, jc]) {
     assert.match(html, /href="\/settings\/imu-calibration" data-nav="settings" data-settings-tab="imu"/);
     assert.match(html, /href="\/settings\/joint-calibration" data-nav="settings" data-settings-tab="joint-calibration"/);
+    assert.match(html, /href="\/settings\/stand-pitch-calibration" data-nav="settings" data-settings-tab="stand-pitch"/);
     assert.ok(!html.includes('Pose Designer'), 'Pose Designer link removed from Settings');
   }
-  assert.match(general, /data-settings-tab="general" class="selected" aria-current="page"/);
   assert.match(imu, /data-settings-tab="imu" class="selected" aria-current="page"/);
   assert.match(jc, /data-settings-tab="joint-calibration" class="selected" aria-current="page"/);
+  const board = renderers.settings(demoState({ settingsTab: 'board' }));
+  assert.match(board, /data-settings-tab="board" class="selected" aria-current="page"/);
+  assert.match(board, /data-settings-tab="servo-setup"/);
   assert.ok(!/ style="/.test(jc), 'strict CSP: no inline styles in Joint Calibration');
   for (const op of ['jc-start', 'jc-select-joint', 'jc-pulse-nudge', 'jc-save-ref', 'jc-test-dir', 'jc-save-dir', 'jc-finish']) {
     assert.ok(jc.includes(`data-op="${op}"`), op);
@@ -189,9 +191,11 @@ test("the Pi's last_error is shown clearly", () => {
   assert.deepEqual(ACTIVE_STATES, ['awaiting_pose', 'sampling', 'ready', 'cancelling']);
 });
 
-test("compact Auto stand-up stays under Actions while General remains connection-only", () => {
+test("compact Auto stand-up stays under Overview while Actions and General omit it", () => {
+  const overview = renderers.overview(demoState());
+  for (const text of ['Auto stand-up', 'Recover when a fall is detected.', 'id="auto-standup"']) assert.ok(overview.includes(text), text);
   const actions = renderers.actions(demoState());
-  for (const text of ['Auto stand-up', 'Recover when a fall is detected.', 'id="auto-standup"']) assert.ok(actions.includes(text), text);
+  assert.ok(!actions.includes('id="auto-standup"'));
   const general = renderers.settings(demoState());
   assert.ok(general.includes('Your connection'));
   assert.ok(!general.includes('What we can hear'));

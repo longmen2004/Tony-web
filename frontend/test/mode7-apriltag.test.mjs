@@ -72,18 +72,16 @@ const FORBIDDEN_RPCS = ['SetPoint', 'SetThreshold', 'GetRGBValue', 'SetLABValue'
 
 // ---------- Render ----------
 
-test('Mode 7 shows the large live camera, the global bar and a dedicated AprilTag rail', () => {
+test('Mode 7 shows the large live camera, the global bar and a compact AprilTag bar', () => {
   const html = page();
   assert.ok(html.includes('control-camera-view'), 'large live camera stays');
   assert.ok(html.includes('data-op="start-preview"'), 'existing camera component, with Start camera');
-  for (const op of ['mode-start', 'mode-stop', 'confirm-auto', 'confirm-reboot']) assert.ok(html.includes(`data-op="${op}"`), op);
-  assert.match(html, /class="mode-settings tag-guide"/);
-  assert.match(html, /<button class="button primary" data-op="mode-start"[^>]*>.*Start AprilTag Mode<\/button>/);
-  assert.match(html, /tag-actions">[\s\S]*data-op="mode-stop"[^>]*>■ Stop Task<\/button>/);
-  assert.match(text(html), /outlines each tag and writes its ID and family/);
-  assert.match(text(html), /The robot centres its head/);
-  assert.match(text(html), /Hold one printed tag flat and still in front of the camera/);
+  for (const op of ['mode-start', 'mode-stop']) assert.ok(html.includes(`data-op="${op}"`), op);
+  assert.match(html, /class="mode-settings tag-guide m2-compact"/);
+  assert.ok(!aprilTagGuide(pageState()).includes('data-op="mode-start"'), 'no duplicate Start inside panel');
+  assert.ok(!aprilTagGuide(pageState()).includes('data-op="mode-stop"'), 'no duplicate Stop inside panel');
   assert.equal(robotModes.find(m => m.id === 7).description, 'The robot reads AprilTags and does an action for tag ID 1, 2 or 3.');
+  assert.ok(!html.includes('style="'), 'strict CSP: no inline style attributes');
 });
 
 test('action cards show exactly ID 1 bow, ID 2 stepping (march in place), ID 3 twist; other IDs do nothing', () => {
@@ -95,8 +93,8 @@ test('action cards show exactly ID 1 bow, ID 2 stepping (march in place), ID 3 t
   assert.match(cards[0][1], /^ID 1 Bow .* bow$/);
   assert.match(cards[1][1], /^ID 2 March in place .*steps on the spot.* stepping$/);
   assert.match(cards[2][1], /^ID 3 Twist .* twist$/);
-  assert.match(text(rail), /Any other tag ID: the robot draws it on the camera but does nothing\./);
-  assert.ok(!/data-op=/.test(rail.slice(rail.indexOf('tag-cards'), rail.indexOf('tag-other'))), 'cards are information, not buttons');
+  assert.match(text(rail), /other IDs do nothing\./);
+  assert.ok(!/data-op=/.test(rail), 'cards are information, not buttons');
 });
 
 test('the camera stays live in Mode 7: a started live stream renders as the camera image', () => {
@@ -107,44 +105,38 @@ test('the camera stays live in Mode 7: a started live stream renders as the came
 });
 
 test('status text is truthful for each state', () => {
-  assert.match(text(page()), /Ready\. Press Start AprilTag Mode to run Mode 7 on the robot\./);
+  assert.match(text(page()), /Ready · press Start above/);
   assert.match(text(page({ busy: true })), /Request in progress/);
-  assert.match(text(page({ controlRunning: true })), /Started: the robot is looking for AprilTags\. .*this page receives no tag results/);
-  assert.match(text(page({ controlRunning: true, preview: true, cameraError: true })), /camera stream is unavailable\. AprilTag mode may still be running on the robot: press Stop Task/);
+  assert.match(text(page({ controlRunning: true })), /Started · looking for AprilTags/);
+  assert.match(text(page({ controlRunning: true, preview: true, cameraError: true })), /camera stream unavailable/);
   assert.match(text(page(offline)), /Not connected/);
-  assert.match(text(page({ controlRunning: true })), /AprilTag mode started/, 'button label shows the running state');
 });
 
-test('Start is disabled while running, busy or disconnected; Stop Task stays available whenever connected', () => {
+test('Start is disabled while running, busy or disconnected; Stop stays available whenever connected', () => {
   const start = html => html.match(/<button class="button primary" data-op="mode-start"[^>]*>/g);
   assert.ok(start(page()).every(b => !b.includes('disabled')));
   for (const extra of [{ controlRunning: true }, { busy: true }, offline])
     assert.ok(start(page(extra)).every(b => b.includes('disabled')), JSON.stringify(extra));
-  const stop = aprilTagGuide(pageState({ busy: true, controlRunning: true })).match(/<button class="mode-stop" data-op="mode-stop"[^>]*>/)[0];
-  assert.ok(!stop.includes('disabled'), 'Stop Task is never blocked by a request in progress');
-  assert.match(aprilTagGuide(pageState(offline)), /data-op="mode-stop" disabled/);
+  const stop = page({ busy: true, controlRunning: true }).match(/<button class="mode-stop" data-op="mode-stop"[^>]*>/)[0];
+  assert.ok(!stop.includes('disabled'), 'Stop is never blocked by a request in progress');
 });
 
-test('warning covers autonomous and repeated movement, one tag at a time, and the software stop', () => {
+test('warning covers autonomous and repeated movement, one tag at a time, and Stop', () => {
   const rail = text(aprilTagGuide(pageState()));
-  assert.match(rail, /The robot moves by itself in this mode\./);
-  assert.match(rail, /a tag left in view can make the robot repeat the action/);
-  assert.match(rail, /Show only one tag at a time: only the first tag found is used\./);
-  assert.match(rail, /Stop Task is a software stop, not an instant emergency stop/);
-  assert.match(rail, /The robot stops and stands \(stand_slow\)/);
+  assert.match(rail, /A supported tag triggers its action automatically/);
+  assert.match(rail, /take the tag away so it does not repeat/);
+  assert.match(rail, /Show one printed tag at a time/);
+  assert.match(rail, /Keep ■ Stop within reach/);
 });
 
-test('Mode 7 invents no settings, telemetry or extra operations, and states the API limits', async () => {
+test('Mode 7 invents no settings, telemetry or extra operations', async () => {
   const html = page({ controlRunning: true });
   for (const forbidden of ['<input', '<select', 'data-op="mode-target"', 'data-op="ball-', 'data-op="line-', 'data-op="walk"', 'data-head=', 'data-control-method', 'mode-lab', 'recovery-approval'])
     assert.ok(!html.includes(forbidden), forbidden);
   const rail = aprilTagGuide(pageState({ controlRunning: true }));
   const ops = [...rail.matchAll(/data-op="([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual([...new Set(ops)].sort(), ['mode-start', 'mode-stop'], 'only the existing lifecycle operations');
-  for (const op of ops) assert.ok(modeOperations.includes(op), `${op} is handled by the mode controller`);
+  assert.deepEqual(ops, [], 'no duplicate lifecycle buttons inside compact panel');
   assert.doesNotMatch(text(rail), /tag (id|family|position|angle)\s*[:=]\s*\d|detected\s*:|last tag|current tag|confidence|\btag36h11\b/i, 'no invented tag telemetry');
-  assert.match(text(rail), /does not send tag results \(ID, family, position, angle or whether a tag is seen\)/);
-  assert.match(text(rail), /no settings on this page/);
   // The component is HTML only: it never talks to the robot or the gateway.
   const source = await readFile(new URL('../public/components/apriltag-detection.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /\b(command|api|requestApi|fetch)\s*\(/);
@@ -167,13 +159,10 @@ test('the AprilTag rail stays out of every other mode; Modes 1-6 rails are uncha
 test('a prominent notice says AUTO stand up does not cover Mode 7 (Pi recovery is Modes 1-4 only)', () => {
   for (const [recovery, now] of [[{ enabled: true, supported_modes: [1, 2, 3, 4] }, 'On'], [{ enabled: false }, 'Off'], [null, 'unavailable']]) {
     const html = page({ recovery });
-    assert.match(html, /<div id="tag-recovery-notice" class="tag-recovery" role="alert"><strong>AUTO stand up does not cover AprilTag mode\.<\/strong>/);
-    assert.match(text(html), new RegExp(`Pi fall recovery currently supports Mode 1, Mode 2, Mode 3 and Mode 4 only\\. Even with the global AUTO stand up setting On \\(now: ${now}\\), the robot will not stand up by itself if it falls during Mode 7\\.`));
-    assert.match(text(html), /press ■ Stop Task , then stand it up by hand/);
-    assert.ok(html.includes('data-op="confirm-auto"'), 'the global AUTO stand up control stays visible');
+    assert.match(html, /id="tag-recovery-notice"[^>]*role="alert"><strong>No fall recovery:<\/strong>/);
+    assert.match(text(html), new RegExp(`AUTO stand up covers Mode 1, Mode 2, Mode 3 and Mode 4 only \\(now: ${now}\\)`));
+    assert.match(text(html), /press Stop and stand it up by hand/);
   }
-  const rail = aprilTagGuide(pageState());
-  assert.ok(rail.indexOf('tag-recovery-notice') < rail.indexOf('tag-status') && rail.indexOf('tag-recovery-notice') < rail.indexOf('tag-steps'));
 });
 
 test('Mode 7 is never followed by recovery: no polling, approve/decline or input lock', async () => {

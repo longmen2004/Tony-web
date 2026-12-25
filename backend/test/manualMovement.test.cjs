@@ -247,13 +247,13 @@ function playSetup() {
   return { service, calls };
 }
 
-test('one-click actions and library playback request stand_slow after their action', async () => {
+test('one-click actions and library playback stay on the final frame without stand_slow by default', async () => {
   const { service, calls } = playSetup();
   const result = await service.handle('robot', { action: 'play', token: 'click-001', library: 'ActionGroups', actionName: 'back_one_step', times: 1 });
-  assert.equal(result.standingRequested, true);
-  assert.deepEqual(calls.map(c => c.params), [['ActionGroups', 'back_one_step', 1], ['ActionGroups', 'stand_slow', 1]]);
+  assert.equal(result.standingRequested, false);
+  assert.deepEqual(calls.map(c => c.params), [['ActionGroups', 'back_one_step', 1]]);
   await service.handle('robot', { action: 'play', token: 'dance-001', library: 'MyLibrary', actionName: 'dance', times: 2 });
-  assert.deepEqual(calls.slice(-2).map(c => c.params), [['MyLibrary', 'dance', 2], ['ActionGroups', 'stand_slow', 1]]);
+  assert.deepEqual(calls.map(c => c.params), [['ActionGroups', 'back_one_step', 1], ['MyLibrary', 'dance', 2]]);
 });
 
 test('standing action is not followed by a duplicate standing action', async () => {

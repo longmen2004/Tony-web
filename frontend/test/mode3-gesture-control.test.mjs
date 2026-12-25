@@ -40,27 +40,23 @@ function harness(reply = () => null) {
 
 // ---------- Mode 3 guide ----------
 
-test('Mode 3 keeps the camera and global controls and shows the real gesture workflow', () => {
+test('Mode 3 keeps the camera and global controls and renders the compact gesture cheat-sheet', () => {
   const html = page(), words = text(html);
   assert.ok(html.includes('control-camera-view'), 'large live camera stays');
-  for (const op of ['mode-start', 'mode-stop', 'confirm-auto', 'confirm-reboot']) assert.ok(html.includes(`data-op="${op}"`), op);
-  assert.match(html, /class="mode-settings gesture-guide"/);
-  assert.match(words, /Hold up only your index finger, steady/);
-  assert.match(words, /mostly straight line: up, down, left or right/);
-  assert.match(words, /more than 10 recorded points/);
-  assert.match(words, /Open all five fingers/);
-  assert.match(words, /10 points or fewer the trace is only cleared/);
+  for (const op of ['mode-start', 'mode-stop']) assert.ok(html.includes(`data-op="${op}"`), op);
+  assert.match(html, /class="mode-settings gesture-guide m2-compact"/);
+  assert.ok(html.includes('class="m3-bar"'));
+  assert.match(words, /Index finger up/);
+  assert.match(words, /Draw straight line/);
+  assert.match(words, /Open all 5 fingers/);
   assert.match(words, /Line up ↑ Walk forward/);
   assert.match(words, /Line down ↓ Walk backward/);
   assert.match(words, /Line left \/ right ↔ Step sideways/);
   assert.match(words, /Diagonal ⤢ Ignored/);
-  assert.match(words, /One hand only, fully inside the camera view/);
-  assert.match(words, /Even light on the hand/);
-  assert.match(html, /class="gesture-warning" role="note"><strong>The robot walks as soon as you open your hand/);
-  assert.match(words, /not an instant emergency stop/);
-  assert.match(words, /does not send its trace or gesture state/);
+  assert.match(words, /The robot walks as soon as you open your hand after a valid trace/);
   assert.match(words, /Press Start to begin/);
   assert.match(text(page({ controlRunning: true })), /Started: the robot is watching for one hand/);
+  assert.ok(!html.includes('style="'), 'strict CSP: no inline style attributes');
 });
 
 test('Mode 3 invents no controls or telemetry, and the guide stays out of other modes', () => {

@@ -19,38 +19,17 @@ function pageState(extra = {}) {
 const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
 const count = (html, needle) => html.split(needle).length - 1;
 
-test('Mode 2 shows preparation guidance before Start', () => {
+test('Mode 2 renders clean compact single bar with method toggle, ball picker, threshold slider, and safety footer', () => {
   const html = control(pageState());
   assert.match(html, /data-op="mode-start"(?![^>]*disabled)/, 'Start is the way in');
-  const prep = html.slice(html.indexOf('kick-ball-prep'), html.indexOf('How to run it'));
-  for (const item of [/flat, non-slip floor/i, /clear space/i, /even lighting/i, /solid-color ball/i, /contrasting background/i, /visible in the camera/i, /Stop/])
-    assert.match(text(prep), item);
-  // Red is a suggestion, the distance is approximate, camera config stays in Settings.
-  assert.match(text(prep), /Red works well, but it is only a suggestion/);
-  assert.match(text(prep), /40–60 cm[^.]*rough starting point; seeing the ball matters more/);
-  assert.match(text(prep), /640 × 480 \(Settings → Camera\)/);
+  assert.ok(html.includes('class="m2-bar"'));
+  assert.ok(html.includes('name="ball-method"'));
+  assert.ok(html.includes('data-op="ball-select"') && html.includes('data-op="ball-clear"'));
+  assert.match(html, /id="mode-threshold"[^>]*type="range"/);
+  assert.match(html, /data-op="mode-target"[^>]*aria-describedby="kick-ball-apply-warning"/);
+  assert.ok(html.includes('id="kick-ball-apply-warning"'));
+  assert.match(text(html), /may move right away to approach and kick after Apply/);
   assert.ok(!html.includes('id="camera-source') && !/data-op="camera-/.test(html), 'no duplicate camera settings form');
-});
-
-test('Mode 2 steps are numbered and in the safe order', () => {
-  const html = kickBallSettings(pageState());
-  const steps = html.slice(html.indexOf('<ol class="kick-ball-steps">'), html.indexOf('</ol>'));
-  const items = [...steps.matchAll(/<li>(.*?)<\/li>/g)].map(match => text(match[1]));
-  assert.equal(items.length, 6);
-  const order = [/Prepare/, /Choose Manual or Automatic[^.]*then press Start/, /Select ball and click the center of the ball[^.]*\. Automatic: press Find ball/, /threshold at 0\.3/, /Apply ball target/, /press ■ Stop/];
-  order.forEach((pattern, i) => assert.match(items[i], pattern, `step ${i + 1}`));
-  assert.match(items[1], /may move its head or body/, 'Start is not promised to be motion-free');
-  assert.match(items[2], /only picks a point; nothing is sent yet/, 'selecting alone is not described as sending');
-});
-
-test('a prominent autonomous-movement warning sits next to Apply', () => {
-  const html = kickBallSettings(pageState({ controlRunning: true }));
-  const block = html.slice(html.indexOf('<div class="kick-ball-apply">'), html.indexOf('</div>', html.indexOf('<div class="kick-ball-apply">')));
-  assert.ok(block.includes('data-op="mode-target"'), 'Apply is inside the warning block');
-  assert.ok(block.indexOf('kick-ball-warning') < block.indexOf('data-op="mode-target"'), 'warning comes before the button');
-  assert.match(text(block), /may move right away[^.]*\. Applying the target can immediately start the approach, turning, side-stepping and kick/);
-  assert.match(block, /data-op="mode-target" aria-describedby="kick-ball-apply-warning"/);
-  assert.ok(block.includes('id="kick-ball-apply-warning"'));
 });
 
 test('Mode 2 keeps the existing field and operation contract', () => {
@@ -62,11 +41,8 @@ test('Mode 2 keeps the existing field and operation contract', () => {
   // Without a selection the fields are empty: no silent 0.5 / 0.5 default.
   const empty = control(pageState({ controlRunning: true }));
   assert.match(empty, /id="mode-target-x" type="number" min="0" max="1" step=".01" value=""/);
-  assert.match(html, /id="mode-threshold" type="number" min="0" max="1" step=".01" value="0.3"/);
+  assert.match(html, /id="mode-threshold"[^>]*type="range"[^>]*value="0.3"/);
   assert.ok(html.includes('data-camera-target'), 'camera click-to-fill target still present');
-  // Coordinates stay visible: no collapsed section wraps the essential inputs.
-  const details = html.slice(html.indexOf('<details'), html.indexOf('</details>'));
-  assert.ok(!details.includes('<input') && !details.includes('data-op='));
 });
 
 test('Apply is disabled before Start and while busy; enabled while running', () => {
@@ -81,22 +57,6 @@ test('Apply is disabled before Start and while busy; enabled while running', () 
   assert.ok(!text(kickBallSettings(pageState({ controlRunning: true, ballSelection: picked() }))).includes('Available after Start.'));
 });
 
-test('Mode 2 copy is accurate about threshold, timing, recovery, Stop and status', () => {
-  const words = text(kickBallSettings(pageState()));
-  assert.match(words, /Color threshold sets how wide a range of colors[^.]*\. Start at 0\.3/);
-  assert.match(words, /too high can include the background/);
-  assert.match(words, /not a speed or confidence setting/);
-  assert.match(words, /own action timing\. Walking speed \(Mode 1\) does not change it/);
-  assert.match(words, /AUTO stand up covers Mode 2 when the robot reports Mode 2 support[^.]*\. After a fall it stands up, then waits[^.]*Apply ball target\. The old target is never reused/);
-  assert.ok(!/covers Mode 1 only/.test(words), 'obsolete Mode 1-only wording is gone');
-  assert.match(words, /software stop request\. It is not a guaranteed instant emergency stop/);
-  assert.match(words, /yellow circle and crosshair sit on the ball, not on the background/);
-  assert.match(words, /does not report detection or kick progress/);
-  assert.ok(!/\bReset\b/.test(words), 'Reset is not advertised');
-  assert.ok(!/ball detected|approaching…|kicking…|kick complete|success/i.test(words), 'no invented status badges');
-  assert.ok(!/<input[^>]*type="checkbox"|<dialog/.test(kickBallSettings(pageState())), 'no forced confirmation');
-});
-
 test('Mode 2 escapes values it renders', () => {
   const html = kickBallSettings(pageState({ controlRunning: true,
     ballSelection: picked(.4, .25), visionDraft: { x: .1, y: .2, threshold: '"><img src=x onerror=alert(1)><b>' }, pickedColor: ['<script>', 2, 3] }));
@@ -109,10 +69,9 @@ test('the large camera, mode sidebar, Start and Stop stay on the Mode 2 page', (
   const html = control(pageState({ controlRunning: true }));
   assert.ok(html.includes('class="mode-stage"') && html.includes('control-camera-view'));
   assert.ok(html.indexOf('control-camera-view') < html.indexOf('kick-ball'), 'camera before the rail');
-  assert.equal(count(html, 'data-robot-mode="'), 8, 'the picker offers modes 1-8');
+  assert.equal(count(html, 'data-robot-mode="'), 2, 'Mode 1 + current Mode 2 when reported by robot');
   assert.match(html, /data-robot-mode="2" class="selected" aria-current="page"/);
   assert.match(html, /data-op="mode-stop"(?![^>]*disabled)/);
-  assert.ok(html.includes('data-op="confirm-auto"') && html.includes('data-op="confirm-reboot"'));
   assert.ok(!html.includes('data-head=') && !html.includes('data-op="walk"'), 'no Mode 1 controls');
 });
 
@@ -134,7 +93,7 @@ test('only Mode 2 gets the kick-ball rail; other modes keep their output', () =>
     const html = modeSettings({ robotMode: id, controlRunning: true });
     assert.equal(html.includes('kick-ball'), id === 2, `mode ${id}`);
   }
-  assert.match(modeSettings({ robotMode: 4 }), /class="mode-settings line-guide"/, 'Mode 4 has its own guide (mode4-line-following.test.mjs)');
+  assert.match(modeSettings({ robotMode: 4 }), /class="mode-settings line-guide m2-compact"/, 'Mode 4 has its own guide (mode4-line-following.test.mjs)');
   assert.equal(modeSettings({ robotMode: 10 }), '<p class="mode-hint">Use Start to run this mode. Stop and Reset robot stay available above the camera.</p>');
   assert.equal(modeSettings({ robotMode: 15 }), '<p class="mode-hint">Use Start to run this mode. Stop and Reset robot stay available above the camera. AI credentials can be updated in Settings.</p>');
   assert.ok(modeSettings({ robotMode: 9 }).includes('data-op="mode-lab-save"'));

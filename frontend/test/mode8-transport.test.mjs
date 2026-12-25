@@ -77,7 +77,7 @@ test('Mode 8 shows the large live camera, the global bar and a dedicated Transpo
   const html = page();
   assert.ok(html.includes('control-camera-view'), 'large live camera stays');
   assert.ok(html.includes('data-op="start-preview"'), 'existing camera component, with Start camera');
-  for (const op of ['mode-start', 'mode-stop', 'confirm-auto', 'confirm-reboot']) assert.ok(html.includes(`data-op="${op}"`), op);
+  for (const op of ['mode-start', 'mode-stop']) assert.ok(html.includes(`data-op="${op}"`), op);
   assert.match(html, /class="mode-settings transport-guide"/);
   assert.match(html, /<h3 id="transport-title">Autonomous Transport<\/h3>/);
   assert.match(html, /<button class="button primary" data-op="mode-start"[^>]*>.*Start Transport<\/button>/);
@@ -208,7 +208,6 @@ test('a prominent notice says AUTO stand up does not cover Mode 8 (Pi recovery i
     assert.match(html, /<div id="transport-recovery-notice" class="transport-recovery" role="alert"><strong>AUTO stand up does not cover Transport\.<\/strong>/);
     assert.match(text(html), new RegExp(`Pi fall recovery currently supports Mode 1, Mode 2, Mode 3 and Mode 4 only\\. Even with the global AUTO stand up setting On \\(now: ${now}\\), the robot will not stand up by itself if it falls during Mode 8\\.`));
     assert.match(text(html), /press ■ Stop Task , then stand it up by hand/);
-    assert.ok(html.includes('data-op="confirm-auto"'), 'the global AUTO stand up control stays visible');
   }
   const rail = transportGuide(pageState());
   assert.ok(rail.indexOf('transport-recovery-notice') < rail.indexOf('transport-status') && rail.indexOf('transport-recovery-notice') < rail.indexOf('transport-steps'));

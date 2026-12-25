@@ -37,17 +37,16 @@ const fixed = value => typeof value === 'number' && Number.isFinite(value) ? val
 
 // The one sentence that says where the user is in the workflow.
 function lineStatus(state, selection) {
-  if (!state.controlRunning) return { tone: '', text: 'Step 1: press Start Mode 4. Start only opens Mode 4 camera processing and waits for line selection; the robot does not walk yet.' };
+  if (!state.controlRunning) return { tone: '', text: 'Press Start above to open Mode 4 camera processing; the robot does not walk yet.' };
   if (state.recoveryLock) return { tone: 'warn', text: 'Paused for fall recovery. Line selection waits until the recovery is finished.' };
-  if (selection.applying) return { tone: '', text: 'Applying: sending the threshold once, then the line point once, then checking the colour the robot reports…' };
+  if (selection.applying) return { tone: '', text: 'Applying: sending threshold and line point, then checking colour…' };
   if (selection.armed) return { tone: '', text: 'Click once on the line in the camera picture.' };
-  if (selection.draft) return { tone: '', text: `Line point selected at X ${fixed(selection.draft.x)} · Y ${fixed(selection.draft.y)}. Nothing is sent yet: press Apply line and start following.` };
+  if (selection.draft) return { tone: '', text: `Line point selected at X ${fixed(selection.draft.x)} · Y ${fixed(selection.draft.y)}. Press Start following to begin.` };
   if (selection.result) return { tone: selection.result.status === 'confirmed' ? 'ok' : 'warn', text: selection.result.message };
-  return { tone: '', text: 'Mode 4 started: waiting for line selection. The robot does not walk until you apply a line. Press Select line.' };
+  return { tone: '', text: 'Mode 4 started: press Select line, then click the line on the camera.' };
 }
 
-// Stepper shown above the camera (redesign 2026-11, slide M4). Status only: no buttons here,
-// so the workflow buttons below keep their order and nothing can be started twice.
+// Stepper shown above the camera. Status only: no buttons here.
 export function lineStepper(state) {
   const selection = state.lineSelection || freshLineSelection();
   const running = !!state.controlRunning, applied = selection.applied, picked = selection.draft || applied;
@@ -55,68 +54,56 @@ export function lineStepper(state) {
   return `<ol class="line-stepper" aria-label="Line following steps">
     ${chip(1, 'Start Mode 4', running, !running)}
     ${chip(2, `Select line${picked ? ` · X ${fixed(picked.x)} Y ${fixed(picked.y)}` : ''}`, !!picked, running && !picked)}
-    ${chip(3, applied ? 'Following the line' : 'Apply &amp; follow', !!applied, !!selection.draft && !applied)}
+    ${chip(3, applied ? 'Following the line' : 'Start following', !!applied, !!selection.draft && !applied)}
   </ol>`;
 }
 
 export function lineFollowingGuide(state) {
   const selection = state.lineSelection || freshLineSelection();
-  const running = !!state.controlRunning, busy = !!state.busy;
+  const running = !!state.controlRunning;
   const selectBlocker = lineSelectBlocker(state), applyBlocker = lineApplyBlocker(state);
   const status = lineStatus(state, selection);
   const applied = selection.applied;
-  const step = (n, done, active) => `class="m2-card line-step${done ? ' done' : ''}${active ? ' active' : ''}" data-line-step="${n}"`;
-  const swatch = applied?.rgb ? `<span class="line-swatch" style="background:rgb(${applied.rgb.map(Number).join(',')})" aria-hidden="true"></span>` : '';
-  const title = (code, text) => `<h4 class="m2-card-title"><span class="m2-code">${code}</span>${text}</h4>`;
-  return `<section class="mode-settings line-guide" aria-labelledby="line-title"><h3 id="line-title" class="sr-only">Line following</h3>
-    <ol class="line-workflow m2-cards">
-      <li ${step(1, running, !running)}>${title('D1', 'Line selection')}
-        <div class="line-start"><div class="line-step-head"><span class="line-step-num" aria-hidden="true">1</span><strong>Start Mode 4</strong></div>
-        <span class="mode-hint">Opens Mode 4 camera processing and waits for line selection. The robot does not walk yet.</span>
-        <button class="button ${running ? '' : 'primary'}" data-op="mode-start" ${!ready(state) || busy || running ? 'disabled' : ''}>${icon('play')} ${running ? 'Mode 4 started' : 'Start Mode 4'}</button></div>
-        <div class="line-step-head"><span class="line-step-num" aria-hidden="true">2</span><strong>Select the line</strong></div>
-        <p class="mode-hint">Press Select line, then click once directly on the line in the camera picture.</p>
-        <div class="mode-button-row"><button class="button ${selection.armed || !running ? '' : 'primary'}" data-op="line-select" aria-pressed="${selection.armed}" ${selectBlocker && !selection.armed ? 'disabled' : ''}>${selection.armed ? 'Cancel selecting' : selection.draft || applied ? 'Select line again' : 'Select line'}</button>
-        <button class="button" data-op="line-clear" ${!selection.draft && !selection.armed ? 'disabled' : ''}>Clear / choose again</button></div>
-        <p class="line-point" id="line-point">Selected point: ${selection.draft ? `X ${fixed(selection.draft.x)} · Y ${fixed(selection.draft.y)}` : '—'}</p>
-        ${selectBlocker && running ? `<span class="mode-hint">${esc(selectBlocker)}</span>` : ''}
-      </li>
-      <li ${step(2, !!applied, !!selection.draft)}>${title('D2', 'Apply')}
-        <div class="line-step-head"><span class="line-step-num" aria-hidden="true">3</span><strong>Apply line and start following</strong></div>
-        <div class="mode-fields line-fields"><label>Color threshold<input id="line-threshold" type="number" min="0" max="1" step=".01" value="${esc(selection.threshold)}" aria-describedby="line-threshold-help" ${running ? '' : 'disabled'}></label></div>
-        <span id="line-threshold-help" class="mode-hint">How wide a range of colours around the picked one counts as the line, 0 to 1. Start at 0.30; raise it in small steps if the line is not found.</span>
-        <div class="mode-button-row line-apply-row"><button class="button primary" data-op="line-apply" aria-describedby="line-apply-warning" ${applyBlocker ? 'disabled' : ''}>${selection.applying ? 'Applying…' : 'Apply line and start following'}</button>
-        <button class="mode-stop" data-op="mode-stop" ${!ready(state) ? 'disabled' : ''}>■ Stop</button></div>
+  const thrNum = Number(selection.threshold);
+  const thrDisplay = Number.isFinite(thrNum) ? thrNum.toFixed(2) : String(selection.threshold);
+  const hasRgb = Array.isArray(applied?.rgb) && applied.rgb.length >= 3;
+  const rgbStr = hasRgb ? applied.rgb.slice(0, 3).map(v => Math.max(0, Math.min(255, Math.round(Number(v) || 0)))).join(', ') : '';
+  const swatch = hasRgb
+    ? `<svg class="m5-swatch" viewBox="0 0 28 28" role="img" aria-label="Line color RGB ${esc(rgbStr)}"><rect x="1" y="1" width="26" height="26" rx="7" fill="rgb(${esc(rgbStr)})"/></svg>`
+    : `<svg class="m5-swatch empty" viewBox="0 0 28 28" aria-hidden="true"><rect x="1.5" y="1.5" width="25" height="25" rx="7"/></svg>`;
+
+  return `<section class="mode-settings line-guide m2-compact" aria-labelledby="line-title"><h3 id="line-title" class="sr-only">Line following</h3>
+    <div class="m2-bar">
+      <div class="m2-pick-col">
+        <div class="m5-target-col">
+          ${swatch}
+          <div class="m5-target-meta">
+            <div class="mode-button-row">
+              <button class="button ${selection.armed || !running ? '' : 'primary'}" data-op="line-select" aria-pressed="${selection.armed}" ${selectBlocker && !selection.armed ? 'disabled' : ''}>${selection.armed ? 'Cancel selecting' : selection.draft || applied ? 'Select line again' : 'Select line'}</button>
+              <button class="button" data-op="line-clear" ${!selection.draft && !selection.armed ? 'disabled' : ''}>Clear</button>
+              <span class="m5-coord mono" id="line-point">${selection.draft ? `X ${fixed(selection.draft.x)} · Y ${fixed(selection.draft.y)}` : applied ? `X ${fixed(applied.x)} · Y ${fixed(applied.y)}` : '—'}</span>
+            </div>
+            <p id="line-status" class="ball-status ${status.tone}" role="status" aria-live="polite">${esc(status.text)}</p>
+            ${hasRgb ? `<span class="mode-hint" id="line-applied">Following line colour RGB ${esc(rgbStr)} · point X ${fixed(applied.x)} · Y ${fixed(applied.y)} · threshold ${fixed(applied.threshold)}</span>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="m5-range-col">
+        <div class="m5-range-head">
+          <label for="line-threshold">Color range</label>
+          <strong id="m4-threshold-val" class="mono">${esc(thrDisplay)}</strong>
+        </div>
+        <input id="line-threshold" class="speed-range" type="range" min="0" max="1" step="0.01" value="${esc(selection.threshold)}" ${running ? '' : 'disabled'}>
+        <div class="m5-range-scale"><span>Strict (exact)</span><span>Wide (tolerant)</span></div>
+      </div>
+      <div class="m2-cta-col">
+        <button class="button primary m5-track-btn" data-op="line-apply" aria-describedby="line-apply-warning" ${applyBlocker ? 'disabled' : ''}>${selection.applying ? 'Applying…' : 'Start following'}</button>
         <span id="line-apply-hint" class="mode-hint">${esc(applyBlocker)}</span>
-      </li>
-      <li class="m2-card m2-safety line-confirm">${title('D3', 'Confirmation')}
-        <p id="line-status" class="line-status ${status.tone}" role="status" aria-live="polite">${esc(status.text)}</p>
-        ${applied?.rgb ? `<p class="line-applied" id="line-applied">${swatch}Following line colour RGB ${esc(applied.rgb.join(', '))} · point X ${fixed(applied.x)} · Y ${fixed(applied.y)} · threshold ${fixed(applied.threshold)}</p>` : ''}
-        <p id="line-apply-warning" class="line-warning" role="note"><strong>The robot starts walking as soon as it has the line colour.</strong> Keep the path clear, stay next to the robot and keep <strong>■ Stop</strong> within reach; Stop is a software stop, not an instant emergency stop.</p>
-        <p class="m2-fall">The robot’s setters may time out even when applied. Success shows only when a read-back confirms the line colour; nothing is resent automatically. Stop or a mode change forgets the line.</p>
-      </li>
-    </ol>
-    <div class="m2-guide">
-    <p class="line-intro"><strong>Camera-driven mode.</strong> You show the robot the line by clicking it in the camera picture; the robot then keeps that colour in the middle of the picture and walks along it in small steps.</p>
-    <details class="line-setup"><summary>Prepare the line and the robot</summary><ol class="line-steps">
-      <li><strong>Lay the line.</strong> One solid, matte line in a single colour (for example dark tape on a light floor), with gentle curves. Keep other things of that colour off the floor.</li>
-      <li><strong>Place the robot.</strong> Stand it on the line, facing along it, so the line runs straight ahead in the camera picture.</li>
-      <li><strong>Check the light.</strong> Even light with no strong shadows or glare on the line.</li>
-      <li><strong>Watch the camera.</strong> After Apply, red boxes mark the line pieces it sees. Walk beside the robot, ready to press Stop.</li>
-    </ol></details>
-    <dl class="line-map" aria-label="Where the line is and what the robot does">
-      <div><dt>Line in the centre</dt><dd>Walk forward</dd></div>
-      <div><dt>Line to the right</dt><dd>Small turn right</dd></div>
-      <div><dt>Line to the left</dt><dd>Small turn left</dd></div>
-      <div><dt>No line seen</dt><dd>Stands still</dd></div>
-    </dl>
-    <span class="mode-hint">Only the lower, middle part of the picture is searched; the left and right edges are ignored. The robot does not search for a lost line: put it back on the line or press Stop.</span>
-    <ul class="line-limits">
-      <li>${esc(autoStandUpLine(state))}</li>
-      <li>Success is shown only when the robot reports the picked line colour. The robot does not send its line position or a “line lost” state; follow the camera picture.</li>
-      <li>Stop, changing mode, Reboot system or a disconnect forgets the line; after Start, select it again.</li>
-      <li>Speed and steering are fixed in the robot program; Walking speed (Mode 1) does not change them.</li>
-    </ul>
+      </div>
+    </div>
+    <div class="m5-footer">
+      <p id="line-apply-warning" class="m5-safety-line" role="note"><strong>Safety:</strong> The robot starts walking as soon as it has the line colour. Keep the path clear and <strong>■ Stop</strong> within reach.</p>
+      <span class="mode-hint">${esc(autoStandUpLine(state))}</span>
     </div>
   </section>`;
 }

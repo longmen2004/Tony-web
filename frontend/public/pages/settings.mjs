@@ -23,15 +23,15 @@ import { freshSetup } from '../controls/servo-setup.mjs';
 import '../components/feedback-panel.mjs';
 import '../components/api-session.mjs';
 
-// Sections of the General tab, shown under "General" in the Settings menu as jump links.
-const generalSections = [['settings-connection', 'Your connection']];
+const BOARD_TABS = ['board', 'servo-setup'];
+const CALIBRATION_TABS = ['imu', 'joint-calibration', 'stand-pitch'];
 
 export function settings(state) {
   const current = settingsTabs.some(tab => tab.id === state.settingsTab) ? state.settingsTab : 'general';
-  // Tabs are real links: they work with the back button, bookmarks and middle-click.
   const link = tab => `<a href="${tab.path}" data-nav="settings" data-settings-tab="${tab.id}" class="${tab.id === current ? 'selected' : ''}" ${tab.id === current ? 'aria-current="page"' : ''}>${esc(tab.label)}</a>`;
-  const sections = current === 'general' ? `<div class="settings-subnav-sections">${generalSections.map(([id, label]) => `<a href="#${id}">${esc(label)}</a>`).join('')}</div>` : '';
-  const menu = `<nav class="settings-tabs settings-subnav" aria-label="Settings sections">${link(settingsTabs[0])}${sections}${settingsTabs.slice(1).map(link).join('')}</nav>`;
+  const groupIds = BOARD_TABS.includes(current) ? BOARD_TABS : CALIBRATION_TABS.includes(current) ? CALIBRATION_TABS : null;
+  const groupTabs = groupIds ? settingsTabs.filter(t => groupIds.includes(t.id)) : [];
+  const topTabs = groupTabs.length ? `<nav class="settings-tabs" aria-label="Section tabs">${groupTabs.map(link).join('')}</nav>` : '';
   const catalog = state.catalog || [];
   const countSupported = state.demo || hasCommand(catalog, 'SetServoCount', state.hardware);
   const setupSupported = state.demo || (hasCommand(catalog, 'GetSingleBusServoStatus', state.hardware) && hasCommand(catalog, 'SetBusServoID', state.hardware) && hasCommand(catalog, 'GetBoardCommunication', state.hardware));
@@ -42,7 +42,7 @@ export function settings(state) {
     : current === 'board' ? `<div class="settings-single">${boardSelectPanel(state)}${boardPanel(state)}${servoCountPanel(state, { supported: countSupported })}</div>`
     : current === 'camera' ? `<div class="settings-single">${cameraPanel(state)}</div>`
     : generalSettings(state);
-  return `${connectionNotice(state)}<div class="settings-shell">${menu}<div class="settings-body">${body}</div></div>`;
+  return `${connectionNotice(state)}${topTabs}<div class="settings-body">${body}</div>`;
 }
 
 // General tab: connection overview and quick links to Settings sub-tabs.
@@ -56,7 +56,6 @@ function generalSettings(state) {
         </div>
         <button class="button" data-op="connect">Change robot ${icon('arrow')}</button>
         </div>
-        <p class="inline-note">More tools: <a href="/settings/board-connection" data-nav="settings" data-settings-tab="board">Board connection ↗</a> · <a href="/settings/camera" data-nav="settings" data-settings-tab="camera">Camera ↗</a> · <a href="/settings/imu-calibration" data-nav="settings" data-settings-tab="imu">IMU Calibration ↗</a> · <a href="/settings/joint-calibration" data-nav="settings" data-settings-tab="joint-calibration">Joint Calibration ↗</a> · <a href="/settings/stand-pitch-calibration" data-nav="settings" data-settings-tab="stand-pitch">Stand Pitch Calibration ↗</a> · <a href="/settings/servo-setup" data-nav="settings" data-settings-tab="servo-setup">Servo Setup ↗</a></p>
         </section>
         </div>`;
 }

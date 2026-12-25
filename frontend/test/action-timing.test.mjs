@@ -85,7 +85,7 @@ test('Manual PC and Gamepad use Walking speed popover (0.0–1.0); walkingSpeedP
     assert.ok(!html.includes('runtime: null'), 'no joystick runtime clutter on Mode 1');
     assert.ok(!html.includes('data-speed='));
   }
-  assert.ok(pc.includes('Shift+A') && pc.includes('data-head="up"') && pc.includes('data-op="head-center"'));
+  assert.ok(pc.includes('Robot Controls') && pc.includes('Move Body') && pc.includes('data-op="head-center"') && pc.includes('data-op="run-keybind"'));
   assert.ok(gamepad.includes('Controller') && gamepad.includes('Physical gamepad'));
   assert.ok(gamepad.includes('Fall recovery'), 'Fall recovery card sits beside Controller below the camera');
 

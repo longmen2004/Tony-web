@@ -75,132 +75,93 @@ export function modeSettings(state) {
 //     ball target is never reused.
 const fixed = value => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(2) : '';
 
-// ---- Mode 2 layout (redesign 2026-11, slide M2) ----
-// Under the camera: D1 How to pick the ball · D2 Target · D3 Apply & safety, then the
-// preparation guide, run steps, limits and "What to check" below the cards.
-const cardTag = (code, title) => `<h4 class="m2-card-title"><span class="m2-code">${code}</span>${title}</h4>`;
-
+// ---- Mode 2 layout: clean single action bar (matches Mode 5 Color tracking) ----
 function colorSwatches(state, selection) {
   const locked = methodLocked(state);
   const swatches = BALL_COLORS.map(color => `<label class="ball-color ${selection.color === color.id ? 'selected' : ''}"><input type="radio" name="ball-color" value="${color.id}" ${selection.color === color.id ? 'checked' : ''} ${locked ? 'disabled' : ''}><span class="ball-swatch" style="background:${color.swatch}" aria-hidden="true"></span>${color.label}</label>`).join('');
-  return `<fieldset class="ball-colors"><legend>Ball color</legend><div class="ball-color-options">${swatches}</div></fieldset>`;
+  return `<div class="ball-color-options" role="radiogroup" aria-label="Ball color">${swatches}</div>`;
 }
 
 function methodPicker(state, selection) {
   const locked = methodLocked(state);
-  const option = (id, label, hint) => `<label class="ball-method-option ${selection.method === id ? 'selected' : ''}"><input type="radio" name="ball-method" value="${id}" ${selection.method === id ? 'checked' : ''} ${locked ? 'disabled' : ''}><span><strong>${label}</strong><small>${hint}</small></span></label>`;
-  return `<fieldset class="ball-method" aria-describedby="ball-method-help"><legend>How to pick the ball</legend>
-      <div class="ball-method-options">${option('manual', 'Manual', 'You click the ball')}${option('auto', 'Automatic', 'Find a ball by color')}</div>
+  const option = (id, label) => `<label class="ball-method-option ${selection.method === id ? 'selected' : ''}"><input type="radio" name="ball-method" value="${id}" ${selection.method === id ? 'checked' : ''} ${locked ? 'disabled' : ''}><span>${label}</span></label>`;
+  return `<div class="m2-method-wrap">
+      <div class="ball-method-options" role="radiogroup" aria-label="How to pick the ball">${option('manual', 'Manual')}${option('auto', 'Auto')}</div>
       ${selection.method === 'auto' ? colorSwatches(state, selection) : ''}
-      <span id="ball-method-help" class="mode-hint m2-lock ${locked ? 'locked' : ''}">${locked ? 'Stop Mode 2 to change the method or color.' : 'Choose before Start. Select or find the ball after Start.'}</span>
-    </fieldset>`;
-}
-
-function thresholdField(state) {
-  const threshold = state.visionDraft?.threshold ?? .3;
-  return `<label>Color threshold<input id="mode-threshold" type="number" min="0" max="1" step=".01" value="${esc(threshold)}" aria-describedby="kick-ball-threshold-help"></label>`;
-}
-
-function manualPanel(state, selection) {
-  const blocked = pickBlocker(state) || state.busy;
-  const point = selection.manual;
-  const status = selection.armed ? 'Click the center of the ball in the camera view.'
-    : point ? `Selected point: X ${fixed(point.x)} · Y ${fixed(point.y)}${point.source === 'typed' ? ' (typed)' : ''}. Nothing is sent until Apply.`
-    : selection.applied ? `Target applied at X ${fixed(selection.applied.x)} · Y ${fixed(selection.applied.y)}. Select the ball again to change it.`
-    : 'No ball selected yet.';
-  const inputs = state.controlRunning ? '' : 'disabled';
-  return `<div class="ball-panel" data-ball-panel="manual">
-      <div class="mode-button-row"><button class="button ${selection.armed ? '' : 'primary'}" data-op="ball-select" aria-pressed="${selection.armed}" ${blocked && !selection.armed ? 'disabled' : ''}>${selection.armed ? 'Cancel selecting' : point ? 'Select again' : 'Select ball'}</button>
-      <button class="button" data-op="ball-clear" ${!point && !selection.armed ? 'disabled' : ''}>Clear</button></div>
-      <p id="ball-status" class="ball-status ${point ? 'ok' : ''}" role="status" aria-live="polite">${esc(status)}</p>
-      <div class="mode-fields kick-ball-fields">
-        <label>Target X<input id="mode-target-x" type="number" min="0" max="1" step=".01" value="${esc(fixed(point?.x))}" placeholder="—" aria-describedby="kick-ball-xy-help" ${inputs}></label>
-        <label>Target Y<input id="mode-target-y" type="number" min="0" max="1" step=".01" value="${esc(fixed(point?.y))}" placeholder="—" aria-describedby="kick-ball-xy-help" ${inputs}></label>
-        ${thresholdField(state)}
-      </div>
-      <span id="kick-ball-xy-help" class="mode-hint">X and Y run from 0 to 1 (left → right, top → bottom). Select ball fills them; you can also type both.</span>
-    </div>`;
-}
-
-function autoPanel(state, selection) {
-  const auto = selection.auto, candidate = auto.status === 'found' ? auto.candidate : null;
-  const blocked = pickBlocker(state) || state.busy || auto.status === 'finding';
-  const name = colorLabel(selection.color).toLowerCase();
-  const status = auto.status === 'finding' ? 'Looking at one camera picture…'
-    : candidate ? `Candidate found${auto.demo ? ' (demo: simulated, no real picture)' : ''}: X ${fixed(candidate.x)} · Y ${fixed(candidate.y)}. Check the box on the camera, then Apply.`
-    : ['none', 'error', 'expired'].includes(auto.status) ? auto.message
-    : selection.applied ? `Target applied at X ${fixed(selection.applied.x)} · Y ${fixed(selection.applied.y)}. Press Find ball again to change it.`
-    : `Press Find ball to look for a ${name} ball.`;
-  const tone = candidate ? 'ok' : ['none', 'error', 'expired'].includes(auto.status) ? 'warn' : '';
-  return `<div class="ball-panel" data-ball-panel="auto">
-      <div class="mode-button-row"><button class="button primary" data-op="ball-find" ${blocked ? 'disabled' : ''}>${auto.status === 'finding' ? 'Finding…' : candidate ? 'Find again' : 'Find ball'}</button>
-      <button class="button" data-op="ball-clear" ${!candidate && auto.status === 'idle' ? 'disabled' : ''}>Clear</button></div>
-      <p id="ball-status" class="ball-status ${tone}" role="status" aria-live="polite">${esc(status)}</p>
-      <div class="mode-fields kick-ball-fields">
-        <label>Target X<input id="mode-target-x" type="number" value="${esc(fixed(candidate?.x))}" placeholder="—" readonly aria-describedby="ball-auto-help"></label>
-        <label>Target Y<input id="mode-target-y" type="number" value="${esc(fixed(candidate?.y))}" placeholder="—" readonly aria-describedby="ball-auto-help"></label>
-        ${thresholdField(state)}
-      </div>
-      <span id="ball-auto-help" class="mode-hint">Find ball looks for one round, solid ${esc(name)} patch in a single camera picture. It is color matching, not object recognition: a cup or shirt of the same color can fool it, and two similar balls give no answer. The point is only a proposal and is valid for ${CANDIDATE_MAX_AGE_MS / 1000} s.</span>
+      ${locked ? '<span id="ball-method-help" class="mode-hint">Stop Mode 2 to change the method or color.</span>' : ''}
     </div>`;
 }
 
 export function kickBallSettings(state) {
   const selection = state.ballSelection || freshBallSelection();
   const blocker = applyBlocker(state);
-  const picked = Array.isArray(state.pickedColor) && state.pickedColor.length ? `Picked color (RGB): ${state.pickedColor.join(', ')}` : '';
-  return `<section class="mode-settings kick-ball" aria-labelledby="kick-ball-title"><h3 id="kick-ball-title" class="sr-only">Kick ball setup</h3>
-    <div class="m2-cards">
-      <section class="m2-card" aria-label="How to pick the ball">${cardTag('D1', 'How to pick the ball')}
-        ${methodPicker(state, selection)}
-      </section>
-      <section class="m2-card" aria-label="Target">${cardTag('D2', 'Target')}
-        ${selection.method === 'auto' ? autoPanel(state, selection) : manualPanel(state, selection)}
-        <span id="kick-ball-threshold-help" class="mode-hint">Color threshold sets how wide a range of colors around the picked one counts as the ball. Start at 0.3. If the ball is not picked up, raise it in small steps; too high can include the background. It is not a speed or confidence setting.</span>
-        <span id="mode-rgb" class="mode-hint">${esc(picked)}</span>
-      </section>
-      <section class="m2-card m2-safety" aria-label="Apply and safety">${cardTag('D3', 'Apply &amp; safety')}
-        <div class="kick-ball-apply">
-          <p id="kick-ball-apply-warning" class="kick-ball-warning" role="note"><strong>The robot may move right away.</strong> Applying the target can immediately start the approach, turning, side-stepping and kick. Keep the path clear and Stop within reach. Select ball and Find ball only read the camera, but Mode 2 keeps running on the robot until you press Stop.</p>
-          <button class="button" data-op="mode-target" aria-describedby="kick-ball-apply-warning" ${blocker ? 'disabled' : ''}>Apply ball target</button>
-          <span id="ball-apply-hint" class="mode-hint">${esc(blocker)}</span>
+  const isAuto = selection.method === 'auto';
+  const point = isAuto ? (selection.auto.status === 'found' ? selection.auto.candidate : null) : selection.manual;
+  const rawThreshold = state.visionDraft?.threshold ?? .3;
+  const thrNum = Number(rawThreshold);
+  const thrDisplay = Number.isFinite(thrNum) ? thrNum.toFixed(2) : String(rawThreshold);
+  const hasRgb = Array.isArray(state.pickedColor) && state.pickedColor.length >= 3;
+  const rgbStr = hasRgb ? state.pickedColor.slice(0, 3).map(v => esc(String(v))).join(', ') : '';
+  const picked = hasRgb ? `Picked color (RGB): ${state.pickedColor.join(', ')}` : '';
+  const inputsDisabled = state.controlRunning ? '' : 'disabled';
+
+  let pickButtons = '', statusText = '', statusTone = '';
+  if (isAuto) {
+    const auto = selection.auto, candidate = point;
+    const blocked = pickBlocker(state) || state.busy || auto.status === 'finding';
+    const name = colorLabel(selection.color).toLowerCase();
+    statusText = auto.status === 'finding' ? 'Looking at one camera picture…'
+      : candidate ? `Candidate found${auto.demo ? ' (demo: simulated, no real picture)' : ''}: X ${fixed(candidate.x)} · Y ${fixed(candidate.y)}`
+      : ['none', 'error', 'expired'].includes(auto.status) ? auto.message
+      : selection.applied ? `Target applied at X ${fixed(selection.applied.x)} · Y ${fixed(selection.applied.y)}.`
+      : `Press Find ball to look for a ${name} ball.`;
+    statusTone = candidate ? 'ok' : ['none', 'error', 'expired'].includes(auto.status) ? 'warn' : '';
+    pickButtons = `<button class="button primary" data-op="ball-find" ${blocked ? 'disabled' : ''}>${auto.status === 'finding' ? 'Finding…' : candidate ? 'Find again' : 'Find ball'}</button>
+      <button class="button" data-op="ball-clear" ${!candidate && auto.status === 'idle' ? 'disabled' : ''}>Clear</button>`;
+  } else {
+    const blocked = pickBlocker(state) || state.busy;
+    statusText = selection.armed ? 'Click the center of the ball in the camera view.'
+      : point ? `Selected point: X ${fixed(point.x)} · Y ${fixed(point.y)}${point.source === 'typed' ? ' (typed)' : ''}. Nothing is sent until Apply.`
+      : selection.applied ? `Target applied at X ${fixed(selection.applied.x)} · Y ${fixed(selection.applied.y)}.`
+      : 'No ball selected yet.';
+    statusTone = point ? 'ok' : '';
+    pickButtons = `<button class="button ${selection.armed ? '' : 'primary'}" data-op="ball-select" aria-pressed="${selection.armed}" ${blocked && !selection.armed ? 'disabled' : ''}>${selection.armed ? 'Cancel selecting' : point ? 'Select again' : 'Select ball'}</button>
+      <button class="button" data-op="ball-clear" ${!point && !selection.armed ? 'disabled' : ''}>Clear</button>`;
+  }
+
+  return `<section class="mode-settings kick-ball m2-compact" aria-labelledby="kick-ball-title"><h3 id="kick-ball-title" class="sr-only">Kick ball setup</h3>
+    <div class="m2-bar">
+      <div class="m2-pick-col">
+        <div class="m2-pick-top">
+          ${methodPicker(state, selection)}
+          <div class="mode-button-row">${pickButtons}</div>
         </div>
-        <p class="m2-fall">After a fall: press Continue, then pick the ball again and Apply. The old target is never reused.</p>
-      </section>
-    </div>
-    <div class="m2-guide">
-      <p class="kick-ball-intro"><strong>Autonomous mode.</strong> Using the camera, the robot finds the ball you pick, walks up to it, lines up and kicks by itself.</p>
-      <div class="m2-guide-cols">
-        <div class="kick-ball-block kick-ball-prep"><h4>Before you press Start</h4><ul>
-          <li>Flat, non-slip floor.</li>
-          <li>Clear space around the robot and in the kicking direction.</li>
-          <li>Even lighting, without strong glare or shadows.</li>
-          <li>A small, lightweight, solid-color ball on a contrasting background. Red works well, but it is only a suggestion: the robot learns the color at the point you pick.</li>
-          <li>The ball is visible in the camera view. About 40–60 cm in front of the robot is a rough starting point; seeing the ball matters more than the distance.</li>
-          <li>For first tests, keep the camera at 640 × 480 (Settings → Camera).</li>
-          <li>Keep <strong>■ Stop</strong> (top of the page) within reach.</li>
-        </ul></div>
-        <div class="kick-ball-block"><h4>How to run it</h4><ol class="kick-ball-steps">
-          <li>Prepare the area as above.</li>
-          <li>Choose Manual or Automatic (and the ball color), then press <strong>Start</strong>. The robot may move its head or body as soon as the mode starts.</li>
-          <li>Manual: press <strong>Select ball</strong> and click the center of the ball in the live camera view. Automatic: press <strong>Find ball</strong> and check the box on the camera. This only picks a point; nothing is sent yet.</li>
-          <li>Leave Color threshold at 0.3 for the first try.</li>
-          <li>Press <strong>Apply ball target</strong>.</li>
-          <li>Watch the robot and press <strong>■ Stop</strong> if anything looks wrong.</li>
-        </ol></div>
+        <p id="ball-status" class="ball-status ${statusTone}" role="status" aria-live="polite">${esc(statusText)}</p>
+        ${picked ? `<span id="mode-rgb" class="mode-hint">${esc(picked)}</span>` : '<span id="mode-rgb" class="mode-hint"></span>'}
       </div>
-      <ul class="kick-ball-limits">
-        <li>Mode 2 uses its own action timing. Walking speed (Mode 1) does not change it.</li>
-        <li>AUTO stand up covers Mode 2 when the robot reports Mode 2 support. After a fall it stands up, then waits: press Continue, then select or find the ball again and press Apply ball target. The old target is never reused.</li>
-        <li>Stop sends a software stop request. It is not a guaranteed instant emergency stop.</li>
-      </ul>
-      <details class="kick-ball-check"><summary>What to check</summary><ul>
-        <li>The yellow circle and crosshair sit on the ball, not on the background.</li>
-        <li>The head follows the ball.</li>
-        <li>The robot approaches in a controlled way.</li>
-        <li>It turns and side-steps to line up, then kicks.</li>
-        <li>If not, press Stop.</li>
-      </ul><span class="mode-hint">These are things to watch. The robot does not report detection or kick progress to this page.</span></details>
+      <div class="m5-range-col">
+        <div class="m5-range-head">
+          <label for="mode-threshold">Color range</label>
+          <strong id="m2-threshold-val" class="mono">${esc(thrDisplay)}</strong>
+        </div>
+        <input id="mode-threshold" class="speed-range" type="range" min="0" max="1" step="0.01" value="${esc(rawThreshold)}">
+        <div class="m5-range-scale"><span>Strict (exact)</span><span>Wide (tolerant)</span></div>
+      </div>
+      <div class="m2-cta-col">
+        <button class="button primary m5-track-btn" data-op="mode-target" aria-describedby="kick-ball-apply-warning" ${blocker ? 'disabled' : ''}>Apply &amp; kick</button>
+        <span id="ball-apply-hint" class="mode-hint">${esc(blocker)}</span>
+      </div>
+    </div>
+    <div class="m5-footer">
+      <p id="kick-ball-apply-warning" class="m5-safety-line" role="note"><strong>Safety:</strong> The robot may move right away to approach and kick after Apply. Keep the path clear and <strong>■ Stop</strong> within reach.</p>
+      <details class="m5-advanced">
+        <summary>Coordinates (X, Y)</summary>
+        <div class="mode-fields m5-xy-fields">
+          <label>Target X<input id="mode-target-x" type="number" min="0" max="1" step=".01" value="${esc(fixed(point?.x))}" placeholder="—" ${isAuto ? 'readonly' : inputsDisabled}></label>
+          <label>Target Y<input id="mode-target-y" type="number" min="0" max="1" step=".01" value="${esc(fixed(point?.y))}" placeholder="—" ${isAuto ? 'readonly' : inputsDisabled}></label>
+        </div>
+        ${isAuto ? '<span class="mode-hint">Find ball uses color matching, not object recognition.</span>' : ''}
+      </details>
     </div>
   </section>`;
 }

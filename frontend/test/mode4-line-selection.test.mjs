@@ -56,42 +56,37 @@ const select = (h, point = { x: .5, y: .75 }) => { h.line.arm(); assert.equal(h.
 
 // ---------- Panel: ordered workflow ----------
 
-test('Mode 4 panel shows the ordered workflow: Start Mode 4 → Select line → Apply / Clear / Stop', () => {
+test('Mode 4 panel shows the ordered compact workflow: Select line → Clear → Color range → Start following (without duplicate Start/Stop)', () => {
   const html = lineFollowingGuide(pageState());
-  const order = ['data-op="mode-start"', 'data-op="line-select"', 'data-op="line-clear"', 'id="line-threshold"', 'data-op="line-apply"', 'data-op="mode-stop"'];
+  const order = ['data-op="line-select"', 'data-op="line-clear"', 'id="line-threshold"', 'data-op="line-apply"'];
   const positions = order.map(needle => html.indexOf(needle));
   positions.forEach((at, i) => assert.ok(at > 0, order[i]));
   assert.deepEqual([...positions].sort((a, b) => a - b), positions, 'controls appear in workflow order');
-  const words = text(html);
-  assert.match(words, /1 Start Mode 4 Opens Mode 4 camera processing and waits for line selection\. The robot does not walk yet/);
-  assert.match(words, /2 Select the line/);
-  assert.match(words, /3 Apply line and start following/);
-  assert.match(html, /data-op="mode-start"[^>]*>.*Start Mode 4<\/button>/);
+  assert.ok(!html.includes('data-op="mode-start"'), 'no duplicate Start inside panel');
+  assert.ok(!html.includes('data-op="mode-stop"'), 'no duplicate Stop inside panel');
   assert.match(html, />Select line<\/button>/);
-  assert.match(html, />Apply line and start following<\/button>/);
-  assert.match(html, />Clear \/ choose again<\/button>/);
-  assert.match(html, /id="line-threshold" type="number" min="0" max="1" step="\.01" value="0\.3"/);
+  assert.match(html, />Start following<\/button>/);
+  assert.match(html, />Clear<\/button>/);
+  assert.match(html, /id="line-threshold"[^>]*type="range"[^>]*min="0" max="1" step="0\.01" value="0\.3"/);
   assert.equal(DEFAULT_THRESHOLD, 0.3);
 });
 
 test('before Start: Select and Apply are disabled and the status says Start only opens Mode 4', () => {
   const html = lineFollowingGuide(pageState());
-  assert.match(html, /data-op="mode-start"(?![^>]*disabled)/, 'Start Mode 4 available');
   assert.match(html, /data-op="line-select"[^>]*disabled/);
   assert.match(html, /data-op="line-apply"[^>]*disabled/);
   assert.match(html, /id="line-threshold"[^>]*disabled/);
-  assert.match(text(html), /Start only opens Mode 4 camera processing and waits for line selection; the robot does not walk yet/);
+  assert.match(text(html), /Press Start above to open Mode 4 camera processing; the robot does not walk yet/);
   assert.match(text(html), /Available after Start Mode 4/);
 });
 
-test('the panel Start and the global Start are the same operation and both lock while running or busy', () => {
+test('the global Start locks while running or busy', () => {
   const count = html => html.split('data-op="mode-start"').length - 1;
   const ready = control(pageState());
-  assert.equal(count(ready), 2, 'global Start + Start Mode 4');
+  assert.equal(count(ready), 1, 'single global Start button');
   for (const html of [control(pageState({ controlRunning: true })), control(pageState({ busy: true }))]) {
-    assert.equal((html.match(/data-op="mode-start"[^>]*disabled/g) || []).length, 2, 'both disabled');
+    assert.equal((html.match(/data-op="mode-start"[^>]*disabled/g) || []).length, 1, 'Start disabled');
   }
-  assert.match(lineFollowingGuide(pageState({ controlRunning: true })), />.*Mode 4 started<\/button>/);
 });
 
 test('Start is issued once even when both Start buttons are pressed', async () => {
@@ -149,8 +144,8 @@ test('Select line arms exactly one click, shows the marker and X/Y, and sends no
   assert.match(overlay, /class="ball-marker line-marker" style="left:40\.00%;top:70\.00%"/);
   assert.match(overlay, /Line point X 0\.40 · Y 0\.70/);
   const panel = lineFollowingGuide(h.state);
-  assert.match(text(panel), /Selected point: X 0\.40 · Y 0\.70/);
-  assert.match(text(panel), /Nothing is sent yet: press Apply line and start following/);
+  assert.match(text(panel), /X 0\.40 · Y 0\.70/);
+  assert.match(text(panel), /Press Start following to begin/);
   assert.match(panel, /data-op="line-apply"(?![^>]*disabled)/, 'Apply enabled once a point is selected');
   assert.equal(h.calls.length, 0, 'selecting never talks to the robot');
   assert.deepEqual(h.state.ballSelection, freshBallSelection(), 'Mode 2 ball state untouched');

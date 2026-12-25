@@ -268,7 +268,8 @@ function validateCommand(method, input = [], hardware) {
     case "SaveBusServosDeviation": oneOf(first, ["downloadDeviation"], "command"); break;
     case "SingAndDance": integer(first, "number", 0, 4); break;
     case "StandLegsOnly": integer(first, "duration_ms", 100, 30000); break;
-    case "SetAutoStandUp": check(typeof first === "boolean", "enabled must be boolean"); break;
+    case "SetAutoStandUp":
+    case "SetCarryMode": check(typeof first === "boolean", "enabled must be boolean"); break;
     case "ApproveRecovery":
     case "DeclineRecovery": recoveryId(first); break;
     case "SetPWMServo":

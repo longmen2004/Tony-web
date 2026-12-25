@@ -6,6 +6,7 @@ import { control } from '../public/pages/control.mjs';
 import { robotModes, activeModes, modeGroups, manualPC } from '../public/controls/modes.mjs';
 import { createModeController } from '../public/controls/mode-controller.mjs';
 import { createHeadControl } from '../public/controls/head-control.mjs';
+import { DEFAULT_KEYBINDS, addKeybind, removeKeybind, findKeybindByCode } from '../public/controls/control-keybinds.mjs';
 import { createDemo } from '../public/demo.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -19,43 +20,46 @@ function pageState(extra = {}) {
 
 // ---------- Layout ----------
 
-test('the picker offers modes 1-8 with Transport marked experimental; every mode keeps the camera visible', () => {
+test('Control page shows Mode 1 full-width without a mode sidebar; every mode keeps the camera visible', () => {
   assert.equal(robotModes.length, 18, 'all robot function IDs keep their names');
-  assert.deepEqual(activeModes.map(m => m.id), [1, 2, 3, 4, 5, 6, 7, 8]);
-  assert.deepEqual(modeGroups.flatMap(g => g.ids).sort(), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(activeModes.map(m => m.id), [1]);
+  assert.deepEqual(modeGroups.flatMap(g => g.ids), [1]);
+  const mode1 = control(pageState({ robotMode: 1 }));
+  assert.ok(mode1.includes('mode-layout single-mode'), 'Mode 1 uses full-width single-mode layout');
+  assert.ok(!mode1.includes('class="mode-sidebar"'), 'no mode sidebar in Mode 1');
+  assert.ok(!mode1.includes('data-robot-mode="2"'), 'other modes are not offered');
   for (const mode of robotModes) {
     const html = control(pageState({ robotMode: mode.id }));
-    // A mode outside 1-8 (reported by the robot) is still shown as the current one.
-    assert.equal(html.match(/data-robot-mode="/g).length, mode.id <= 8 ? 8 : 9);
-    assert.match(html, new RegExp(`data-robot-mode="${mode.id}" class="selected" aria-current="page"`));
     assert.ok(html.includes('control-camera-view'), `camera missing in mode ${mode.id}`);
     assert.ok(html.includes('data-op="mode-start"'), `Start missing in mode ${mode.id}`);
-    for (const global of ['data-op="confirm-auto"', 'data-op="mode-stop"', 'data-op="confirm-reboot"']) assert.ok(html.includes(global));
+    assert.ok(html.includes('data-op="mode-stop"'), `Stop missing in mode ${mode.id}`);
+    assert.ok(!html.includes('data-op="confirm-auto"') && !html.includes('data-op="confirm-reboot"'), 'global auto/reboot bar removed from Control');
     // Reset robot and Restart program are merged into the one Reboot system button.
     assert.ok(!html.includes('data-op="mode-reset"') && !html.includes('data-op="confirm-restart"'));
   }
-  assert.match(control(pageState({ robotMode: 8 })), /MODE 8 · EXPERIMENTAL/);
 });
 
-test('mode 1 has Manual PC and Gamepad tabs; head controls exist only in Manual PC', () => {
+test('mode 1 has Manual PC and Gamepad tabs with no MODE 01 card; Robot Controls shows shortcuts only in Manual PC', () => {
   const pc = control(pageState({ controlMethod: 'pc' }));
   const gamepad = control(pageState({ controlMethod: 'gamepad' }));
-  for (const html of [pc, gamepad]) assert.ok(html.includes('data-control-method="pc"') && html.includes('data-control-method="gamepad"'));
-  assert.equal(pc.match(/data-head="/g).length, 4);
-  assert.ok(pc.includes('data-op="head-center"'));
-  assert.ok(pc.includes('Shift+A') && pc.includes('Shift+D'));
+  for (const html of [pc, gamepad]) {
+    assert.ok(html.includes('data-control-method="pc"') && html.includes('data-control-method="gamepad"'));
+    assert.ok(!html.includes('MODE 01'), 'MODE 01 heading removed');
+  }
+  assert.ok(pc.includes('Robot Controls') && pc.includes('Move Body') && pc.includes('Slide') && pc.includes('Move Head'));
+  assert.ok(pc.includes('data-op="head-center"') && pc.includes('data-op="movement-stop"'));
   assert.ok(!/step.count/i.test(pc), 'step count must be removed');
-  assert.ok(!gamepad.includes('data-head=') && !gamepad.includes('data-op="walk"'));
+  assert.ok(!gamepad.includes('Robot Controls') && !gamepad.includes('data-op="walk"'));
   assert.ok(gamepad.includes('Physical gamepad'));
   for (const id of [2, 4, 9, 13]) assert.ok(!control(pageState({ robotMode: id })).includes('data-head='), `head controls leaked into mode ${id}`);
 });
 
 test('controls are disabled until Start, and Start is disabled while running', () => {
   const idle = control(pageState());
-  assert.match(idle, /data-op="walk" data-direction="forward"[^>]*disabled/);
+  assert.match(idle, /data-op="run-keybind"[^>]*disabled/);
   assert.match(idle, /data-op="mode-start"(?![^>]*disabled)/);
   const running = control(pageState({ controlRunning: true }));
-  assert.match(running, /data-op="walk" data-direction="forward"(?![^>]*disabled)/);
+  assert.match(running, /data-op="run-keybind"(?![^>]*disabled)/);
   assert.match(running, /data-op="mode-start"[^>]*disabled/);
   assert.equal(manualPC({ page: 'control', robotMode: 1, controlMethod: 'pc', controlRunning: false }), false);
   assert.equal(manualPC({ page: 'control', robotMode: 1, controlMethod: 'pc', controlRunning: true }), true);
@@ -70,10 +74,11 @@ test('only reliably supported mode settings are offered', () => {
   for (const id of [3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18]) assert.ok(!control(pageState({ robotMode: id })).includes('<input'), `mode ${id} should have no settings`);
 });
 
-test('AUTO stand up is a switch that only opens a confirmation', () => {
+test('Control page removes AUTO stand up and Reboot bar', () => {
   const html = control(pageState({ recovery: { enabled: true } }));
-  assert.match(html, /role="switch" aria-checked="true"/);
-  assert.ok(!html.includes('id="auto-standup"'), 'no instant checkbox on the Control page');
+  assert.ok(!html.includes('data-op="confirm-auto"'));
+  assert.ok(!html.includes('data-op="confirm-reboot"'));
+  assert.ok(!html.includes('id="auto-standup"'));
 });
 
 // ---------- Mode controller ----------
@@ -250,14 +255,13 @@ test('head stop waits for the in-flight write so Center cannot be overtaken', as
   assert.equal(h.timers.length, 0, 'no further step after release');
 });
 
-test('Manual PC uses Continuous IK controls with Walking speed popover (0.0–1.0) next to LIVE CAMERA', () => {
+test('Manual PC provides Walking speed popover (0.0–1.0) in the camera header', () => {
   const closed = control(pageState({ controlRunning: true, ikSpeedOpen: false }));
   assert.ok(!closed.includes('data-speed='), 'no speed profile buttons');
   assert.ok(!/>Slow\b|>Fast\b/.test(closed));
   assert.ok(!closed.includes('id="walking-speed-panel"'), 'no inline walking speed panel in Manual PC');
-  assert.ok(closed.includes('data-op="ik-speed-toggle"'), 'settings button next to LIVE CAMERA');
+  assert.ok(closed.includes('data-op="ik-speed-toggle"'), 'settings button in camera header');
   assert.ok(!closed.includes('id="ik-speed-popover"'), 'popover hidden until opened');
-  assert.match(closed, /Continuous IK/);
 
   const open = control(pageState({ controlRunning: true, ikSpeedOpen: true }));
   assert.ok(open.includes('id="ik-speed-popover"'));
@@ -266,11 +270,40 @@ test('Manual PC uses Continuous IK controls with Walking speed popover (0.0–1.
   assert.ok(open.includes('0.0–1.0'));
 });
 
-test('head controls stay disabled when the robot reports no calibrated head centers', () => {
-  const catalog = [{ method: 'set_pwm_servo', category: 'servos' }];
-  const withCenters = control(pageState({ controlRunning: true, catalog }));
-  assert.match(withCenters, /data-head="up"(?![^>]*disabled)/);
-  const demo = createDemo();
-  const noCenters = { ...demo.hardware }; delete noCenters.head_centers;
-  assert.match(control(pageState({ controlRunning: true, catalog, hardware: noCenters })), /data-head="up"[^>]*disabled/);
+test('custom keybinds: add, reject reserved keys, find by code, remove, and render in Robot Controls without inline styles', () => {
+  const bad = addKeybind(DEFAULT_KEYBINDS, { key: 'w', action: 'cross_hurdle' });
+  assert.ok(bad.error, 'W is reserved for movement');
+  const added = addKeybind(DEFAULT_KEYBINDS, { key: '1', action: 'cross_hurdle', label: 'cross_hurdle' });
+  assert.equal(added.error, null);
+  assert.equal(findKeybindByCode(added.list, 'Digit1')?.action, 'cross_hurdle');
+
+  const pc = control(pageState({ controlMethod: 'pc', controlRunning: true, controlKeybinds: added.list, carryMode: { enabled: true } }));
+  assert.ok(pc.includes('Robot Controls') && pc.includes('Custom Actions') && pc.includes('+ Bind Action'));
+  assert.ok(pc.includes('<kbd>I</kbd><span>Keep Up</span>') && pc.includes('<kbd>1</kbd><span>cross_hurdle</span>'));
+  assert.ok(pc.includes('Carry ON'));
+  assert.ok(!pc.includes('style="'), 'strict CSP: no inline style attributes');
+
+  const afterRemove = removeKeybind(added.list, added.entry.id);
+  assert.equal(findKeybindByCode(afterRemove, 'Digit1'), null);
+
+  const gp = control(pageState({ controlMethod: 'gamepad', controlRunning: true, carryMode: { enabled: true } }));
+  assert.ok(gp.includes('data-op="carry-keep-up"') && gp.includes('data-op="carry-keep-down"') && gp.includes('data-op="kick-left-shot"') && gp.includes('data-op="kick-right-shot"'));
+  assert.ok(!gp.includes('style="'), 'strict CSP: no inline style attributes');
+});
+
+test('Mode 5 Color tracking renders compact single bar with swatch, threshold slider, pin overlay, and no inline styles', () => {
+  const idle = control(pageState({ robotMode: 5, controlRunning: false }));
+  assert.ok(idle.includes('class="m5-bar"'));
+  assert.match(idle, /id="mode-threshold"[^>]*type="range"/);
+  assert.ok(idle.includes('id="mode-target-x"') && idle.includes('id="mode-target-y"'));
+  assert.match(idle, /data-op="mode-target"[^>]*disabled/);
+  assert.ok(!idle.includes('style="'), 'strict CSP: no inline style attributes');
+
+  const tracking = control(pageState({ robotMode: 5, controlRunning: true, visionDraft: { x: 0.36, y: 0.24, threshold: 0.3, picked: true }, pickedColor: [210, 45, 38] }));
+  assert.ok(tracking.includes('control-camera-view selecting'));
+  assert.ok(tracking.includes('m5-pin-overlay tracking'));
+  assert.ok(tracking.includes('cx="36.00" cy="24.00"'));
+  assert.ok(tracking.includes('fill="rgb(210, 45, 38)"'));
+  assert.ok(tracking.includes('Update tracking'));
+  assert.ok(!tracking.includes('style="'), 'strict CSP: no inline style attributes');
 });

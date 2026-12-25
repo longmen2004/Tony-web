@@ -41,17 +41,15 @@ test('the next direction waits for standing to finish and release cancels that w
   assert.equal(calls.length, 1); // no delayed movement starts after releasing the key
 });
 
-test('play-user waits for a running action to finish, runs PlayUserAction, then stands (mixed sequence)', async () => {
+test('play-user waits for a running action to finish, runs PlayUserAction, and stays on the final frame by default', async () => {
   const calls = [];
   let busyCount = 0;
   const service = createManualMovementService({
     commandService: {
       async sendCommand(id, method, params) {
         calls.push([method, params]);
-        // Simulate previous action's stand_slow still running on first attempt,
-        // and Test1 still running on first stand_slow attempt.
+        // Simulate previous action still running on first attempt.
         if (method === 'PlayUserAction' && ++busyCount === 1) throw busyError();
-        if (method === 'RunActionFrom' && params[1] === 'stand_slow' && ++busyCount === 3) throw busyError();
         return { ok: true };
       }
     },
@@ -59,12 +57,10 @@ test('play-user waits for a running action to finish, runs PlayUserAction, then 
     standOptions: { wait: async () => {} }
   });
   const result = await service.handle('robot', { action: 'play-user', token: 'seq-user-1', actionName: 'Test1' });
-  assert.deepEqual(result, { standingRequested: true, action: 'Test1' });
+  assert.deepEqual(result, { standingRequested: false, action: 'Test1' });
   assert.deepEqual(calls, [
     ['PlayUserAction', ['Test1', 1]],
-    ['PlayUserAction', ['Test1', 1]],
-    ['RunActionFrom', ['ActionGroups', 'stand_slow', 1]],
-    ['RunActionFrom', ['ActionGroups', 'stand_slow', 1]]
+    ['PlayUserAction', ['Test1', 1]]
   ]);
   await assert.rejects(
     runCommandWhenIdle({ async sendCommand() { throw new Error('network down'); } }, 'robot', 'PlayUserAction', ['Test1', 1], { wait: async () => {} }),
